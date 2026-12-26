@@ -21,39 +21,64 @@ export default function AdminSystemPage() {
   const [maxPages, setMaxPages] = useState(500);
   const [quotaMb, setQuotaMb] = useState(500);
   const [compareEnabled, setCompareEnabled] = useState(false);
+  const [flagError, setFlagError] = useState<string | null>(null);
+  const [togglingFlag, setTogglingFlag] = useState(false);
   const [embeddingTest, setEmbeddingTest] = useState("");
   const [ocrTest, setOcrTest] = useState("");
+  const [testingEmbedding, setTestingEmbedding] = useState(false);
+  const [testingOcr, setTestingOcr] = useState(false);
+  const [savingLimits, setSavingLimits] = useState(false);
   const [reindexBusy, setReindexBusy] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     getAdminSystem()
       .then((res) => {
+        if (cancelled) return;
         setData(res);
         setMaxMb(res.max_upload_mb);
         setMaxPages(res.max_pages_per_pdf);
         setQuotaMb(res.storage_quota_mb);
       })
-      .catch((err) => toast((err as Error).message, "error"));
+      .catch((err) => {
+        if (!cancelled) toast((err as Error).message, "error");
+      });
     listFeatureFlags()
       .then((res) => {
+        if (cancelled) return;
         const flag = (res.items || []).find((item) => item.key === "document_compare");
         setCompareEnabled(Boolean(flag?.enabled));
+        setFlagError(null);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = (err as Error).message || "Failed to load feature flags";
+        setFlagError(msg);
+        toast(msg, "error");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [toast]);
 
   const toggleCompare = async () => {
+    if (togglingFlag || flagError) return;
     const next = !compareEnabled;
+    setTogglingFlag(true);
     try {
       await setFeatureFlag("document_compare", next);
       setCompareEnabled(next);
       toast(next ? "Document comparison enabled" : "Document comparison disabled", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setTogglingFlag(false);
     }
   };
 
   const handleEmbeddingTest = async () => {
+    if (testingEmbedding) return;
+    setTestingEmbedding(true);
     try {
       const res = await testProvider("embedding");
       const parts = [
@@ -67,10 +92,14 @@ export default function AdminSystemPage() {
     } catch (err) {
       setEmbeddingTest(`Failed: ${(err as Error).message}`);
       toast((err as Error).message, "error");
+    } finally {
+      setTestingEmbedding(false);
     }
   };
 
   const handleOcrTest = async () => {
+    if (testingOcr) return;
+    setTestingOcr(true);
     try {
       const res = await testProvider("ocr");
       const parts = [
@@ -82,6 +111,8 @@ export default function AdminSystemPage() {
     } catch (err) {
       setOcrTest(`Failed: ${(err as Error).message}`);
       toast((err as Error).message, "error");
+    } finally {
+      setTestingOcr(false);
     }
   };
 
@@ -100,16 +131,32 @@ export default function AdminSystemPage() {
   };
 
   const handleSave = async () => {
+    if (savingLimits) return;
+    if (!Number.isFinite(maxMb) || maxMb < 1 || maxMb > 2048) {
+      toast("Max file size must be between 1 and 2048 MB.", "error");
+      return;
+    }
+    if (!Number.isFinite(maxPages) || maxPages < 1 || maxPages > 5000) {
+      toast("Max pages per PDF must be between 1 and 5000.", "error");
+      return;
+    }
+    if (!Number.isFinite(quotaMb) || quotaMb < 10 || quotaMb > 102400) {
+      toast("Storage per user must be between 10 and 102,400 MB.", "error");
+      return;
+    }
+    setSavingLimits(true);
     try {
       const res = await updateAdminSystem({
-        max_upload_mb: maxMb,
-        max_pages_per_pdf: maxPages,
-        storage_quota_mb: quotaMb,
+        max_upload_mb: Math.round(maxMb),
+        max_pages_per_pdf: Math.round(maxPages),
+        storage_quota_mb: Math.round(quotaMb),
       });
       setData(res);
       toast("System configuration saved", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setSavingLimits(false);
     }
   };
 
@@ -203,9 +250,10 @@ export default function AdminSystemPage() {
                       <button
                         type="button"
                         onClick={() => void handleEmbeddingTest()}
-                        className="ios-btn-secondary rounded-full px-3.5 py-1.5 text-[12px] font-semibold"
+                        disabled={testingEmbedding}
+                        className="ios-btn-secondary rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50"
                       >
-                        Test embedding
+                        {testingEmbedding ? "Testing…" : "Test embedding"}
                       </button>
                       <button
                         type="button"
@@ -256,9 +304,10 @@ export default function AdminSystemPage() {
                 <button
                   type="button"
                   onClick={() => void handleOcrTest()}
-                  className="ios-btn-secondary rounded-full px-3.5 py-1.5 text-[12px] font-semibold"
+                  disabled={testingOcr}
+                  className="ios-btn-secondary rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50"
                 >
-                  Test OCR
+                  {testingOcr ? "Testing…" : "Test OCR"}
                 </button>
                 {ocrTest ? (
                   <p className="text-[12px] text-[var(--text-secondary)]">{ocrTest}</p>
@@ -313,14 +362,20 @@ export default function AdminSystemPage() {
             <div className="ios-card flex items-center justify-between gap-3 px-4 py-4">
               <div>
                 <p className="text-[14.5px] font-semibold">Document comparison</p>
-                <p className="mt-0.5 text-[12px] text-[var(--text-tertiary)]">Enables the Compare page for all users.</p>
+                <p className="mt-0.5 text-[12px] text-[var(--text-tertiary)]">
+                  {flagError ? `Could not load flag: ${flagError}` : "Enables the Compare page for all users."}
+                </p>
               </div>
               <button
                 type="button"
+                disabled={togglingFlag || Boolean(flagError)}
                 onClick={() => void toggleCompare()}
-                className={compareEnabled ? "rounded-full bg-[var(--success)] px-3 py-1.5 text-[12px] font-semibold text-white" : "rounded-full bg-[var(--bg-secondary)] px-3 py-1.5 text-[12px] font-semibold text-[var(--text-secondary)]"}
+                className={cn(
+                  "rounded-full px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50",
+                  compareEnabled ? "bg-[var(--success)] text-white" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)]",
+                )}
               >
-                {compareEnabled ? "Enabled" : "Disabled"}
+                {flagError ? "Unavailable" : togglingFlag ? "Saving…" : compareEnabled ? "Enabled" : "Disabled"}
               </button>
             </div>
           </section>
@@ -331,28 +386,52 @@ export default function AdminSystemPage() {
             </p>
             <div className="ios-card p-5 space-y-4">
               <div>
-                <div className="flex justify-between text-[13.5px] font-semibold">
-                  <span>Max file size</span>
-                  <span className="text-[var(--accent)] tabular-nums">{maxMb} MB</span>
+                <div className="flex items-center justify-between gap-2 text-[13.5px] font-semibold">
+                  <span>Max file size (MB)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={2048}
+                    value={maxMb}
+                    onChange={(e) => setMaxMb(Number(e.target.value))}
+                    aria-label="Max file size in MB"
+                    className="ios-input w-24 px-2.5 py-1 text-right text-[13px] text-[var(--accent)] tabular-nums"
+                  />
                 </div>
-                <input type="range" min={10} max={200} step={10} value={maxMb} onChange={(e) => setMaxMb(Number(e.target.value))} className="mt-2 w-full accent-[var(--accent)]" />
+                <input type="range" min={Math.min(10, Math.max(1, maxMb))} max={Math.max(200, maxMb)} step={10} value={Number.isFinite(maxMb) ? maxMb : 50} onChange={(e) => setMaxMb(Number(e.target.value))} aria-label="Max file size slider" className="mt-2 w-full accent-[var(--accent)]" />
               </div>
               <div>
-                <div className="flex justify-between text-[13.5px] font-semibold">
+                <div className="flex items-center justify-between gap-2 text-[13.5px] font-semibold">
                   <span>Max pages per PDF</span>
-                  <span className="text-[var(--accent)] tabular-nums">{maxPages} pages</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={5000}
+                    value={maxPages}
+                    onChange={(e) => setMaxPages(Number(e.target.value))}
+                    aria-label="Max pages per PDF"
+                    className="ios-input w-24 px-2.5 py-1 text-right text-[13px] text-[var(--accent)] tabular-nums"
+                  />
                 </div>
-                <input type="range" min={50} max={1000} step={50} value={maxPages} onChange={(e) => setMaxPages(Number(e.target.value))} className="mt-2 w-full accent-[var(--accent)]" />
+                <input type="range" min={Math.min(50, Math.max(1, maxPages))} max={Math.max(1000, maxPages)} step={50} value={Number.isFinite(maxPages) ? maxPages : 500} onChange={(e) => setMaxPages(Number(e.target.value))} aria-label="Max pages slider" className="mt-2 w-full accent-[var(--accent)]" />
               </div>
               <div>
-                <div className="flex justify-between text-[13.5px] font-semibold">
-                  <span>Storage per user</span>
-                  <span className="text-[var(--accent)] tabular-nums">{quotaMb} MB</span>
+                <div className="flex items-center justify-between gap-2 text-[13.5px] font-semibold">
+                  <span>Storage per user (MB)</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={102400}
+                    value={quotaMb}
+                    onChange={(e) => setQuotaMb(Number(e.target.value))}
+                    aria-label="Storage per user in MB"
+                    className="ios-input w-24 px-2.5 py-1 text-right text-[13px] text-[var(--accent)] tabular-nums"
+                  />
                 </div>
-                <input type="range" min={100} max={2000} step={50} value={quotaMb} onChange={(e) => setQuotaMb(Number(e.target.value))} className="mt-2 w-full accent-[var(--accent)]" />
+                <input type="range" min={Math.min(100, Math.max(10, quotaMb))} max={Math.max(2000, quotaMb)} step={50} value={Number.isFinite(quotaMb) ? quotaMb : 500} onChange={(e) => setQuotaMb(Number(e.target.value))} aria-label="Storage per user slider" className="mt-2 w-full accent-[var(--accent)]" />
               </div>
-              <button onClick={() => handleSave()} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px]">
-                Save Limits
+              <button onClick={() => void handleSave()} disabled={savingLimits} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px] disabled:opacity-50">
+                {savingLimits ? "Saving…" : "Save Limits"}
               </button>
             </div>
           </section>
@@ -362,7 +441,9 @@ export default function AdminSystemPage() {
               Security &amp; Tenant Audit Log
             </p>
             <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
-              {(data?.audit_logs || []).slice(0, 6).map((log) => (
+              {(data?.audit_logs || []).length === 0 ? (
+                <p className="px-4 py-6 text-center text-[12.5px] text-[var(--text-tertiary)]">No audit events recorded yet.</p>
+              ) : (data?.audit_logs || []).slice(0, 6).map((log) => (
                 <div key={log.id} className="flex items-center gap-3 px-4 py-3 text-[12.5px]">
                   <span className="w-16 shrink-0 text-[11px] text-[var(--text-tertiary)] tabular-nums">
                     {formatRelativeTime(log.created_at)}
