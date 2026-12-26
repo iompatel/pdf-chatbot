@@ -258,13 +258,19 @@ def _bbox_inside_table(block_bbox: list[float] | None, table_bboxes: list[list[f
 
 
 def _ocr_provider_credentials(settings) -> tuple[str, str]:
-    """Resolve paired (base_url, api_key) without sending one provider's key to another host."""
-    if settings.ocr_base_url:
-        return settings.ocr_base_url, settings.ocr_api_key
-    if settings.llm_base_url and settings.llm_api_key:
-        return settings.llm_base_url, settings.llm_api_key
-    if settings.embedding_base_url and settings.embedding_api_key:
-        return settings.embedding_base_url, settings.embedding_api_key
+    """Resolve paired (base_url, api_key) aligned with config.Settings.ocr_provider_enabled."""
+    ocr_base = (settings.ocr_base_url or "").strip()
+    ocr_key = (settings.ocr_api_key or "").strip()
+    if ocr_base:
+        return ocr_base, ocr_key
+    llm_base = (settings.llm_base_url or "").strip()
+    llm_key = (settings.llm_api_key or "").strip()
+    if llm_base:
+        return llm_base, (ocr_key or llm_key)
+    emb_base = (settings.embedding_base_url or "").strip()
+    emb_key = (settings.embedding_api_key or "").strip()
+    if emb_base:
+        return emb_base, (ocr_key or emb_key)
     return "", ""
 
 

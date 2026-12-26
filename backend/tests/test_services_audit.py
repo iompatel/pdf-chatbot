@@ -431,7 +431,7 @@ def test_quiz_generator_short_answer_nan_oob_and_distractor_fixes():
 # --------------------------------------------------------------------------- runtime_config.py
 
 
-def test_runtime_config_mask_no_cache_on_db_error_and_corrupt_secret(monkeypatch):
+def test_runtime_config_mask_no_cache_on_db_error_and_corrupt_secret(client, monkeypatch):
     assert runtime_config.mask_secret("123456789012") == "••••••••"
     assert runtime_config.mask_secret("sk-super-secret-value-9999") == "••••9999"
 
@@ -480,7 +480,7 @@ def test_runtime_config_mask_no_cache_on_db_error_and_corrupt_secret(monkeypatch
 # --------------------------------------------------------------------------- limits.py
 
 
-def test_ensure_default_plans_preserves_outer_transaction_on_conflict(monkeypatch):
+def test_ensure_default_plans_preserves_outer_transaction_on_conflict(client, monkeypatch):
     with SessionLocal() as db:
         email = unique_email("outertx")
         user = User(
@@ -518,7 +518,7 @@ def test_ensure_default_plans_preserves_outer_transaction_on_conflict(monkeypatc
         db.rollback()
 
 
-def test_resolve_user_limits_honors_zero_max_file_mb_override():
+def test_resolve_user_limits_honors_zero_max_file_mb_override(client):
     with SessionLocal() as db:
         user = User(
             email=unique_email("zerofile"),
@@ -623,7 +623,7 @@ def test_retrieval_mmr_order_best_density_and_min_evidence_score(monkeypatch):
 # --------------------------------------------------------------------------- ingestion.py
 
 
-def test_stale_job_uses_deterministic_created_at_id_tie_breaker():
+def test_stale_job_uses_deterministic_created_at_id_tie_breaker(client):
     now = utcnow()
     with SessionLocal() as db:
         owner = User(
@@ -875,7 +875,7 @@ def test_rag_stream_handles_non_fatal_auto_title_and_generator_exit(client, monk
 # --------------------------------------------------------------------------- webhooks.py
 
 
-def test_webhooks_uses_bounded_pool_and_releases_db_before_http(monkeypatch):
+def test_webhooks_uses_bounded_pool_and_releases_db_before_http(client, monkeypatch):
     seen_active_hooks = []
 
     def fake_send(**kwargs):
