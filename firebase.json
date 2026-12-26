@@ -3,6 +3,8 @@
     "authorizedDomains": [
       "localhost",
       "127.0.0.1",
+      "pdfchatbot-a1cd4.firebaseapp.com",
+      "pdfchatbot-a1cd4.web.app",
       "pdf-chatbot-web.pdfchatbot5.workers.dev"
     ],
     "providers": {
@@ -10,6 +12,7 @@
         "oAuthBrandDisplayName": "PDF Chatbot",
         "supportEmail": "pdfchatbot5@gmail.com",
         "authorizedRedirectUris": [
+          "https://pdfchatbot-a1cd4.firebaseapp.com/__/auth/handler",
           "http://localhost:3000",
           "https://pdf-chatbot-web.pdfchatbot5.workers.dev"
         ]
