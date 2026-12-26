@@ -3,18 +3,15 @@
     "authorizedDomains": [
       "localhost",
       "127.0.0.1",
-      "pdf-chatbot-jay7220.firebaseapp.com",
-      "pdf-chatbot-jay7220.web.app",
-      "pdf-chatbot-web.sequoia-houseboat.workers.dev"
+      "pdf-chatbot-web.pdfchatbot5.workers.dev"
     ],
     "providers": {
       "googleSignIn": {
         "oAuthBrandDisplayName": "PDF Chatbot",
-        "supportEmail": "jaychavda7220@gmail.com",
+        "supportEmail": "pdfchatbot5@gmail.com",
         "authorizedRedirectUris": [
-          "https://pdf-chatbot-jay7220.firebaseapp.com/__/auth/handler",
           "http://localhost:3000",
-          "https://pdf-chatbot-web.sequoia-houseboat.workers.dev"
+          "https://pdf-chatbot-web.pdfchatbot5.workers.dev"
         ]
       }
     }

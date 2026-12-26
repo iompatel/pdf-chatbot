@@ -31,16 +31,18 @@ services:
       - path: .env
         required: false
     environment:
-      ENVIRONMENT: production
+      ENVIRONMENT: ${ENVIRONMENT:-production}
       API_HOST: 0.0.0.0
       API_PORT: 8000
       DATABASE_URL: postgresql+psycopg://pdfchat:${POSTGRES_PASSWORD:-pdfchat-change-me}@db:5432/pdfchat
       REDIS_URL: redis://redis:6379/0
       INGESTION_MODE: redis
       SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      # Production (ENVIRONMENT=production) enforces COOKIE_SECURE=true over HTTPS.
+      # For local plain-HTTP testing at http://localhost:3000, set ENVIRONMENT=development and COOKIE_SECURE=false in .env.
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
-      COOKIE_SECURE: "true"
-      CORS_ORIGINS: ${FRONTEND_URL:-http://localhost:3000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-${FRONTEND_URL:-http://localhost:3000}}
       LOG_JSON: "true"
       METRICS_ENABLED: "true"
       METRICS_TOKEN: ${METRICS_TOKEN:-}

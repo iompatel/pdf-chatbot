@@ -1,4 +1,4 @@
-name: CI/CD — Test & Deploy to Cloudflare
+name: CI/CD — Test, Build & Deploy to Cloudflare
 
 on:
   push:
@@ -8,6 +8,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      allow_deploy_without_backend:
+        description: "Deploy frontend even if public HTTPS API_PROXY_TARGET is not configured yet"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -16,10 +22,28 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  CLOUDFLARE_WORKER_NAME: pdf-chatbot-web
+  CLOUDFLARE_WORKER_URL: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+
 jobs:
   backend-tests:
-    name: Backend Tests (pytest)
+    name: Backend Tests & Migration Smoke (SQLite + PostgreSQL)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: pdfchat
+          POSTGRES_PASSWORD: pdfchat
+          POSTGRES_DB: pdfchat
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pdfchat -d pdfchat"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: backend
@@ -44,8 +68,50 @@ jobs:
           ENVIRONMENT: test
         run: pytest -q -p no:cacheprovider --disable-warnings
 
+      - name: Migration smoke test (fresh SQLite)
+        env:
+          ENVIRONMENT: development
+          SECRET_KEY: ci-migration-smoke-secret-0123456789abcdef
+          SEED_DEMO_ON_STARTUP: "false"
+          RATE_LIMIT_ENABLED: "false"
+          DATABASE_URL: sqlite:////tmp/pdfchat-ci-migration.db
+          DATA_DIR: /tmp/pdfchat-ci-data
+        run: |
+          rm -f /tmp/pdfchat-ci-migration.db
+          python -c "from app.core.db import init_db; init_db(); print('SQLite migrations OK')"
+
+      - name: Migration smoke test (fresh PostgreSQL + pgvector)
+        env:
+          ENVIRONMENT: development
+          SECRET_KEY: ci-migration-smoke-secret-0123456789abcdef
+          SEED_DEMO_ON_STARTUP: "false"
+          RATE_LIMIT_ENABLED: "false"
+          DATABASE_URL: postgresql+psycopg://pdfchat:pdfchat@localhost:5432/pdfchat
+          DATA_DIR: /tmp/pdfchat-ci-pgdata
+        run: python -c "from app.core.db import init_db; init_db(); print('PostgreSQL migrations OK')"
+
+  backend-docker:
+    name: Backend Docker Image Check (Cloudflare Containers ready)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          tags: pdfchat-api:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   frontend-checks:
-    name: Frontend Typecheck & Cloudflare Build
+    name: Frontend Typecheck, Audit & Cloudflare Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -62,10 +128,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -76,23 +142,33 @@ jobs:
         run: npx cf workers types
 
       - name: TypeScript typecheck
-        run: npx tsc --noEmit --incremental false
+        run: npm run typecheck
+
+      - name: Production dependency audit (high severity gate)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Sync PDF.js worker
+        run: npm run copy-pdf-worker
 
       - name: Build Cloudflare Worker (vinext)
         run: npm run build:vinext
 
   deploy-cloudflare:
     name: Deploy Frontend to Cloudflare Workers
-    needs: [backend-tests, frontend-checks]
+    needs: [backend-tests, backend-docker, frontend-checks]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://pdf-chatbot-web.pdfchatbot5.workers.dev
     defaults:
       run:
         working-directory: frontend
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      API_PROXY_TARGET: ${{ secrets.API_PROXY_TARGET || vars.API_PROXY_TARGET || 'http://127.0.0.1:8000' }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      API_PROXY_TARGET: ${{ secrets.API_PROXY_TARGET || vars.API_PROXY_TARGET || '' }}
+      ALLOW_WITHOUT_BACKEND: ${{ inputs.allow_deploy_without_backend || false }}
       NEXT_PUBLIC_FIREBASE_API_KEY: ${{ secrets.NEXT_PUBLIC_FIREBASE_API_KEY || vars.NEXT_PUBLIC_FIREBASE_API_KEY || '' }}
       NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: ${{ secrets.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || vars.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN || '' }}
       NEXT_PUBLIC_FIREBASE_PROJECT_ID: ${{ secrets.NEXT_PUBLIC_FIREBASE_PROJECT_ID || vars.NEXT_PUBLIC_FIREBASE_PROJECT_ID || '' }}
@@ -100,29 +176,61 @@ jobs:
       NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || vars.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID || '' }}
       NEXT_PUBLIC_FIREBASE_APP_ID: ${{ secrets.NEXT_PUBLIC_FIREBASE_APP_ID || vars.NEXT_PUBLIC_FIREBASE_APP_ID || '' }}
     steps:
-      - name: Check Cloudflare deployment secrets
+      - name: Validate Cloudflare deployment configuration
         id: check_secrets
         working-directory: .
         shell: bash
         run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+          missing=()
+          [ -z "${CLOUDFLARE_API_TOKEN}" ] && missing+=("CLOUDFLARE_API_TOKEN (secret)")
+          [ -z "${CLOUDFLARE_ACCOUNT_ID}" ] && missing+=("CLOUDFLARE_ACCOUNT_ID (secret or variable)")
+
+          backend_valid=true
+          if [ -z "${API_PROXY_TARGET}" ] || [[ "${API_PROXY_TARGET}" != https://* ]] || [[ "${API_PROXY_TARGET}" == *localhost* ]] || [[ "${API_PROXY_TARGET}" == *127.0.0.1* ]] || [[ "${API_PROXY_TARGET}" == *0.0.0.0* ]]; then
+            backend_valid=false
+            if [ "${ALLOW_WITHOUT_BACKEND}" != "true" ]; then
+              missing+=("API_PROXY_TARGET (public https:// backend URL, secret or variable)")
+            fi
+          fi
+
+          fb_status="configured"
+          if [ -z "${NEXT_PUBLIC_FIREBASE_API_KEY}" ] || [ -z "${NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN}" ] || [ -z "${NEXT_PUBLIC_FIREBASE_PROJECT_ID}" ] || [ -z "${NEXT_PUBLIC_FIREBASE_APP_ID}" ]; then
+            fb_status="not yet configured (Google/Firebase login button hidden until set)"
+          fi
+
+          if [ "${#missing[@]}" -gt 0 ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Skipping Cloudflare deploy because CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not set in GitHub Actions secrets."
-            echo "### Cloudflare deploy skipped" >> "$GITHUB_STEP_SUMMARY"
-            echo "Add repository secrets \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` (plus \`API_PROXY_TARGET\` and \`NEXT_PUBLIC_FIREBASE_*\`) to enable automatic deployment." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Skipping Cloudflare deploy; missing: ${missing[*]}"
+            {
+              echo "### Cloudflare deploy skipped"
+              echo ""
+              echo "Target URL: \`${CLOUDFLARE_WORKER_URL}\`"
+              echo ""
+              echo "Missing required configuration:"
+              for item in "${missing[@]}"; do
+                echo "- \`${item}\`"
+              done
+              echo ""
+              echo "Firebase status: ${fb_status}"
+              echo ""
+              echo "See \`DEPLOYMENT.md\` for full Cloudflare + Firebase setup steps."
+            } >> "$GITHUB_STEP_SUMMARY"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
+            if [ "${backend_valid}" = "false" ]; then
+              echo "::warning::Deploying frontend without a public HTTPS API_PROXY_TARGET (workflow_dispatch override). API calls will fail until API_PROXY_TARGET is configured."
+            fi
           fi
 
       - name: Checkout repository
         if: steps.check_secrets.outputs.ready == 'true'
         uses: actions/checkout@v4
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         if: steps.check_secrets.outputs.ready == 'true'
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -130,6 +238,25 @@ jobs:
         if: steps.check_secrets.outputs.ready == 'true'
         run: npm ci
 
-      - name: Deploy with vinext-cloudflare
+      - name: Sync PDF.js worker
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npm run copy-pdf-worker
+
+      - name: Build and deploy with vinext-cloudflare
         if: steps.check_secrets.outputs.ready == 'true'
         run: npm run deploy:vinext
+
+      - name: Smoke check deployed frontend
+        if: steps.check_secrets.outputs.ready == 'true'
+        shell: bash
+        run: |
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 "${CLOUDFLARE_WORKER_URL}" || echo "000")
+          echo "GET ${CLOUDFLARE_WORKER_URL} -> HTTP ${status}"
+          {
+            echo "### Cloudflare deploy completed"
+            echo ""
+            echo "- Worker: \`${CLOUDFLARE_WORKER_NAME}\`"
+            echo "- URL: ${CLOUDFLARE_WORKER_URL}"
+            echo "- Smoke check HTTP status: \`${status}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          test "${status}" -ge 200 -a "${status}" -lt 400

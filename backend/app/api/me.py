@@ -19,6 +19,7 @@ from app.core.db import get_db
 from app.core.security import clear_auth_cookies, hash_password, verify_password
 from app.core.storage import get_storage
 from app.models import (
+    ApiKey,
     Collection,
     Conversation,
     ConversationDocument,
@@ -93,7 +94,7 @@ def update_me(
         avatar = (payload.avatar_url or "").strip()
         if avatar and not (avatar.startswith("https://") or avatar.startswith("http://")):
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Avatar URL must start with http:// or https://.",
             )
         db_user.avatar_url = avatar or None
@@ -107,7 +108,7 @@ def update_me(
             field = ".".join(str(p) for p in first.get("loc", []))
             message = str(first.get("msg", "Invalid value.")).replace("Value error, ", "")
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"{field}: {message}" if field else message,
             )
         stored_extra = {
@@ -160,6 +161,11 @@ def change_password(
     ).all()
     for session in others:
         session.revoked_at = utcnow()
+    db.execute(
+        update(ApiKey)
+        .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+        .values(revoked_at=utcnow())
+    )
     db.commit()
     return {"message": "Password updated. Other devices have been signed out."}
 

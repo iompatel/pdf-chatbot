@@ -128,6 +128,40 @@ def _password_reset_gate(request: Request, user: User) -> None:
         )
 
 
+def _email_verification_gate(request: Request, db: Session, user: User) -> None:
+    if user.email_verified:
+        return
+    from app.core.config import get_settings
+    from app.services.runtime_config import get_setting
+
+    settings = get_settings()
+    if not bool(get_setting(db, "smtp_host", settings.smtp_host)):
+        return
+    prefix = settings.api_prefix
+    path = request.url.path
+    method = request.method.upper()
+    allowed = (
+        (method, path)
+        in {
+            ("GET", f"{prefix}/me"),
+            ("GET", f"{prefix}/me/sessions"),
+            ("GET", f"{prefix}/mfa/status"),
+            ("GET", f"{prefix}/auth/providers"),
+            ("GET", f"{prefix}/config/public"),
+            ("POST", f"{prefix}/auth/verify-email/request"),
+            ("POST", f"{prefix}/me/change-password"),
+            ("POST", f"{prefix}/auth/logout"),
+            ("POST", f"{prefix}/auth/refresh"),
+        }
+        or (path.startswith(f"{prefix}/me/sessions") and method in {"GET", "DELETE"})
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before continuing. Check your inbox or request a new verification email.",
+        )
+
+
 def _maintenance_blocked(db: Session, user: User) -> bool:
     from app.services.runtime_config import get_setting
 
@@ -223,6 +257,7 @@ def _api_key_user(request: Request) -> User:
             user.last_active_at = now
             db.commit()
         _password_reset_gate(request, user)
+        _email_verification_gate(request, db, user)
         request.state.api_key_id = key.id
         request.state.api_key_scopes = scopes
         request.state.user_id = user.id
@@ -296,6 +331,7 @@ def get_current_user(request: Request) -> User:
             user.last_active_at = now
             db.commit()
         _password_reset_gate(request, user)
+        _email_verification_gate(request, db, user)
         request.state.session_id = session.id
         request.state.user_id = user.id
         claimed_impersonator = payload.get("impersonator_id")
@@ -332,6 +368,23 @@ def require_role(*allowed_roles: str):
 require_moderator = require_role("moderator", "admin", "super_admin")
 require_admin = require_role("admin", "super_admin")
 require_super_admin = require_role("super_admin")
+
+
+def manageable_owner_clause(actor: User, owner_column):
+    """SQL predicate limiting rows to owners the actor is allowed to manage."""
+    if (actor.role or "user") == "super_admin":
+        return None
+    if (actor.role or "user") == "admin":
+        return owner_column.not_in(select(User.id).where(User.role.in_(ADMIN_ROLES)))
+    return owner_column.in_(select(User.id).where(User.role == "user"))
+
+
+def reject_impersonation(request: Request) -> None:
+    if getattr(request.state, "impersonator_id", None):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This action can't be performed while impersonating another account.",
+        )
 
 
 def enforce_not_self_lockout(actor: User, target_id: str, *, action: str = "modify") -> None:
@@ -452,7 +505,3 @@ def find_active_refresh_session(db: Session, raw_token: str | None) -> UserSessi
 
 def select_session_by_hash(db: Session, token_hash: str) -> Any:
     return select(UserSession).where(UserSession.refresh_token_hash == token_hash)
-
-
-def has_auth_cookie(request: Request) -> bool:
-    return bool(request.cookies.get(ACCESS_COOKIE) or request.cookies.get(REFRESH_COOKIE))

@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import require_admin
+from app.api.deps import ensure_can_manage_user, manageable_owner_clause, require_admin
 from app.core.db import get_db
 from app.models import (
     Document,
@@ -43,6 +43,9 @@ def admin_list_shares(
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     stmt = select(ShareLink, User).join(User, User.id == ShareLink.owner_id)
+    visibility = manageable_owner_clause(actor, ShareLink.owner_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\")))
@@ -89,6 +92,9 @@ def admin_revoke_share(
     link = db.get(ShareLink, share_id)
     if link is None:
         raise HTTPException(status_code=404, detail="Share link not found.")
+    link_owner = db.get(User, link.owner_id)
+    if link_owner is not None:
+        ensure_can_manage_user(actor, link_owner)
     before = {"revoked_at": iso(link.revoked_at), "active": link.revoked_at is None}
     if link.revoked_at is None:
         link.revoked_at = utcnow()
@@ -115,6 +121,9 @@ def admin_list_decks(
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     stmt = select(FlashcardDeck, User).join(User, User.id == FlashcardDeck.user_id)
+    visibility = manageable_owner_clause(actor, FlashcardDeck.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(
@@ -159,6 +168,9 @@ def admin_delete_deck(
     deck = db.get(FlashcardDeck, deck_id)
     if deck is None:
         raise HTTPException(status_code=404, detail="Flashcard deck not found.")
+    deck_owner = db.get(User, deck.user_id)
+    if deck_owner is not None:
+        ensure_can_manage_user(actor, deck_owner)
     before = {"title": deck.title, "owner_id": deck.user_id}
     db.delete(deck)
     record_audit(
@@ -183,6 +195,9 @@ def admin_list_workspaces(
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     stmt = select(Workspace)
+    visibility = manageable_owner_clause(actor, Workspace.owner_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(Workspace.name.ilike(needle, escape="\\"), Workspace.slug.ilike(needle, escape="\\")))
@@ -243,6 +258,9 @@ def admin_update_workspace(
     ws = db.get(Workspace, workspace_id)
     if ws is None:
         raise HTTPException(status_code=404, detail="Workspace not found.")
+    ws_owner = db.get(User, ws.owner_id)
+    if ws_owner is not None:
+        ensure_can_manage_user(actor, ws_owner)
     before = {"name": ws.name, "is_suspended": ws.is_suspended}
     fields = payload.model_fields_set
     if "name" in fields and payload.name:
@@ -285,6 +303,9 @@ def admin_delete_workspace(
     ws = db.get(Workspace, workspace_id)
     if ws is None:
         raise HTTPException(status_code=404, detail="Workspace not found.")
+    ws_owner = db.get(User, ws.owner_id)
+    if ws_owner is not None:
+        ensure_can_manage_user(actor, ws_owner)
     before = {"name": ws.name, "slug": ws.slug, "owner_id": ws.owner_id}
     db.delete(ws)
     record_audit(

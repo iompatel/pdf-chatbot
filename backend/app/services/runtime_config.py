@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+from datetime import timezone
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes
@@ -266,23 +267,6 @@ def setting_out(row: SystemSetting) -> dict[str, Any]:
     }
 
 
-def setting_defaults_out() -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for key in DEFAULT_KEYS:
-        value = _default_value(key)
-        is_secret = key in SECRET_KEYS
-        out.append(
-            {
-                "key": key,
-                "value": mask_secret(value) if is_secret and value else ("" if is_secret and not value else value),
-                "is_secret": is_secret,
-                "category": SETTING_CATEGORIES.get(key, "general"),
-                "source": "default",
-            }
-        )
-    return out
-
-
 # --------------------------------------------------------------------------- feature flags / announcements
 
 
@@ -309,15 +293,22 @@ def is_feature_enabled(db: Session, key: str, user: Any = None) -> bool:
 def active_announcements(db: Session, *, role: str | None = None) -> list[dict[str, Any]]:
     from app.models import Announcement
 
+    def _naive(value: Any) -> Any:
+        if value is not None and getattr(value, "tzinfo", None) is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+
     now = utcnow()
     rows = db.scalars(select(Announcement).where(Announcement.is_active.is_(True))).all()
     out: list[dict[str, Any]] = []
     for row in rows:
         if row.target_role and row.target_role != role:
             continue
-        if row.starts_at is not None and row.starts_at > now:
+        starts_at = _naive(row.starts_at)
+        ends_at = _naive(row.ends_at)
+        if starts_at is not None and starts_at > now:
             continue
-        if row.ends_at is not None and row.ends_at < now:
+        if ends_at is not None and ends_at < now:
             continue
         out.append(
             {

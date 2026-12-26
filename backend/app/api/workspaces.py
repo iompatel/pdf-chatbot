@@ -78,7 +78,14 @@ def _doc_count(db: Session, workspace_id: str) -> int:
     )
 
 
-def _workspace_out(db: Session, ws: Workspace, role: str) -> dict[str, Any]:
+def _workspace_out(
+    db: Session,
+    ws: Workspace,
+    role: str,
+    *,
+    member_count: int | None = None,
+    document_count: int | None = None,
+) -> dict[str, Any]:
     return {
         "id": ws.id,
         "name": ws.name,
@@ -87,8 +94,8 @@ def _workspace_out(db: Session, ws: Workspace, role: str) -> dict[str, Any]:
         "storage_quota_bytes": ws.storage_quota_bytes,
         "is_suspended": ws.is_suspended,
         "role": role,
-        "member_count": _member_count(db, ws.id),
-        "document_count": _doc_count(db, ws.id),
+        "member_count": member_count if member_count is not None else _member_count(db, ws.id),
+        "document_count": document_count if document_count is not None else _doc_count(db, ws.id),
         "created_at": iso(ws.created_at),
         "updated_at": iso(ws.updated_at),
     }
@@ -146,7 +153,35 @@ def list_workspaces(
         .where(WorkspaceMember.user_id == user.id)
         .order_by(Workspace.created_at.desc())
     ).all()
-    return {"items": [_workspace_out(db, ws, "owner" if ws.owner_id == user.id else role) for ws, role in rows]}
+    ids = [ws.id for ws, _role in rows]
+    if not ids:
+        return {"items": []}
+    member_counts = dict(
+        db.execute(
+            select(WorkspaceMember.workspace_id, func.count(WorkspaceMember.user_id))
+            .where(WorkspaceMember.workspace_id.in_(ids))
+            .group_by(WorkspaceMember.workspace_id)
+        ).all()
+    )
+    doc_counts = dict(
+        db.execute(
+            select(Document.workspace_id, func.count(Document.id))
+            .where(Document.workspace_id.in_(ids))
+            .group_by(Document.workspace_id)
+        ).all()
+    )
+    return {
+        "items": [
+            _workspace_out(
+                db,
+                ws,
+                "owner" if ws.owner_id == user.id else role,
+                member_count=int(member_counts.get(ws.id, 0)),
+                document_count=int(doc_counts.get(ws.id, 0)),
+            )
+            for ws, role in rows
+        ]
+    }
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -172,34 +207,26 @@ def my_pending_invites(
     db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> dict[str, Any]:
     now = utcnow()
-    invites = db.scalars(
-        select(WorkspaceInvite)
+    invites = db.execute(
+        select(WorkspaceInvite, Workspace)
+        .join(Workspace, Workspace.id == WorkspaceInvite.workspace_id)
         .where(
-            func.lower(WorkspaceInvite.email) == user.email.lower(),
+            WorkspaceInvite.email == user.email.lower(),
             WorkspaceInvite.accepted_at.is_(None),
         )
         .order_by(WorkspaceInvite.created_at.desc())
     ).all()
     items = []
-    for invite in invites:
+    for invite, ws in invites:
         if invite.expires_at is not None and invite.expires_at <= now:
-            continue
-        ws = db.get(Workspace, invite.workspace_id)
-        if ws is None:
             continue
         items.append({**_invite_out(invite), "workspace_name": ws.name, "workspace_slug": ws.slug})
     return {"items": items}
 
 
-@router.post("/invites/accept")
-def accept_invite(
-    payload: InviteAccept,
-    db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
+def _accept_invite_row(
+    db: Session, invite: WorkspaceInvite | None, user: User
 ) -> dict[str, Any]:
-    invite = db.scalar(
-        select(WorkspaceInvite).where(WorkspaceInvite.token_hash == hash_token(payload.token))
-    )
     if invite is None:
         raise HTTPException(status_code=404, detail="Invite not found.")
     if invite.accepted_at is not None:
@@ -226,6 +253,28 @@ def accept_invite(
     effective_role = "owner" if ws.owner_id == user.id else (member.role if member else invite.role)
     db.commit()
     return {"workspace": _workspace_out(db, ws, effective_role)}
+
+
+@router.post("/invites/accept")
+def accept_invite(
+    payload: InviteAccept,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    invite = db.scalar(
+        select(WorkspaceInvite).where(WorkspaceInvite.token_hash == hash_token(payload.token))
+    )
+    return _accept_invite_row(db, invite, user)
+
+
+@router.post("/invites/{invite_id}/accept")
+def accept_invite_by_id(
+    invite_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    invite = db.get(WorkspaceInvite, invite_id)
+    return _accept_invite_row(db, invite, user)
 
 
 @router.get("/{workspace_id}")
@@ -328,7 +377,7 @@ def add_member(
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     ws, _member = _require_role(db, workspace_id, user, {"owner"})
-    target = db.scalar(select(User).where(func.lower(User.email) == payload.email.strip().lower()))
+    target = db.scalar(select(User).where(User.email == payload.email.strip().lower()))
     if target is None:
         raise HTTPException(status_code=404, detail="No user with that email exists. Send an invite instead.")
     if target.status != "active":
@@ -408,7 +457,7 @@ def create_invite(
     email = payload.email.strip().lower()
     if "@" not in email:
         raise HTTPException(status_code=422, detail="Enter a valid email address.")
-    existing_user = db.scalar(select(User).where(func.lower(User.email) == email))
+    existing_user = db.scalar(select(User).where(User.email == email))
     if existing_user is not None and _membership(db, ws.id, existing_user.id) is not None:
         raise HTTPException(status_code=409, detail="That user is already a workspace member.")
     token = generate_token(32)

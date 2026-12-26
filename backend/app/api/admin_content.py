@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Text, cast, func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import ensure_can_manage_user, require_moderator
+from app.api.deps import ensure_can_manage_user, manageable_owner_clause, require_moderator
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.sql_utils import json_array_contains
@@ -39,7 +39,7 @@ from app.serializers import (
 from app.services.audit import record_audit
 from app.services.embeddings import get_embedder
 from app.services.ingestion import PROCESSING_STATUSES, ingestion_manager
-from app.services.limits import increment_usage, resolve_user_limits
+from app.services.limits import increment_usage, resolve_user_limits, serialize_sqlite_uploads
 from app.services.parsers import (
     ALLOWED_CONTENT_TYPES,
     MIME_BY_EXTENSION,
@@ -177,6 +177,9 @@ def admin_list_documents(
         .outerjoin(User, User.id == Document.user_id)
         .outerjoin(Collection, Collection.id == Document.collection_id)
     )
+    visibility = manageable_owner_clause(actor, Document.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(
@@ -223,6 +226,7 @@ def admin_list_documents(
 
 
 @router.post("/documents", status_code=status.HTTP_201_CREATED)
+@serialize_sqlite_uploads
 def admin_upload_document(
     request: Request,
     files: list[UploadFile] = File(...),
@@ -240,16 +244,19 @@ def admin_upload_document(
         col = db.get(Collection, collection_id_clean)
         if col is None or col.user_id != target.id:
             raise HTTPException(status_code=404, detail="Collection not found for this owner.")
-    from app.api.documents import _safe_filename, _store_admin_or_user_document, _title_from_filename
+    from sqlalchemy.exc import IntegrityError
+    import hashlib
+    from app.api.documents import _safe_filename, _title_from_filename
 
     limits = resolve_user_limits(db, target)
+    storage = get_storage()
     items: list[dict[str, Any]] = []
     settings = get_settings()
     if len(files) > settings.max_files_per_batch:
         raise HTTPException(status_code=400, detail=f"Upload at most {settings.max_files_per_batch} files at a time.")
     for upload in files:
         filename = _safe_filename(upload.filename or "document.pdf")
-        item: dict[str, Any] = {"filename": filename, "document": None, "error": None}
+        item: dict[str, Any] = {"filename": filename, "document": None, "error": None, "error_code": None}
         try:
             data = upload.file.read(limits["max_file_mb"] * 1024 * 1024 + 1)
         finally:
@@ -259,21 +266,19 @@ def admin_upload_document(
                 pass
         if not data:
             item["error"] = "File is empty."
+            item["error_code"] = "EMPTY_FILE"
             items.append(item)
             continue
         if len(data) > limits["max_file_mb"] * 1024 * 1024:
             item["error"] = f"File exceeds {limits['max_file_mb']} MB limit."
-            items.append(item)
-            continue
-        db.execute(select(User.id).where(User.id == target.id).with_for_update())
-        if storage_used_bytes(db, target.id) + len(data) > limits["storage_quota_bytes"]:
-            item["error"] = "Upload would exceed the user's storage quota."
+            item["error_code"] = "FILE_TOO_LARGE"
             items.append(item)
             continue
         ext = extension_of(filename)
         ctype = (upload.content_type or "").split(";")[0].strip().lower()
         if ext not in SUPPORTED_EXTENSIONS or ctype not in ALLOWED_CONTENT_TYPES:
             item["error"] = "Unsupported file type."
+            item["error_code"] = "INVALID_TYPE"
             items.append(item)
             continue
         try:
@@ -281,41 +286,105 @@ def admin_upload_document(
             meta = inspect_file(data, filename=filename)
         except PdfError as exc:
             item["error"] = str(exc)
+            item["error_code"] = "INVALID_PDF"
             items.append(item)
             continue
         page_count = int(meta.get("page_count") or 0)
-        if page_count > limits["max_pages"]:
-            item["error"] = f"Exceeds {limits['max_pages']} page limit."
+        requires_password = bool(meta.get("requires_password"))
+        if page_count == 0 and not requires_password:
+            item["error"] = "This file has no readable pages."
+            item["error_code"] = "INVALID_PDF"
             items.append(item)
             continue
-        import hashlib
-
+        if page_count > limits["max_pages"]:
+            item["error"] = f"Exceeds {limits['max_pages']} page limit."
+            item["error_code"] = "PAGE_LIMIT"
+            items.append(item)
+            continue
         sha = hashlib.sha256(data).hexdigest()
         if db.scalar(select(Document.id).where(Document.user_id == target.id, Document.sha256_hash == sha)):
             item["error"] = "Duplicate document for this user."
+            item["error_code"] = "DUPLICATE"
             items.append(item)
             continue
-        doc = _store_admin_or_user_document(
-            db, target, filename=filename, data=data, collection_id=collection_id_clean
-        )
-        if meta.get("title"):
-            doc.title = str(meta["title"])[:300]
-        elif not doc.title:
-            doc.title = _title_from_filename(filename)
-        doc.page_count = page_count or None
-        db.commit()
-        db.refresh(doc)
-        increment_usage(db, target.id, uploads=1)
-        _audit(
-            db,
-            actor,
-            "document.upload",
-            "document",
-            doc.id,
-            request,
-            after={"title": doc.title, "owner_id": target.id, "filename": filename},
-        )
-        db.commit()
+        db.execute(select(User.id).where(User.id == target.id).with_for_update())
+        if storage_used_bytes(db, target.id) + len(data) > limits["storage_quota_bytes"]:
+            item["error"] = "Upload would exceed the user's storage quota."
+            item["error_code"] = "QUOTA_EXCEEDED"
+            items.append(item)
+            continue
+        key = ""
+        doc: Document | None = None
+        try:
+            meta_title = str(meta.get("title") or "").strip()
+            doc = Document(
+                user_id=target.id,
+                collection_id=collection_id_clean,
+                title=(meta_title or _title_from_filename(filename))[:300],
+                original_name=filename,
+                storage_key="pending",
+                sha256_hash=sha,
+                size_bytes=len(data),
+                page_count=page_count or None,
+                tags=[],
+            )
+            db.add(doc)
+            db.flush()
+            key = f"{target.id}/{doc.id}{ext or '.pdf'}"
+            doc.storage_key = key
+            storage.save(key, data)
+            if requires_password:
+                doc.requires_password = True
+                doc.status = "failed"
+                doc.progress_pct = 0
+                doc.stage_message = "Password required"
+                doc.error_message = "This PDF is password-protected. Enter the password to unlock it."
+            increment_usage(db, target.id, uploads=1)
+            _audit(
+                db,
+                actor,
+                "document.upload",
+                "document",
+                doc.id,
+                request,
+                after={
+                    "title": doc.title,
+                    "owner_id": target.id,
+                    "filename": filename,
+                    "requires_password": requires_password,
+                },
+            )
+            db.commit()
+            db.refresh(doc)
+        except IntegrityError:
+            db.rollback()
+            if key:
+                try:
+                    storage.delete(key)
+                except Exception:
+                    pass
+            item["error"] = "Duplicate document for this user."
+            item["error_code"] = "DUPLICATE"
+            items.append(item)
+            continue
+        except Exception:
+            db.rollback()
+            if key:
+                try:
+                    storage.delete(key)
+                except Exception:
+                    pass
+            item["error"] = "Could not save this file. Please try again."
+            item["error_code"] = "STORAGE_ERROR"
+            items.append(item)
+            continue
+
+        if requires_password:
+            item["error_code"] = "PASSWORD_REQUIRED"
+            item["document"] = _admin_doc(doc, target)
+            items.append(item)
+            continue
+
         ingestion_manager.enqueue(doc.id)
         db.expire_all()
         fresh = db.get(Document, doc.id) or doc
@@ -601,16 +670,29 @@ def admin_list_collections(
         .join(User, User.id == Collection.user_id)
         .outerjoin(Document, Document.collection_id == Collection.id)
     )
+    visibility = manageable_owner_clause(actor, Collection.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(Collection.name.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))
     if owner_id:
         stmt = stmt.where(Collection.user_id == owner_id)
+    count_filters = []
+    if visibility is not None:
+        count_filters.append(visibility)
+    if search and search.strip():
+        count_needle = like_pattern(search.strip())
+        count_filters.append(
+            or_(Collection.name.ilike(count_needle, escape="\\"), User.email.ilike(count_needle, escape="\\"))
+        )
+    if owner_id:
+        count_filters.append(Collection.user_id == owner_id)
     count_stmt = select(func.count()).select_from(
-        select(Collection.id).join(User, User.id == Collection.user_id).where(
-            *([or_(Collection.name.ilike(like_pattern(search.strip()), escape="\\"), User.email.ilike(like_pattern(search.strip()), escape="\\"))] if search and search.strip() else []),
-            *([Collection.user_id == owner_id] if owner_id else []),
-        ).subquery()
+        select(Collection.id)
+        .join(User, User.id == Collection.user_id)
+        .where(*count_filters)
+        .subquery()
     )
     total = int(db.scalar(count_stmt) or 0)
     rows = db.execute(
@@ -700,14 +782,9 @@ def admin_update_collection(
     if "icon" in fields and payload.icon:
         col.icon = payload.icon
     if "parent_id" in fields:
-        parent_id = (payload.parent_id or "").strip() or None
-        if parent_id == col.id:
-            raise HTTPException(status_code=422, detail="A collection can't be its own parent.")
-        if parent_id:
-            parent = db.get(Collection, parent_id)
-            if parent is None or parent.user_id != col.user_id:
-                raise HTTPException(status_code=404, detail="Parent collection not found.")
-        col.parent_id = parent_id
+        from app.api.collections import _validate_parent
+
+        col.parent_id = _validate_parent(db, col.user_id, payload.parent_id, self_id=col.id)
     if "is_smart" in fields and payload.is_smart is not None:
         col.is_smart = payload.is_smart
     if "smart_rules_json" in fields:
@@ -768,24 +845,10 @@ def admin_list_conversations(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    # Portable low-confidence count subquery.
-    low_sq = (
-        select(Message.conversation_id.label("cid"), func.count(Message.id).label("low_count"))
-        .where(Message.low_confidence.is_(True))
-        .group_by(Message.conversation_id)
-        .subquery()
-    )
-    cnt_sq = (
-        select(Message.conversation_id.label("cid"), func.count(Message.id).label("msg_count"))
-        .group_by(Message.conversation_id)
-        .subquery()
-    )
-    stmt = (
-        select(Conversation, User, func.coalesce(cnt_sq.c.msg_count, 0), func.coalesce(low_sq.c.low_count, 0))
-        .join(User, User.id == Conversation.user_id)
-        .outerjoin(cnt_sq, cnt_sq.c.cid == Conversation.id)
-        .outerjoin(low_sq, low_sq.c.cid == Conversation.id)
-    )
+    stmt = select(Conversation, User).join(User, User.id == Conversation.user_id)
+    visibility = manageable_owner_clause(actor, Conversation.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(Conversation.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\")))
@@ -801,10 +864,33 @@ def admin_list_conversations(
     rows = db.execute(
         stmt.order_by(Conversation.last_msg_at.desc(), Conversation.id.desc()).limit(limit).offset(offset)
     ).all()
+    conv_ids = [conv.id for conv, _owner in rows]
+    msg_counts = (
+        dict(
+            db.execute(
+                select(Message.conversation_id, func.count(Message.id))
+                .where(Message.conversation_id.in_(conv_ids))
+                .group_by(Message.conversation_id)
+            ).all()
+        )
+        if conv_ids
+        else {}
+    )
+    low_counts = (
+        dict(
+            db.execute(
+                select(Message.conversation_id, func.count(Message.id))
+                .where(Message.conversation_id.in_(conv_ids), Message.low_confidence.is_(True))
+                .group_by(Message.conversation_id)
+            ).all()
+        )
+        if conv_ids
+        else {}
+    )
     items = []
-    for conv, owner, msg_count, low_count in rows:
-        card = conversation_out(conv, message_count=int(msg_count or 0))
-        card["low_confidence_count"] = int(low_count or 0)
+    for conv, owner in rows:
+        card = conversation_out(conv, message_count=int(msg_counts.get(conv.id, 0)))
+        card["low_confidence_count"] = int(low_counts.get(conv.id, 0))
         card["owner"] = _owner(owner)
         items.append(card)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
@@ -924,6 +1010,9 @@ def admin_list_saved(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     stmt = select(SavedNote, User).join(User, User.id == SavedNote.user_id)
+    visibility = manageable_owner_clause(actor, SavedNote.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(
@@ -1076,6 +1165,9 @@ def admin_list_quizzes(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     stmt = select(QuizAttempt, User).join(User, User.id == QuizAttempt.user_id)
+    visibility = manageable_owner_clause(actor, QuizAttempt.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(QuizAttempt.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))

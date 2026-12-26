@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import BinaryIO
@@ -138,14 +137,3 @@ def get_storage() -> StorageBackend:
         else:
             _storage = LocalStorage(settings.upload_path)
     return _storage
-
-
-def reset_storage() -> None:
-    global _storage
-    _storage = None
-
-
-def delete_upload_dir_contents() -> None:  # pragma: no cover - utility
-    settings = get_settings()
-    if settings.upload_path.exists():
-        shutil.rmtree(settings.upload_path, ignore_errors=True)

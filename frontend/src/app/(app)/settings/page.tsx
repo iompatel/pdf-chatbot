@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth, useTheme, useToast } from "@/components/providers";
-import { ModalSheet, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
+import { ModalSheet, PromptDialog, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
 import AvatarPicker from "@/components/kokonutui/avatar-picker";
 import UndoButton from "@/components/kokonutui/undo-button";
 import {
@@ -11,16 +11,18 @@ import {
   deleteAccount,
   downloadAccountExport,
   listSessions,
+  listShares,
   mfaDisable,
   mfaEnable,
   mfaSetup,
   mfaStatus,
   requestEmailVerification,
   revokeSession as revokeSessionApi,
+  revokeShare,
   updatePreferences,
   updateProfile,
 } from "@/lib/backend";
-import type { SessionInfo, User } from "@/lib/types";
+import type { SessionInfo, ShareLinkInfo, User } from "@/lib/types";
 import { formatRelativeTime, getInitials } from "@/lib/utils";
 
 export default function SettingsPage() {
@@ -33,6 +35,7 @@ export default function SettingsPage() {
   const [inlineCitations, setInlineCitations] = useState(user?.preferences?.inline_citations ?? true);
   const [topK, setTopK] = useState(user?.preferences?.top_k ?? 6);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [shares, setShares] = useState<ShareLinkInfo[]>([]);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
@@ -47,6 +50,11 @@ export default function SettingsPage() {
   const [mfaPending, setMfaPending] = useState<{ secret: string; otpauth_url: string; recovery_codes: string[] } | null>(null);
   const [mfaCode, setMfaCode] = useState("");
   const [mfaBusy, setMfaBusy] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [mfaDisableOpen, setMfaDisableOpen] = useState(false);
+  const [mfaDisableMethod, setMfaDisableMethod] = useState<"password" | "code" | "recovery">("password");
+  const [mfaDisableInput, setMfaDisableInput] = useState("");
+  const [mfaDisableError, setMfaDisableError] = useState<string | null>(null);
 
   useEffect(() => {
     if (user) {
@@ -57,6 +65,9 @@ export default function SettingsPage() {
     }
     listSessions()
       .then((items) => setSessions(items))
+      .catch(() => {});
+    listShares()
+      .then((items) => setShares(items))
       .catch(() => {});
     mfaStatus()
       .then((data) => setMfaEnabled(Boolean(data.enabled)))
@@ -83,19 +94,38 @@ export default function SettingsPage() {
     }
   };
 
-  const handleDeleteAccount = async () => {
-    if (!confirm("Delete your account, all PDFs, vectors, and chat history permanently?")) return;
+  const handleRevokeShare = async (id: string) => {
     try {
-      const password = user?.has_password
-        ? window.prompt("Confirm your password to delete your account") || ""
-        : undefined;
-      if (user?.has_password && !password) return;
+      await revokeShare(id);
+      setShares((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, active: false, revoked_at: new Date().toISOString() } : item,
+        ),
+      );
+      toast("Share link revoked", "info");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    }
+  };
+
+  const performDeleteAccount = async (password?: string) => {
+    try {
       await deleteAccount(password);
+      setDeleteOpen(false);
       setUser(null);
       router.replace("/login");
     } catch (err) {
       toast((err as Error).message, "error");
     }
+  };
+
+  const handleDeleteAccount = () => {
+    if (!confirm("Delete your account, all PDFs, vectors, and chat history permanently?")) return;
+    if (!user?.has_password) {
+      void performDeleteAccount(undefined);
+      return;
+    }
+    setDeleteOpen(true);
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -202,16 +232,43 @@ export default function SettingsPage() {
     }
   };
 
-  const handleMfaDisable = async () => {
-    const code = window.prompt("Enter an authenticator code or password to disable 2FA") || "";
-    if (!code) return;
+  const handleMfaDisable = () => {
+    setMfaDisableMethod(user?.has_password ? "password" : "code");
+    setMfaDisableInput("");
+    setMfaDisableError(null);
+    setMfaDisableOpen(true);
+  };
+
+  const disableMfaWithCode = async (
+    code: string,
+    method: "password" | "code" | "recovery" = mfaDisableMethod,
+  ) => {
+    const trimmed = code.trim();
+    if (!trimmed) return;
     setMfaBusy(true);
+    setMfaDisableError(null);
     try {
-      await mfaDisable(/^\d{6}$/.test(code.trim()) ? { code: code.trim() } : { password: code });
+      let payload: { password?: string; code?: string; recovery_code?: string };
+      if (method === "recovery") {
+        payload = { recovery_code: trimmed };
+      } else if (method === "code") {
+        payload = { code: trimmed };
+      } else if (/^\d{6}$/.test(trimmed)) {
+        payload = { code: trimmed };
+      } else if (/^[a-f0-9]{4,8}-[a-f0-9]{4,8}$/i.test(trimmed) || !user?.has_password) {
+        payload = { recovery_code: trimmed };
+      } else {
+        payload = { password: trimmed };
+      }
+      await mfaDisable(payload);
       setMfaEnabled(false);
+      setMfaDisableOpen(false);
+      setMfaDisableInput("");
       toast("Two-factor authentication disabled", "info");
     } catch (err) {
-      toast((err as Error).message, "error");
+      const message = (err as Error).message || "Could not disable two-factor authentication.";
+      setMfaDisableError(message);
+      toast(message, "error");
     } finally {
       setMfaBusy(false);
     }
@@ -485,6 +542,45 @@ export default function SettingsPage() {
             </div>
           </section>
 
+          <section className="space-y-2">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+              Shared links
+            </p>
+            <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
+              {shares.length === 0 ? (
+                <p className="px-4 py-3.5 text-[12.5px] text-[var(--text-tertiary)]">
+                  No share links yet. Links you create from chats, notes, quizzes, or documents appear here.
+                </p>
+              ) : (
+                shares.map((s) => (
+                  <div key={s.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
+                    <div className="min-w-0">
+                      <p className="text-[13.5px] font-semibold capitalize">{s.resource_type.replace("_", " ")}</p>
+                      <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                        {s.active
+                          ? `Active · ${s.view_count} view${s.view_count === 1 ? "" : "s"}${
+                              s.expires_at
+                                ? ` · expires ${new Date(s.expires_at).toLocaleDateString()}`
+                                : " · no expiry"
+                            }`
+                          : "Revoked or expired"}
+                      </p>
+                    </div>
+                    {s.active ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleRevokeShare(s.id)}
+                        className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--danger)]"
+                      >
+                        Revoke
+                      </button>
+                    ) : null}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+
           <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
             <button
               onClick={async () => { await logout(); router.replace("/login"); }}
@@ -519,6 +615,96 @@ export default function SettingsPage() {
           submitLabel={avatarBusy ? "Saving…" : "Use this avatar"}
           onComplete={(value) => void handleSaveAvatar(value)}
         />
+      </ModalSheet>
+
+      <PromptDialog
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        title="Delete account"
+        description="Enter your password to permanently delete your account and all data."
+        inputType="password"
+        placeholder="Your password"
+        required
+        confirmLabel="Delete account"
+        onSubmit={(value) => performDeleteAccount(value)}
+      />
+      <ModalSheet
+        open={mfaDisableOpen}
+        onClose={() => {
+          setMfaDisableOpen(false);
+          setMfaDisableError(null);
+        }}
+        title="Disable two-factor authentication"
+        subtitle={
+          user?.has_password
+            ? "Confirm with your password, a 6-digit authenticator code, or a recovery code."
+            : "Confirm with a 6-digit authenticator code or a recovery code."
+        }
+        maxWidth="max-w-md"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void disableMfaWithCode(mfaDisableInput, mfaDisableMethod);
+          }}
+          className="space-y-4"
+        >
+          <SegmentedControl
+            className="w-full"
+            layoutId="mfa-disable-method"
+            value={mfaDisableMethod}
+            onChange={(next) => {
+              setMfaDisableMethod(next);
+              setMfaDisableInput("");
+              setMfaDisableError(null);
+            }}
+            options={[
+              ...(user?.has_password ? [{ value: "password" as const, label: "Password" }] : []),
+              { value: "code" as const, label: "6-digit code" },
+              { value: "recovery" as const, label: "Recovery code" },
+            ]}
+          />
+          <input
+            autoFocus
+            type={mfaDisableMethod === "password" ? "password" : "text"}
+            inputMode={mfaDisableMethod === "code" ? "numeric" : "text"}
+            autoComplete={mfaDisableMethod === "password" ? "current-password" : "one-time-code"}
+            value={mfaDisableInput}
+            onChange={(e) => setMfaDisableInput(e.target.value)}
+            placeholder={
+              mfaDisableMethod === "password"
+                ? "Account password"
+                : mfaDisableMethod === "code"
+                  ? "6-digit authenticator code"
+                  : "8–10 char or hyphenated recovery code"
+            }
+            className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+          />
+          {mfaDisableError && (
+            <div className="rounded-2xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--danger)]">
+              {mfaDisableError}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setMfaDisableOpen(false);
+                setMfaDisableError(null);
+              }}
+              className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={mfaBusy || !mfaDisableInput.trim()}
+              className="ios-btn-primary rounded-full px-4 py-2 text-[13px]"
+            >
+              {mfaBusy ? "Working…" : "Disable 2FA"}
+            </button>
+          </div>
+        </form>
       </ModalSheet>
     </div>
   );

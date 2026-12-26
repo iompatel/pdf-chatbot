@@ -67,16 +67,3 @@ def send_ingestion_failure_email(*, user_email: str | None, document_title: str,
         f"Document: {document_title}\nReason: {error}\n\nOpen your library to retry the upload.",
     )
 
-
-def send_weekly_digest_email(to: str, *, stats: dict) -> bool:
-    lines = [
-        "Your weekly PDFChat study digest",
-        "",
-        f"Documents: {stats.get('documents', 0)}",
-        f"Chat messages: {stats.get('messages', 0)}",
-        f"Quizzes completed: {stats.get('quizzes', 0)}",
-        f"Flashcards reviewed: {stats.get('flashcards_reviewed', 0)}",
-        "",
-        "Keep up the great work!",
-    ]
-    return send_email(to, "Your weekly PDFChat digest", "\n".join(lines))

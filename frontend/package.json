@@ -2,11 +2,17 @@
   "name": "pdf-chatbot-rag-web",
   "version": "1.0.0",
   "private": true,
+  "browserslist": [
+    "defaults",
+    "not IE 11"
+  ],
   "scripts": {
     "dev": "next dev --port 3000",
+    "prebuild": "node scripts/copy-worker.mjs",
     "build": "next build",
     "start": "next start --port 3000",
     "copy-pdf-worker": "node scripts/copy-worker.mjs",
+    "typecheck": "tsc --noEmit --incremental false",
     "dev:vinext": "vite dev --port 3001",
     "build:vinext": "vite build",
     "start:vinext": "vite preview",
@@ -15,10 +21,9 @@
   "dependencies": {
     "@vinext/cloudflare": "^1.5.1",
     "firebase": "^13.5.1",
-    "framer-motion": "^12.6.3",
     "lucide-react": "^0.487.0",
     "motion": "^15.0.3",
-    "next": "^15.3.1",
+    "next": "^16.5.3",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-markdown": "^10.1.0",

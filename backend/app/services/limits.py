@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import functools
+import threading
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -9,6 +11,27 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Plan, UsageDaily, User, utcnow
+
+# SQLite ignores SELECT ... FOR UPDATE. Serialize uploads in SQLite mode so quota checks and
+# inserts do not race; PostgreSQL keeps using row locks without process-local serialization.
+_sqlite_upload_lock = threading.Lock()
+
+
+def serialize_sqlite_uploads(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        db = kwargs.get("db")
+        if db is None:
+            for arg in args:
+                if isinstance(arg, Session):
+                    db = arg
+                    break
+        if db is not None and db.get_bind().dialect.name == "sqlite":
+            with _sqlite_upload_lock:
+                return fn(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    return wrapper
 
 DEFAULT_PLANS: dict[str, dict[str, Any]] = {
     "free": {
@@ -105,7 +128,10 @@ def resolve_user_limits(db: Session, user: User) -> dict[str, Any]:
     user_quota = int(user.storage_quota_b or 0)
     if user_quota == 0:
         quota = 0
+    elif bool(getattr(user, "storage_quota_custom", False)):
+        quota = user_quota
     elif user_quota and user_quota != default_quota:
+        # Compatibility for rows written before storage_quota_custom existed.
         quota = user_quota
     else:
         quota = int(plan["storage_quota_bytes"])
@@ -209,29 +235,6 @@ def increment_usage(
         db.flush()
         db.refresh(row)
     return row
-
-
-def get_today_usage(db: Session, user_id: str) -> dict[str, Any]:
-    row = db.get(UsageDaily, (today_utc(), user_id))
-    if row is None:
-        return {
-            "messages_count": 0,
-            "prompt_tokens": 0,
-            "output_tokens": 0,
-            "uploads_count": 0,
-            "ocr_pages": 0,
-            "quizzes_generated": 0,
-            "avg_latency_ms": 0.0,
-        }
-    return {
-        "messages_count": int(row.messages_count or 0),
-        "prompt_tokens": int(row.prompt_tokens or 0),
-        "output_tokens": int(row.output_tokens or 0),
-        "uploads_count": int(row.uploads_count or 0),
-        "ocr_pages": int(row.ocr_pages or 0),
-        "quizzes_generated": int(row.quizzes_generated or 0),
-        "avg_latency_ms": float(row.avg_latency_ms or 0.0),
-    }
 
 
 def enforce_daily_limit(db: Session, user: User, kind: str) -> None:

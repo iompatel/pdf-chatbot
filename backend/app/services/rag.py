@@ -23,11 +23,13 @@ from app.models import (
     utcnow,
 )
 from app.schemas import Preferences
+from app.serializers import citation_out
 from app.services.access import accessible_documents_clause
 from app.services.embeddings import get_embedder
 from app.services.limits import increment_usage, refund_daily_limit
 from app.services.llm import LLMError, get_llm
 from app.services.retrieval import RetrievedChunk, RetrievalResult, expand_neighbor_context, retrieve
+from app.services.webhooks import dispatch_event_async
 from app.services.text import (
     content_terms,
     count_tokens,
@@ -880,6 +882,8 @@ def stream_rag_response(
     settings = get_settings()
     db = SessionLocal()
     started = time.perf_counter()
+    created_user_message_id: str | None = None
+    completed = False
     try:
         conversation = db.get(Conversation, conversation_id)
         user = db.get(User, user_id)
@@ -942,6 +946,7 @@ def stream_rag_response(
                 conversation.title = derive_title(question)
             conversation.last_msg_at = utcnow()
             db.flush()
+            created_user_message_id = current_user.id
             exclude_ids = [current_user.id]
             db.commit()
 
@@ -1024,6 +1029,8 @@ def stream_rag_response(
                     "model_name": "grounded-refusal",
                     "low_confidence": True,
                     "grounding": grounding,
+                    "latency_ms": latency_ms,
+                    "citations": [],
                 },
             )
             return
@@ -1145,6 +1152,12 @@ def stream_rag_response(
             latency_ms=latency_ms,
             grounding=grounding,
         )
+        cit_by_num = {c.citation_num: c for c in assistant.citations}
+        citations_payload = [
+            citation_out(cit_by_num[num])
+            for num, _offset in (refs if (used_citations and not low_confidence) else [])
+            if num in cit_by_num
+        ]
         increment_usage(
             db,
             user_id,
@@ -1169,6 +1182,16 @@ def stream_rag_response(
             except LLMError:
                 pass
         db.commit()
+        completed = True
+        dispatch_event_async(
+            user_id,
+            "message.created",
+            {
+                "conversation_id": conversation.id,
+                "message_id": assistant.id,
+                "role": "assistant",
+            },
+        )
         yield _sse(
             "done",
             {
@@ -1180,12 +1203,25 @@ def stream_rag_response(
                 "model_name": model_name,
                 "low_confidence": low_confidence,
                 "grounding": grounding,
+                "latency_ms": latency_ms,
+                "citations": citations_payload,
             },
         )
     except GeneratorExit:  # client disconnected
         raise
     except Exception:
         logger.exception("Chat stream failed")
+        if not completed:
+            try:
+                db.rollback()
+                if created_user_message_id:
+                    pending_message = db.get(Message, created_user_message_id)
+                    if pending_message is not None:
+                        db.delete(pending_message)
+                        db.commit()
+                refund_daily_limit(db, user_id, "chat")
+            except Exception:
+                logger.exception("Could not clean up failed chat turn")
         yield _sse("error", {"code": "INTERNAL_ERROR", "message": "Something went wrong while answering. Please try again."})
     finally:
         db.close()

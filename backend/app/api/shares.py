@@ -24,6 +24,7 @@ from app.models import (
 )
 from app.serializers import iso, saved_out
 from app.services.quiz_generator import public_question
+from app.services.webhooks import dispatch_event_async
 
 router = APIRouter(tags=["shares"])
 
@@ -34,7 +35,7 @@ class ShareCreate(BaseModel):
     resource_type: Literal["conversation", "saved_note", "quiz", "document", "collection"]
     resource_id: str
     password: str | None = Field(default=None, min_length=4, max_length=200)
-    expires_in_days: int | None = Field(default=None, ge=1, le=365)
+    expires_in_days: int | None = Field(default=7, ge=1, le=365)
 
 
 def _share_out(link: ShareLink, *, token: str | None = None) -> dict[str, Any]:
@@ -87,6 +88,11 @@ def create_share(
     db.add(link)
     db.commit()
     db.refresh(link)
+    dispatch_event_async(
+        user.id,
+        "share.created",
+        {"share_id": link.id, "resource_type": link.resource_type, "resource_id": link.resource_id},
+    )
     return {"share": _share_out(link, token=token)}
 
 
@@ -221,6 +227,12 @@ def _view_share(
     db: Session,
     password: str | None,
 ) -> dict[str, Any]:
+    enforce_rate_limit(
+        request,
+        "share:view:ip",
+        60,
+        900,
+    )
     enforce_rate_limit(
         request,
         "share:view",

@@ -27,6 +27,18 @@ export interface User {
   created_at: string;
 }
 
+export interface ShareLinkInfo {
+  id: string;
+  resource_type: string;
+  resource_id: string;
+  has_password: boolean;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  view_count: number;
+  created_at?: string | null;
+  active: boolean;
+}
+
 export interface SystemInfo {
   google_oauth_configured: boolean;
   firebase_auth_configured?: boolean;
@@ -87,6 +99,8 @@ export interface ChatMessage {
   mode?: string | null;
   model_name?: string | null;
   latency_ms?: number | null;
+  low_confidence?: boolean;
+  grounding?: Record<string, unknown> | null;
   feedback?: number | null;
   followups: string[];
   citations: Citation[];

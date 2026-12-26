@@ -2,7 +2,7 @@
 
 import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Check,
   FileText,
@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { MultiPdfDropzone } from "@/components/pdf/MultiPdfDropzone";
-import { EmptyState, ModalSheet, StatusBadge } from "@/components/ui/primitives";
+import { EmptyState, ModalSheet, PromptDialog, StatusBadge } from "@/components/ui/primitives";
 import SaveButton from "@/components/kokonutui/save-button";
 import {
   createCollection,
@@ -42,6 +42,9 @@ function LibraryInner() {
   const [collections, setCollections] = useState<Collection[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
+  const [unlockDoc, setUnlockDoc] = useState<PdfDocument | null>(null);
+  const [renameDoc, setRenameDoc] = useState<PdfDocument | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const [query, setQuery] = useState("");
   const [collFilter, setCollFilter] = useState(params.get("collection") || "all");
@@ -86,11 +89,15 @@ function LibraryInner() {
     return () => window.clearInterval(timer);
   }, [hasProcessing, loadAll]);
 
-  const handleUnlock = async (doc: PdfDocument) => {
-    const password = window.prompt(`Enter the password for “${doc.original_name}”`);
+  const handleUnlock = (doc: PdfDocument) => {
+    setUnlockDoc(doc);
+  };
+
+  const unlockWithPassword = async (doc: PdfDocument, password: string) => {
     if (!password) return;
     try {
       await unlockDocument(doc.id, password);
+      setUnlockDoc(null);
       toast("Document unlocked and queued for indexing", "success");
       loadAll();
     } catch (err) {
@@ -98,22 +105,30 @@ function LibraryInner() {
     }
   };
 
-  const handleRename = async (doc: PdfDocument) => {
-    const title = window.prompt("New document title", doc.title);
-    if (!title || !title.trim() || title.trim() === doc.title) return;
+  const handleRename = (doc: PdfDocument) => {
+    setRenameDoc(doc);
+  };
+
+  const renameDocumentTo = async (doc: PdfDocument, title: string) => {
+    if (!title.trim() || title.trim() === doc.title) return;
     try {
       await updateDocument(doc.id, { title: title.trim() });
+      setRenameDoc(null);
       loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
     }
   };
 
-  const handleImportUrl = async () => {
-    const url = window.prompt("Paste a public document URL");
-    if (!url || !url.trim()) return;
+  const handleImportUrl = () => {
+    setImportOpen(true);
+  };
+
+  const importFromUrl = async (url: string) => {
+    if (!url.trim()) return;
     try {
       await importDocumentFromUrl(url.trim(), collFilter !== "all" ? collFilter : null);
+      setImportOpen(false);
       toast("Import started", "success");
       loadAll();
     } catch (err) {
@@ -536,6 +551,38 @@ function LibraryInner() {
           <button type="submit" className="ios-btn-primary w-full rounded-full py-2.5 text-[14.5px]">Create Collection</button>
         </form>
       </ModalSheet>
+
+      <PromptDialog
+        open={!!unlockDoc}
+        onClose={() => setUnlockDoc(null)}
+        title={`Unlock “${unlockDoc?.original_name || "document"}”`}
+        description="Enter the PDF password to unlock and index it."
+        inputType="password"
+        placeholder="PDF password"
+        required
+        confirmLabel="Unlock"
+        onSubmit={(value) => (unlockDoc ? unlockWithPassword(unlockDoc, value) : undefined)}
+      />
+      <PromptDialog
+        open={!!renameDoc}
+        onClose={() => setRenameDoc(null)}
+        title="Rename document"
+        defaultValue={renameDoc?.title || ""}
+        required
+        confirmLabel="Save"
+        onSubmit={(value) => (renameDoc ? renameDocumentTo(renameDoc, value) : undefined)}
+      />
+      <PromptDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Import from URL"
+        description="Paste a public PDF or document URL."
+        inputType="url"
+        placeholder="https://example.com/document.pdf"
+        required
+        confirmLabel="Import"
+        onSubmit={(value) => importFromUrl(value)}
+      />
     </div>
   );
 }

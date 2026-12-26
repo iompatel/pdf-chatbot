@@ -1,7 +1,7 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { ApiError, apiFetch, setForbiddenHandler, setSessionExpiredHandler } from "@/lib/api";
 import { getMe, getSystemInfo, normalizePreferences } from "@/lib/backend";

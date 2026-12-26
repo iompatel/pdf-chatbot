@@ -17,6 +17,7 @@ REFRESH_COOKIE = "pdfchat_refresh"
 CSRF_COOKIE = "pdfchat_csrf"
 OAUTH_STATE_COOKIE = "pdfchat_oauth_state"
 OAUTH_STATE_TTL_SECONDS = 600
+MFA_CHALLENGE_TTL_SECONDS = 300
 
 _hasher = PasswordHasher()  # Argon2id defaults (RFC 9106 low-memory profile)
 _DUMMY_HASH = _hasher.hash("not-a-real-password")
@@ -124,6 +125,42 @@ def decode_oauth_state_token(token: str | None, settings: Settings | None = None
         or not payload.get("state")
         or not payload.get("code_verifier")
     ):
+        return None
+    return payload
+
+
+def create_token(
+    payload: dict[str, Any],
+    *,
+    expires_seconds: int = MFA_CHALLENGE_TTL_SECONDS,
+    settings: Settings | None = None,
+) -> str:
+    """Create a short-lived signed JWT carrying arbitrary typed claims."""
+    settings = settings or get_settings()
+    now = datetime.now(timezone.utc)
+    claims: dict[str, Any] = {
+        **payload,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=expires_seconds)).timestamp()),
+    }
+    return jwt.encode(claims, settings.secret_key, algorithm="HS256")
+
+
+def decode_token(
+    token: str | None,
+    *,
+    expected_typ: str | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any] | None:
+    """Decode and validate a signed JWT created by create_token."""
+    if not token:
+        return None
+    settings = settings or get_settings()
+    try:
+        payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return None
+    if expected_typ is not None and payload.get("typ") != expected_typ:
         return None
     return payload
 

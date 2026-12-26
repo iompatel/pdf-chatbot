@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowLeft,
   ArrowUp,
@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { MessageMarkdown } from "@/components/chat/MessageMarkdown";
-import { ModalSheet, SegmentedControl } from "@/components/ui/primitives";
+import { ModalSheet, PromptDialog, SegmentedControl } from "@/components/ui/primitives";
 import HelpfulRating from "@/components/kokonutui/helpful-rating";
 import LiquidGlassButton from "@/components/kokonutui/liquid-glass-button";
 import { apiFetch, streamChatMessage } from "@/lib/api";
@@ -64,6 +64,19 @@ const MODES: { id: "auto" | "summarize" | "compare" | "quotes" | "bullets"; labe
   { id: "quotes", label: "Exact Quotes" },
   { id: "bullets", label: "Key Points" },
 ];
+
+function formatModelLabel(modelName: string | null | undefined): string {
+  if (!modelName || modelName === "local-extractive" || modelName === "local-hybrid-rag") {
+    return "Local";
+  }
+  if (modelName === "local-extractive (provider fallback)") {
+    return "Local (fallback)";
+  }
+  if (modelName === "grounded-refusal") {
+    return "Grounded";
+  }
+  return modelName;
+}
 
 export default function ChatWorkspacePage() {
   const params = useParams<{ id: string }>();
@@ -231,12 +244,14 @@ export default function ChatWorkspacePage() {
           },
           onDone: (data) => {
             const assistantMsg: ChatMessage = {
-              id: data.message_id,
+              id: data.message_id || `msg-${Date.now()}`,
               role: "assistant",
               content: accumulated || "I couldn't find this in the selected PDFs.",
               mode: useMode,
               model_name: data.model_name,
-              latency_ms: data.latency_ms || null,
+              latency_ms: typeof data.latency_ms === "number" ? data.latency_ms : null,
+              low_confidence: data.low_confidence,
+              grounding: data.grounding ?? null,
               followups: data.followups || [],
               citations: data.citations || [],
               created_at: new Date().toISOString(),
@@ -270,21 +285,30 @@ export default function ChatWorkspacePage() {
     }
   };
 
-  const handleShareConversation = async () => {
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareLinkDialog, setShareLinkDialog] = useState<string | null>(null);
+  const [renameOpen, setRenameOpen] = useState(false);
+
+  const handleShareConversation = () => {
     if (!conv) return;
-    const password = window.prompt("Optional share password (leave empty for none)") || undefined;
+    setShareOpen(true);
+  };
+
+  const createConversationShare = async (password: string) => {
+    if (!conv) return;
     try {
       const res = await createShareLink({
         resource_type: "conversation",
         resource_id: conv.id,
-        password: password || null,
+        password: password.trim() || null,
       });
-      const url = `${window.location.origin}/share/${String(res.share.token || "")}`;
+      const url = `${window.location.origin}/share/${encodeURIComponent(String(res.share.token || ""))}`;
+      setShareOpen(false);
       try {
         await navigator.clipboard.writeText(url);
         toast("Share link copied", "success");
       } catch {
-        window.prompt("Copy share link", url);
+        setShareLinkDialog(url);
       }
     } catch (err) {
       toast((err as Error).message, "error");
@@ -302,13 +326,17 @@ export default function ChatWorkspacePage() {
     }
   };
 
-  const handleRenameConversation = async () => {
+  const handleRenameConversation = () => {
     if (!conv) return;
-    const title = window.prompt("Rename conversation", conv.title);
-    if (!title || !title.trim() || title.trim() === conv.title) return;
+    setRenameOpen(true);
+  };
+
+  const renameConversationTo = async (title: string) => {
+    if (!conv || !title.trim() || title.trim() === conv.title) return;
     try {
       const res = await updateConversation(conv.id, { title: title.trim() });
       setConv(res.conversation);
+      setRenameOpen(false);
       toast("Conversation renamed", "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -368,7 +396,7 @@ export default function ChatWorkspacePage() {
 
   const handleFeedback = async (msgId: string, val: 1 | -1) => {
     try {
-      await apiFetch(`/api/v1/messages/${msgId}/feedback`, {
+      await apiFetch(`/api/v1/messages/${encodeURIComponent(msgId)}/feedback`, {
         method: "PATCH",
         body: JSON.stringify({ feedback: val }),
       });
@@ -630,9 +658,9 @@ export default function ChatWorkspacePage() {
                       {/* Sources Chips */}
                       {msg.citations && msg.citations.length > 0 && (
                         <div className="mt-3.5 flex flex-wrap gap-1.5 border-t border-[var(--separator)] pt-3">
-                          {msg.citations.map((cit) => (
+                          {msg.citations.map((cit, idx) => (
                             <button
-                              key={`${msg.id}-c-${cit.citation_num}`}
+                              key={`${msg.id}-c-${cit.citation_num}-${idx}`}
                               onClick={() => handleCitationClick(cit)}
                               className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-secondary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] border border-[var(--separator)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition"
                             >
@@ -719,7 +747,7 @@ export default function ChatWorkspacePage() {
                       )}
                       {msg.latency_ms != null && (
                         <span className="ml-auto tabular-nums text-[11px]">
-                          {msg.model_name === "local-hybrid-rag" ? "Local" : msg.model_name} · {msg.latency_ms}ms
+                          {formatModelLabel(msg.model_name)} · {msg.latency_ms}ms
                         </span>
                       )}
                     </div>
@@ -930,6 +958,36 @@ export default function ChatWorkspacePage() {
           ))}
         </div>
       </ModalSheet>
+
+      <PromptDialog
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        title="Share conversation"
+        description="Optionally protect the link with a password (leave empty for none)."
+        inputType="password"
+        placeholder="Optional share password"
+        confirmLabel="Create link"
+        onSubmit={(value) => createConversationShare(value)}
+      />
+      <PromptDialog
+        open={!!shareLinkDialog}
+        onClose={() => setShareLinkDialog(null)}
+        title="Share link"
+        description="Clipboard access is unavailable. Copy this link manually."
+        readOnly
+        defaultValue={shareLinkDialog || ""}
+        confirmLabel="Done"
+        onSubmit={() => setShareLinkDialog(null)}
+      />
+      <PromptDialog
+        open={renameOpen}
+        onClose={() => setRenameOpen(false)}
+        title="Rename conversation"
+        defaultValue={conv?.title || ""}
+        required
+        confirmLabel="Save"
+        onSubmit={(value) => renameConversationTo(value)}
+      />
     </div>
   );
 }

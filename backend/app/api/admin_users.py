@@ -63,6 +63,8 @@ from app.schemas import (
 )
 from app.serializers import admin_user_out, iso, storage_used_bytes, user_out
 from app.services.audit import audit_out, record_audit
+from app.services.export import sanitize_csv_cell
+from app.services.limits import get_plan
 from app.core.sql_utils import like_pattern
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -323,7 +325,12 @@ def export_admin_users(
     writer = csv.DictWriter(buffer, fieldnames=fieldnames)
     writer.writeheader()
     for item in items:
-        writer.writerow({key: ("" if item.get(key) is None else item.get(key)) for key in fieldnames})
+        writer.writerow(
+            {
+                key: sanitize_csv_cell("" if item.get(key) is None else item.get(key))
+                for key in fieldnames
+            }
+        )
     return Response(
         content=buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
@@ -372,6 +379,7 @@ def create_admin_user(
             if payload.storage_quota_bytes is not None
             else settings.default_storage_quota_bytes
         ),
+        storage_quota_custom=payload.storage_quota_bytes is not None,
         role=payload.role,
         status="active",
         plan_tier=payload.plan_tier,
@@ -539,8 +547,11 @@ def update_admin_user(
         target.role = payload.role
     if "plan_tier" in fields and payload.plan_tier is not None:
         target.plan_tier = payload.plan_tier
+        if "storage_quota_bytes" not in fields and not target.storage_quota_custom:
+            target.storage_quota_b = int(get_plan(db, payload.plan_tier)["storage_quota_bytes"])
     if "storage_quota_bytes" in fields and payload.storage_quota_bytes is not None:
         target.storage_quota_b = payload.storage_quota_bytes
+        target.storage_quota_custom = True
     if "daily_chat_limit" in fields:
         target.daily_chat_limit = payload.daily_chat_limit
     if "daily_quiz_limit" in fields:
@@ -973,12 +984,12 @@ def bulk_admin_users(
     enforce_rate_limit(request, "admin:users:bulk", 60, 3600, suffix=actor.id)
     if payload.action == "change_plan" and payload.plan_tier is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="plan_tier is required for change_plan.",
         )
     if payload.action == "adjust_quota" and payload.storage_quota_bytes is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="storage_quota_bytes is required for adjust_quota.",
         )
     if payload.action == "soft_delete":
@@ -1025,11 +1036,14 @@ def bulk_admin_users(
             elif payload.action == "change_plan":
                 assert payload.plan_tier is not None
                 target.plan_tier = payload.plan_tier
+                if not target.storage_quota_custom:
+                    target.storage_quota_b = int(get_plan(db, payload.plan_tier)["storage_quota_bytes"])
                 target.updated_at = now
                 action_name = "user.update_plan"
             elif payload.action == "adjust_quota":
                 assert payload.storage_quota_bytes is not None
                 target.storage_quota_b = payload.storage_quota_bytes
+                target.storage_quota_custom = True
                 target.updated_at = now
                 action_name = "user.update_quota"
             else:  # soft_delete

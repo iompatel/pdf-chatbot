@@ -80,6 +80,7 @@ def render_prometheus() -> str:
     with _lock:
         counts = dict(_request_counts)
         durations = dict(_request_durations)
+        duration_counts = dict(_request_duration_counts)
         errors = dict(_error_counts)
         ops = dict(_rag_operations)
         op_durations = dict(_rag_durations)
@@ -110,7 +111,7 @@ def render_prometheus() -> str:
         ]
     )
     for (method, path), _total in sorted(durations.items()):
-        count = _request_duration_counts.get((method, path), 0)
+        count = duration_counts.get((method, path), 0)
         lines.append(
             f'pdfchat_http_request_duration_seconds_count{{method="{_escape_label(method)}",path="{_escape_label(path)}"}} {count}'
         )
@@ -186,6 +187,8 @@ class ObservabilityMiddleware:
             duration = time.perf_counter() - started
             # Normalize IDs out of the label so path cardinality stays bounded.
             label_path = normalize_metric_path(path if len(path) < 120 else "/<long-path>")
+            if status_code == 404:
+                label_path = "/{not_found}"
             observe_request(method, label_path, status_code, duration)
             if path not in {"/metrics", "/health"}:
                 logger.info(

@@ -33,9 +33,10 @@ from app.schemas import (
     UnlockDocumentRequest,
 )
 from app.serializers import PROCESSING_STATUSES, document_out, storage_used_bytes
+from app.services.access import accessible_documents_clause
 from app.services.ingestion import PROCESSING_STATUSES as INGEST_PROCESSING
 from app.services.ingestion import ingestion_manager
-from app.services.limits import increment_usage, resolve_user_limits
+from app.services.limits import increment_usage, resolve_user_limits, serialize_sqlite_uploads
 from app.services.parsers import (
     ALLOWED_CONTENT_TYPES,
     MIME_BY_EXTENSION,
@@ -113,6 +114,7 @@ def _clean_tags(tags: list[str]) -> list[str]:
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
+@serialize_sqlite_uploads
 def upload_documents(
     request: Request,
     files: list[UploadFile] = File(...),
@@ -230,11 +232,15 @@ def upload_documents(
         try:
             meta_title = str(meta.get("title") or "").strip()
             version = 1
-            parent_ref: str | None = None
             if parent_doc is not None:
-                version = int(parent_doc.version or 1) + 1
-                parent_ref = parent_doc.id
                 parent_root_id = parent_doc.parent_document_id or parent_doc.id
+                max_ver = db.scalar(
+                    select(func.max(Document.version)).where(
+                        Document.user_id == user.id,
+                        or_(Document.id == parent_root_id, Document.parent_document_id == parent_root_id),
+                    )
+                )
+                version = max(int(parent_doc.version or 1), int(max_ver or 1)) + 1
             doc = Document(
                 user_id=user.id,
                 collection_id=target_collection or (parent_doc.collection_id if parent_doc else None),
@@ -246,7 +252,7 @@ def upload_documents(
                 page_count=page_count or None,
                 tags=list(parent_doc.tags or []) if parent_doc else [],
                 version=version,
-                parent_document_id=parent_ref,
+                parent_document_id=parent_root_id,
                 is_latest=True,
             )
             db.add(doc)
@@ -272,6 +278,7 @@ def upload_documents(
                     update(Document)
                     .where(
                         Document.user_id == user.id,
+                        Document.id != doc.id,
                         or_(Document.id == parent_root_id, Document.parent_document_id == parent_root_id),
                     )
                     .values(is_latest=False)
@@ -344,13 +351,22 @@ def _store_admin_or_user_document(
     db.flush()
     key = f"{user.id}/{doc.id}{ext}"
     doc.storage_key = key
-    storage.save(key, data)
-    db.commit()
+    try:
+        storage.save(key, data)
+        db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            storage.delete(key)
+        except Exception:
+            pass
+        raise
     db.refresh(doc)
     return doc
 
 
 @router.post("/import-url", status_code=status.HTTP_201_CREATED)
+@serialize_sqlite_uploads
 def import_document_from_url(
     payload: ImportUrlRequest,
     request: Request,
@@ -444,17 +460,22 @@ def import_document_from_url(
     except PdfError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     page_count = int(meta.get("page_count") or 0)
+    requires_password = bool(meta.get("requires_password"))
     if page_count > limits["max_pages"]:
         raise HTTPException(
             status_code=400,
             detail=f"The remote document has {page_count} pages, above the {limits['max_pages']}-page limit.",
         )
-    if page_count == 0:
+    if page_count == 0 and not requires_password:
         raise HTTPException(status_code=400, detail="The remote document has no readable pages.")
     sha = hashlib.sha256(data).hexdigest()
     existing = db.scalar(select(Document).where(Document.user_id == user.id, Document.sha256_hash == sha))
     if existing is not None:
-        return {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
+        resp: dict[str, Any] = {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
+        if existing.requires_password:
+            resp["requires_password"] = True
+            resp["error_code"] = "PASSWORD_REQUIRED"
+        return resp
     db.execute(select(User.id).where(User.id == user.id).with_for_update())
     if storage_used_bytes(db, user.id) + len(data) > limits["storage_quota_bytes"]:
         raise HTTPException(status_code=400, detail="Importing this file would exceed your storage quota.")
@@ -466,12 +487,32 @@ def import_document_from_url(
         db.rollback()
         existing = db.scalar(select(Document).where(Document.user_id == user.id, Document.sha256_hash == sha))
         if existing is not None:
-            return {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
+            resp = {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
+            if existing.requires_password:
+                resp["requires_password"] = True
+                resp["error_code"] = "PASSWORD_REQUIRED"
+            return resp
         raise HTTPException(status_code=500, detail="Could not save the imported document.")
     if meta.get("title"):
         doc.title = str(meta["title"])[:300]
+    if page_count:
+        doc.page_count = page_count
+    if requires_password:
+        doc.requires_password = True
+        doc.status = "failed"
+        doc.progress_pct = 0
+        doc.stage_message = "Password required"
+        doc.error_message = "This PDF is password-protected. Enter the password to unlock it."
+        increment_usage(db, user.id, uploads=1)
         db.commit()
         db.refresh(doc)
+        return {
+            "document": _serialize(db, doc),
+            "duplicate": False,
+            "source_url": final_url,
+            "requires_password": True,
+            "error_code": "PASSWORD_REQUIRED",
+        }
     increment_usage(db, user.id, uploads=1)
     db.commit()
     ingestion_manager.enqueue(doc.id)
@@ -621,7 +662,7 @@ def list_documents(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    stmt = select(Document).where(Document.user_id == user.id)
+    stmt = select(Document).where(accessible_documents_clause(user.id))
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(
@@ -680,7 +721,7 @@ def _events_snapshot(user_id: str) -> dict[str, tuple[Any, ...]]:
                 Document.collection_id,
                 Document.requires_password,
                 Document.updated_at,
-            ).where(Document.user_id == user_id)
+            ).where(accessible_documents_clause(user_id))
         ).all()
         return {
             row.id: (
@@ -704,8 +745,10 @@ def _events_snapshot(user_id: str) -> dict[str, tuple[Any, ...]]:
 def _document_event_payload(user_id: str, doc_id: str) -> dict[str, Any] | None:
     db = SessionLocal()
     try:
-        doc = db.get(Document, doc_id)
-        if doc is None or doc.user_id != user_id:
+        doc = db.scalar(
+            select(Document).where(Document.id == doc_id, accessible_documents_clause(user_id))
+        )
+        if doc is None:
             return None
         return document_out(doc)
     finally:
@@ -755,7 +798,8 @@ def get_document(
     document_id: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> dict[str, Any]:
     doc = _get_doc(db, user.id, document_id, allow_workspace=True)
-    return {"document": _serialize(db, doc)}
+    names = _collection_names(db, user.id)
+    return {"document": _serialize(db, doc, names)}
 
 
 @router.get("/{document_id}/file")

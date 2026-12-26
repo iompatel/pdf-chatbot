@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.config import get_settings
@@ -24,8 +24,9 @@ from app.schemas import (
     QuizStats,
     QuizSubmitRequest,
 )
-from app.services.limits import enforce_daily_limit
+from app.services.limits import enforce_daily_limit, refund_daily_limit
 from app.services.llm import get_llm
+from app.services.webhooks import dispatch_event_async
 from app.serializers import iso
 from app.services.quiz_generator import (
     SourceChunk,
@@ -153,7 +154,7 @@ def _resolve_documents(db: Session, user: User, payload: QuizConfig) -> list[Doc
         docs.sort(key=lambda d: order.get(d.id, 10**9))
     elif payload.source_scope == "single_pdf":
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Select at least one PDF to generate a quiz from.",
         )
     elif payload.source_scope == "collection" and payload.collection_id:
@@ -180,6 +181,16 @@ def _load_chunks(
     title_by_id = {d.id: _display_title(d) for d in docs}
     rows = db.execute(
         select(DocumentChunk)
+        .options(
+            load_only(
+                DocumentChunk.id,
+                DocumentChunk.document_id,
+                DocumentChunk.chunk_index,
+                DocumentChunk.page_number,
+                DocumentChunk.section_title,
+                DocumentChunk.content,
+            )
+        )
         .where(DocumentChunk.document_id.in_(doc_ids))
         .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
     ).scalars().all()
@@ -230,30 +241,35 @@ def generate_quiz_endpoint(
     chunks, sources = _load_chunks(db, user.id, docs)
     if not chunks:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="The selected PDFs have no indexed text yet. Wait for indexing to finish and try again.",
         )
 
+    enforce_daily_limit(db, user, "quiz")
     settings = get_settings()
     llm = get_llm() if settings.llm_enabled else None
-    questions = generate_quiz(
-        chunks,
-        question_count=payload.question_count,
-        difficulty=payload.difficulty,
-        question_type=payload.question_type,
-        llm=llm,
-        llm_question_count=max(1, payload.question_count // 3) if llm else 0,
-    )
+    try:
+        questions = generate_quiz(
+            chunks,
+            question_count=payload.question_count,
+            difficulty=payload.difficulty,
+            question_type=payload.question_type,
+            llm=llm,
+            llm_question_count=max(1, payload.question_count // 3) if llm else 0,
+        )
+    except Exception:
+        refund_daily_limit(db, user.id, "quiz")
+        raise
     if not questions:
+        refund_daily_limit(db, user.id, "quiz")
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Could not build questions from this selection. "
                 "Try a different question type or include more pages."
             ),
         )
 
-    enforce_daily_limit(db, user, "quiz")
     titles = [s["title"] for s in sources]
     stored_config = payload.model_dump()
     stored_config["source_documents"] = sources
@@ -326,20 +342,23 @@ def quiz_stats(
     user: User = Depends(get_current_user),
 ) -> QuizStats:
     """Aggregate performance across completed quizzes."""
-    attempts = list(
-        db.scalars(
-            select(QuizAttempt).where(QuizAttempt.user_id == user.id, QuizAttempt.status == "completed")
-        ).all()
-    )
-    if not attempts:
+    row = db.execute(
+        select(
+            func.count(QuizAttempt.id),
+            func.coalesce(func.avg(QuizAttempt.percentage), 0.0),
+            func.coalesce(func.max(QuizAttempt.percentage), 0.0),
+            func.coalesce(func.sum(func.coalesce(QuizAttempt.total, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(QuizAttempt.score, 0)), 0),
+        ).where(QuizAttempt.user_id == user.id, QuizAttempt.status == "completed")
+    ).one()
+    if not row[0]:
         return QuizStats()
-    percentages = [float(a.percentage or 0.0) for a in attempts]
     return QuizStats(
-        quizzes_taken=len(attempts),
-        average_score=round(sum(percentages) / len(percentages), 1),
-        best_score=round(max(percentages), 1),
-        questions_answered=sum(int(a.total or len(a.questions or [])) for a in attempts),
-        correct_answers=sum(int(a.score or 0) for a in attempts),
+        quizzes_taken=int(row[0]),
+        average_score=round(float(row[1] or 0.0), 1),
+        best_score=round(float(row[2] or 0.0), 1),
+        questions_answered=int(row[3] or 0),
+        correct_answers=int(row[4] or 0),
     )
 
 
@@ -350,7 +369,7 @@ def save_quiz_progress(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> QuizAttemptOut:
-    """Persist in-progress answers and deadline so a quiz can resume on another device."""
+    """Persist in-progress answers for resume."""
     attempt = _get_attempt(db, user.id, attempt_id)
     if attempt.status == "completed":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This quiz has already been submitted.")
@@ -416,10 +435,15 @@ def generate_weak_areas_quiz(
         filtered = chunks_all
     if not filtered:
         raise HTTPException(status_code=422, detail="No indexed content available to drill weak areas.")
-    questions = generate_quiz(filtered, question_count=10, difficulty="medium", question_type="mcq")
-    if not questions:
-        raise HTTPException(status_code=422, detail="Could not build questions for your weak areas.")
     enforce_daily_limit(db, user, "quiz")
+    try:
+        questions = generate_quiz(filtered, question_count=10, difficulty="medium", question_type="mcq")
+    except Exception:
+        refund_daily_limit(db, user.id, "quiz")
+        raise
+    if not questions:
+        refund_daily_limit(db, user.id, "quiz")
+        raise HTTPException(status_code=422, detail="Could not build questions for your weak areas.")
     started = utcnow()
     config = QuizConfig(question_count=max(5, min(10, len(questions))), source_scope="all_pdfs")
     stored_config = config.model_dump()
@@ -538,7 +562,7 @@ def submit_quiz(
     questions = attempt.questions or []
     if not questions:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="This quiz has no questions to grade.",
         )
 
@@ -566,6 +590,16 @@ def submit_quiz(
     attempt.completed_at = now
     attempt.status = "completed"
     db.commit()
+    dispatch_event_async(
+        user.id,
+        "quiz.completed",
+        {
+            "quiz_id": attempt.id,
+            "score": attempt.score,
+            "total": attempt.total,
+            "percentage": attempt.percentage,
+        },
+    )
 
     result["passed"] = result["percentage"] >= _PASS_THRESHOLD
     return QuizResult(**result)

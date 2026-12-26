@@ -288,13 +288,14 @@ export default function AdminRagPlaygroundPage() {
           <section className="ios-card space-y-2 p-4 text-[12px] text-[var(--text-tertiary)]">
             <p className="font-semibold text-[var(--text-secondary)]">NVIDIA NIM presets</p>
             <p>
-              Embeddings: <code>EMBEDDING_BASE_URL=https://integrate.api.nvidia.com/v1</code>,{" "}
-              <code>EMBEDDING_MODEL=nvidia/nv-embedqa-e5-v5</code>, <code>EMBEDDING_DIM=1024</code>,{" "}
-              <code>EMBEDDING_INPUT_TYPE=true</code>, <code>EMBEDDING_TRUNCATE=END</code>.
+              Embeddings: set <code>EMBEDDING_BASE_URL=https://integrate.api.nvidia.com/v1</code>,{" "}
+              <code>EMBEDDING_MODEL</code> to an embedding model available on your account (list IDs with{" "}
+              <code>GET /v1/models</code>), its matching <code>EMBEDDING_DIM</code>,{" "}
+              <code>EMBEDDING_INPUT_TYPE=true</code> and <code>EMBEDDING_TRUNCATE=END</code> when supported.
             </p>
             <p>
               Reranker: set <code>RERANKER_ENABLED=true</code>, <code>RERANKER_BACKEND=provider</code>,{" "}
-              <code>RERANKER_MODEL=nvidia/llama-3.2-nv-rerankqa-1b-v2</code> and reuse the provider base URL/key.
+              <code>RERANKER_MODEL</code> to a ranking model available on your account and reuse the provider base URL/key.
             </p>
             <p>After changing embedding models or dimensions, run &quot;Reindex stale documents&quot; in RAG Engine.</p>
           </section>

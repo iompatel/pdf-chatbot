@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Bookmark, Copy, Link2, Search, Share2, Trash2 } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { MessageMarkdown } from "@/components/chat/MessageMarkdown";
-import { EmptyState } from "@/components/ui/primitives";
+import { EmptyState, PromptDialog } from "@/components/ui/primitives";
 import LiquidGlassButton from "@/components/kokonutui/liquid-glass-button";
 import UndoButton from "@/components/kokonutui/undo-button";
 import { createShareLink, deleteSavedNote, listSavedNotes } from "@/lib/backend";
@@ -16,6 +16,8 @@ export default function SavedPage() {
   const [notes, setNotes] = useState<SavedNote[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [shareNoteId, setShareNoteId] = useState<string | null>(null);
+  const [shareLinkDialog, setShareLinkDialog] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -43,17 +45,26 @@ export default function SavedPage() {
     }
   };
 
-  const handleShare = async (id: string) => {
-    const password = window.prompt("Optional share password (leave empty for no password)") || undefined;
+  const handleShare = (id: string) => {
+    setShareNoteId(id);
+  };
+
+  const createNoteShare = async (password: string) => {
+    if (!shareNoteId) return;
     try {
-      const res = await createShareLink({ resource_type: "saved_note", resource_id: id, password: password || null });
+      const res = await createShareLink({
+        resource_type: "saved_note",
+        resource_id: shareNoteId,
+        password: password.trim() || null,
+      });
       const token = String(res.share.token || "");
-      const url = `${window.location.origin}/share/${token}`;
+      const url = `${window.location.origin}/share/${encodeURIComponent(token)}`;
+      setShareNoteId(null);
       try {
         await navigator.clipboard.writeText(url);
         toast("Share link copied to clipboard", "success");
       } catch {
-        window.prompt("Copy share link", url);
+        setShareLinkDialog(url);
       }
     } catch (err) {
       toast((err as Error).message, "error");
@@ -158,6 +169,26 @@ export default function SavedPage() {
           ))}
         </div>
       )}
+      <PromptDialog
+        open={!!shareNoteId}
+        onClose={() => setShareNoteId(null)}
+        title="Share saved note"
+        description="Optionally protect the link with a password (leave empty for no password)."
+        inputType="password"
+        placeholder="Optional share password"
+        confirmLabel="Create link"
+        onSubmit={(value) => createNoteShare(value)}
+      />
+      <PromptDialog
+        open={!!shareLinkDialog}
+        onClose={() => setShareLinkDialog(null)}
+        title="Share link"
+        description="Clipboard access is unavailable. Copy this link manually."
+        readOnly
+        defaultValue={shareLinkDialog || ""}
+        confirmLabel="Done"
+        onSubmit={() => setShareLinkDialog(null)}
+      />
     </div>
   );
 }

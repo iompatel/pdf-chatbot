@@ -5,7 +5,7 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { ArrowLeft, FileText } from "lucide-react";
 import { useToast } from "@/components/providers";
-import { EmptyState, StatusBadge } from "@/components/ui/primitives";
+import { EmptyState, PromptDialog, StatusBadge } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api";
 import { createConversation, deleteCollection, listDocuments, normalizeDocument, renameCollection } from "@/lib/backend";
 import type { PdfDocument } from "@/lib/types";
@@ -18,11 +18,12 @@ export default function CollectionDetailPage() {
   const [name, setName] = useState("Collection");
   const [docs, setDocs] = useState<PdfDocument[]>([]);
   const [loading, setLoading] = useState(true);
+  const [renameOpen, setRenameOpen] = useState(false);
 
   useEffect(() => {
     if (!id) return;
     apiFetch<{ collection: Record<string, unknown>; documents: Array<Record<string, unknown>> }>(
-      `/api/v1/collections/${id}`,
+      `/api/v1/collections/${encodeURIComponent(id)}`,
     )
       .then((res) => {
         setName(String(res.collection.name || "Collection"));
@@ -58,11 +59,7 @@ export default function CollectionDetailPage() {
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={async () => {
-              const next = window.prompt("Rename collection", name);
-              if (!next || !next.trim()) return;
-              try { await renameCollection(id, next.trim()); setName(next.trim()); } catch (err) { toast((err as Error).message, "error"); }
-            }}
+            onClick={() => setRenameOpen(true)}
             className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
           >
             Rename
@@ -99,6 +96,25 @@ export default function CollectionDetailPage() {
           ))}
         </div>
       )}
+      <PromptDialog
+        open={renameOpen}
+        onClose={() => setRenameOpen(false)}
+        title="Rename collection"
+        defaultValue={name}
+        required
+        confirmLabel="Save"
+        onSubmit={async (value) => {
+          const next = value.trim();
+          if (!next) return;
+          try {
+            await renameCollection(id, next);
+            setName(next);
+            setRenameOpen(false);
+          } catch (err) {
+            toast((err as Error).message, "error");
+          }
+        }}
+      />
     </div>
   );
 }

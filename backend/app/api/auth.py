@@ -31,8 +31,10 @@ from app.core.security import (
     clear_auth_cookies,
     create_access_token,
     create_oauth_state_token,
+    create_token,
     decode_access_token,
     decode_oauth_state_token,
+    decode_token,
     generate_token,
     hash_password,
     hash_token,
@@ -41,6 +43,7 @@ from app.core.security import (
     verify_password,
 )
 from app.models import (
+    ApiKey,
     EmailVerificationToken,
     PasswordResetToken,
     User,
@@ -51,9 +54,11 @@ from app.models import (
     utcnow,
 )
 from app.schemas import (
+    DemoLoginRequest,
     ForgotPasswordRequest,
     FirebaseAuthRequest,
     LoginRequest,
+    MfaChallengeRequest,
     OAuthRequest,
     Preferences,
     RegisterRequest,
@@ -62,7 +67,7 @@ from app.schemas import (
 )
 from app.serializers import storage_used_bytes, user_out
 from app.services.email import send_password_reset_email, send_verification_email
-from app.services.mfa import consume_recovery_code, verify_totp, verify_totp_step
+from app.services.mfa import consume_recovery_code, verify_totp_step
 from app.services.runtime_config import decrypt_secret, get_setting
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -112,6 +117,50 @@ def _open_session(
     db.flush()  # assign session.id before minting the access token
     access_token = create_access_token(user.id, session.id, settings)
     return access_token, raw_refresh, expires_at
+
+
+def _verify_mfa_code(mfa: UserMfa, mfa_code: str | None, recovery_code: str | None) -> bool:
+    """Verify and consume a TOTP or recovery code against an enabled UserMfa record."""
+    code = (mfa_code or "").strip()
+    recovery = (recovery_code or "").strip()
+    if code:
+        step = verify_totp_step(decrypt_secret(mfa.secret_encrypted), code)
+        if step is not None and (mfa.last_totp_step is None or step > mfa.last_totp_step):
+            mfa.last_totp_step = step
+            mfa.updated_at = utcnow()
+            return True
+        return False
+    if recovery:
+        verified, remaining = consume_recovery_code(mfa.recovery_codes_hashed or [], recovery)
+        if verified:
+            mfa.recovery_codes_hashed = remaining
+            mfa.updated_at = utcnow()
+            return True
+    return False
+
+
+def _mfa_challenge_response(
+    user: User,
+    *,
+    remember: bool,
+    label: str,
+    settings: Any,
+) -> dict[str, Any]:
+    token = create_token(
+        {
+            "typ": "mfa_challenge",
+            "sub": user.id,
+            "remember": bool(remember),
+            "label": label,
+        },
+        expires_seconds=300,
+        settings=settings,
+    )
+    return {
+        "mfa_required": True,
+        "mfa_token": token,
+        "detail": "mfa_required",
+    }
 
 
 def _auth_response(
@@ -263,25 +312,13 @@ def login(
     settings = get_settings()
     mfa = db.get(UserMfa, user.id, with_for_update=True)
     if mfa is not None and mfa.enabled:
-        if not payload.mfa_code and not payload.recovery_code:
+        if not (payload.mfa_code or "").strip() and not (payload.recovery_code or "").strip():
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="mfa_required",
                 headers={"X-MFA-Required": "1"},
             )
-        verified = False
-        if payload.mfa_code:
-            step = verify_totp_step(decrypt_secret(mfa.secret_encrypted), payload.mfa_code)
-            if step is not None and (mfa.last_totp_step is None or step > mfa.last_totp_step):
-                mfa.last_totp_step = step
-                mfa.updated_at = utcnow()
-                verified = True
-        elif payload.recovery_code:
-            verified, remaining = consume_recovery_code(mfa.recovery_codes_hashed or [], payload.recovery_code)
-            if verified:
-                mfa.recovery_codes_hashed = remaining
-                mfa.updated_at = utcnow()
-        if not verified:
+        if not _verify_mfa_code(mfa, payload.mfa_code, payload.recovery_code):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="That authenticator code isn't valid. Try again or use a recovery code.",
@@ -304,6 +341,35 @@ def login(
         user.password_hash = hash_password(payload.password)
         user.updated_at = now
     return _auth_response(db, user, request, response, remember=payload.remember)
+
+
+@router.post("/demo")
+def demo_login(
+    request: Request,
+    response: Response,
+    payload: DemoLoginRequest | None = None,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Sign in to the seeded demo workspace outside production; credentials stay server-side."""
+    enforce_rate_limit(request, "auth:demo", 20, 900)
+    settings = get_settings()
+    if settings.is_production:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo sign-in is disabled.")
+    user = db.scalar(select(User).where(User.email == settings.demo_email.lower()))
+    if (
+        user is None
+        or (user.status or "active") != "active"
+        or not verify_password(settings.demo_password, user.password_hash)
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The demo workspace isn't available.")
+    return _auth_response(
+        db,
+        user,
+        request,
+        response,
+        remember=payload.remember if payload is not None else True,
+        label="Demo workspace",
+    )
 
 
 @router.post("/refresh")
@@ -514,7 +580,7 @@ def reset_password(
     user.password_hash = hash_password(payload.password)
     user.force_password_reset = False
     user.updated_at = now
-    # Sign out every existing session after a password reset.
+    # Sign out every existing session and revoke API keys after a password reset.
     sessions = db.scalars(
         select(UserSession).where(
             UserSession.user_id == user.id,
@@ -523,6 +589,11 @@ def reset_password(
     ).all()
     for session in sessions:
         session.revoked_at = now
+    db.execute(
+        update(ApiKey)
+        .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
     db.commit()
     return {"message": "Your password has been reset. Sign in with your new password."}
 
@@ -604,6 +675,10 @@ def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)) -> 
 # --------------------------------------------------------------------------- providers / OAuth
 
 
+def _google_configured(settings: Any) -> bool:
+    return bool(settings.oauth_google_client_id and settings.oauth_google_client_secret)
+
+
 @router.get("/providers")
 def providers(db: Session = Depends(get_db)) -> dict[str, Any]:
     settings = get_settings()
@@ -612,11 +687,69 @@ def providers(db: Session = Depends(get_db)) -> dict[str, Any]:
         demo_user = db.scalar(select(User.id).where(User.email == settings.demo_email.lower()))
         demo = demo_user is not None
     return {
-        "google": bool(settings.oauth_google_client_id),
+        "google": _google_configured(settings),
         "firebase": settings.firebase_configured,
-        "apple": bool(settings.oauth_apple_client_id),
+        # Apple sign-in is not implemented yet; never advertise it as available.
+        "apple": False,
         "demo": demo,
     }
+
+
+@router.post("/mfa/challenge")
+def mfa_challenge(
+    payload: MfaChallengeRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Complete a two-factor challenge initiated by an OAuth or Firebase sign-in."""
+    enforce_rate_limit(request, "auth:mfa-challenge", 20, 900)
+    settings = get_settings()
+    decoded = decode_token(payload.mfa_token, expected_typ="mfa_challenge", settings=settings)
+    if decoded is None or not decoded.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your two-factor verification challenge has expired. Please sign in again.",
+        )
+    user = db.get(User, str(decoded["sub"]))
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Your two-factor verification challenge is no longer valid. Please sign in again.",
+        )
+    if (getattr(user, "status", "active") or "active") != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=account_status_detail(user.status),
+        )
+    mfa = db.get(UserMfa, user.id, with_for_update=True)
+    if mfa is None or not mfa.enabled:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Two-factor authentication is not enabled for this account. Please sign in again.",
+        )
+    if not (payload.mfa_code or "").strip() and not (payload.recovery_code or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Enter an authenticator code or recovery code to continue.",
+        )
+    if not _verify_mfa_code(mfa, payload.mfa_code, payload.recovery_code):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="That authenticator code isn't valid. Try again or use a recovery code.",
+        )
+    now = utcnow()
+    user.last_login_at = now
+    user.last_active_at = now
+    label = str(decoded.get("label") or "").strip() or None
+    return _auth_response(
+        db,
+        user,
+        request,
+        response,
+        remember=bool(decoded.get("remember", True)),
+        label=label,
+    )
 
 
 @router.get("/callback/google")
@@ -781,19 +914,31 @@ def firebase_login(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists. Verify your email or sign in with your password.",
             )
-        mfa = db.get(UserMfa, user.id)
-        enforced = {
-            r.strip()
-            for r in str(get_setting(db, "enforce_mfa_roles", settings.enforce_mfa_roles) or "").split(",")
-            if r.strip()
-        }
-        if (mfa is not None and mfa.enabled) or (
-            enforced and ((user.role or "user") in enforced or "*" in enforced)
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Two-factor authentication is required for this account. Sign in with your email and password instead.",
-            )
+        mfa = db.get(UserMfa, user.id, with_for_update=True)
+        if mfa is not None and mfa.enabled:
+            if not (payload.mfa_code or "").strip() and not (payload.recovery_code or "").strip():
+                return _mfa_challenge_response(
+                    user,
+                    remember=payload.remember,
+                    label="Firebase",
+                    settings=settings,
+                )
+            if not _verify_mfa_code(mfa, payload.mfa_code, payload.recovery_code):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="That authenticator code isn't valid. Try again or use a recovery code.",
+                )
+        else:
+            enforced = {
+                r.strip()
+                for r in str(get_setting(db, "enforce_mfa_roles", settings.enforce_mfa_roles) or "").split(",")
+                if r.strip()
+            }
+            if enforced and ((user.role or "user") in enforced or "*" in enforced):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Two-factor authentication must be enabled for your role before signing in.",
+                )
         if claims.get("name"):
             user.full_name = str(claims.get("name"))[:160]
         if claims.get("picture"):
@@ -803,6 +948,9 @@ def firebase_login(
         user.preferences = prefs
         user.updated_at = utcnow()
 
+    now = utcnow()
+    user.last_login_at = now
+    user.last_active_at = now
     return _auth_response(
         db,
         user,
@@ -811,10 +959,6 @@ def firebase_login(
         remember=payload.remember,
         label="Firebase",
     )
-
-
-def _google_configured(settings: Any) -> bool:
-    return bool(settings.oauth_google_client_id and settings.oauth_google_client_secret)
 
 
 def _google_initiate(request: Request, response: Response, db: Session, settings: Any) -> dict[str, Any]:
@@ -971,17 +1115,22 @@ def _google_exchange_code(
                 detail="An account with this email already exists. Verify your email or sign in with your password.",
             )
         mfa = db.get(UserMfa, user.id)
+        if mfa is not None and mfa.enabled:
+            return _mfa_challenge_response(
+                user,
+                remember=True,
+                label="Google OAuth",
+                settings=settings,
+            )
         enforced = {
             r.strip()
             for r in str(get_setting(db, "enforce_mfa_roles", settings.enforce_mfa_roles) or "").split(",")
             if r.strip()
         }
-        if (mfa is not None and mfa.enabled) or (
-            enforced and ((user.role or "user") in enforced or "*" in enforced)
-        ):
+        if enforced and ((user.role or "user") in enforced or "*" in enforced):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Two-factor authentication is required for this account. Sign in with your email and password instead.",
+                detail="Two-factor authentication must be enabled for your role before signing in.",
             )
         if given_name or family_name:
             user.full_name = (f"{given_name} {family_name}".strip() or user.full_name)[:160]
@@ -992,6 +1141,9 @@ def _google_exchange_code(
         user.preferences = prefs
         user.updated_at = utcnow()
 
+    now = utcnow()
+    user.last_login_at = now
+    user.last_active_at = now
     access_token, raw_refresh, expires_at = _open_session(
         db, user, request, label="Google OAuth"
     )

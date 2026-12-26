@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.core.db import get_db
-from app.models import AdminPromptTemplate, FeatureFlag, User
+from app.core.security import ACCESS_COOKIE, decode_access_token
+from app.models import AdminPromptTemplate, FeatureFlag, User, UserSession, utcnow
 from app.services.runtime_config import active_announcements, get_effective_settings
 
 router = APIRouter(tags=["config"])
@@ -24,9 +25,30 @@ BUILTIN_PROMPTS: list[dict[str, Any]] = [
 ]
 
 
+def _viewer_role(db: Session, request: Request) -> str | None:
+    token = request.cookies.get(ACCESS_COOKIE)
+    if not token:
+        return None
+    payload = decode_access_token(token)
+    if not payload:
+        return None
+    session = db.get(UserSession, payload.get("sid"))
+    if (
+        session is None
+        or session.user_id != payload.get("sub")
+        or session.revoked_at is not None
+        or session.expires_at <= utcnow()
+    ):
+        return None
+    user = db.get(User, payload["sub"])
+    if user is None or (user.status or "active") != "active":
+        return None
+    return user.role or "user"
+
+
 @router.get("/config/public")
-def public_config(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Unauthenticated runtime flags used by the web shell."""
+def public_config(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Public runtime flags; signed-in viewers also receive role-targeted announcements."""
     settings = get_settings()
     effective = get_effective_settings(db)
     flags = db.scalars(select(FeatureFlag).where(FeatureFlag.enabled.is_(True))).all()
@@ -42,7 +64,7 @@ def public_config(db: Session = Depends(get_db)) -> dict[str, Any]:
         "maintenance_mode": bool(effective.get("maintenance_mode", getattr(settings, "maintenance_mode", False))),
         "signup_open": signup_open,
         "invite_only": invite_only,
-        "announcements": active_announcements(db),
+        "announcements": active_announcements(db, role=_viewer_role(db, request)),
         "feature_flags": flag_map,
     }
 

@@ -57,7 +57,7 @@ def configure_logging(level: str, *, json_logs: bool | None = None) -> None:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(level=getattr(logging, level.upper(), logging.INFO), handlers=[handler], force=True)
     # Keep noisy third-party loggers quiet so document text never ends up in logs.
-    for noisy in ("httpx", "httpcore", "openai", "botocore", "pdfminer", "pdfplumber", "uvicorn.access"):
+    for noisy in ("httpx", "httpcore", "openai", "botocore", "pdfminer", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -195,6 +195,8 @@ def create_app() -> FastAPI:
             "embedding_model": embedding_model,
             "ocr_enabled": ocr_available(),
             "demo_enabled": not current.is_production,
+            "max_upload_mb": current.max_file_mb,
+            "max_files_per_batch": current.max_files_per_batch,
         }
 
     @app.get("/metrics", tags=["ops"])

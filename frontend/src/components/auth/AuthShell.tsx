@@ -2,7 +2,7 @@
 
 import React from "react";
 import Link from "next/link";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 
 const EASE: [number, number, number, number] = [0.23, 1, 0.32, 1];
@@ -35,6 +35,10 @@ export function AuthShell({
           <div className="mt-8">{children}</div>
         </motion.div>
       </main>
+      <footer className="pb-6 text-center text-[11.5px] text-[var(--text-tertiary)]">
+        <Link href="/privacy" className="mx-2 hover:text-[var(--text-primary)]">Privacy</Link>
+        <Link href="/terms" className="mx-2 hover:text-[var(--text-primary)]">Terms</Link>
+      </footer>
     </div>
   );
 }

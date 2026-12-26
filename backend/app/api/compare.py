@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.api.deps import get_current_user
 from app.core.db import get_db
@@ -97,6 +97,16 @@ def build_comparison(db: Session, user: User, payload: CompareRequest) -> dict[s
     chunks_by_doc: dict[str, list[DocumentChunk]] = {doc.id: [] for doc in docs}
     for row in db.scalars(
         select(DocumentChunk)
+        .options(
+            load_only(
+                DocumentChunk.id,
+                DocumentChunk.document_id,
+                DocumentChunk.chunk_index,
+                DocumentChunk.page_number,
+                DocumentChunk.section_title,
+                DocumentChunk.content,
+            )
+        )
         .where(DocumentChunk.document_id.in_(ids))
         .order_by(DocumentChunk.chunk_index.asc())
     ).all():

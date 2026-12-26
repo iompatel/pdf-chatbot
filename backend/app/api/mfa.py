@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.deps import enforce_rate_limit, get_current_user
+from app.api.deps import enforce_rate_limit, get_current_user, reject_impersonation
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.security import verify_password
@@ -85,6 +85,7 @@ def mfa_setup(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     enforce_rate_limit(request, "mfa:setup", 10, 900, suffix=user.id)
     existing = db.get(UserMfa, user.id)
     if existing is not None and existing.enabled:
@@ -123,6 +124,7 @@ def mfa_enable(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     enforce_rate_limit(request, "mfa:enable", 10, 900, suffix=user.id)
     row = db.get(UserMfa, user.id, with_for_update=True)
     if row is None:
@@ -144,6 +146,7 @@ def mfa_disable(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     enforce_rate_limit(request, "mfa:disable", 10, 900, suffix=user.id)
     row = db.get(UserMfa, user.id, with_for_update=True)
     if row is None or not row.enabled:
@@ -173,6 +176,7 @@ def regenerate_recovery_codes(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     enforce_rate_limit(request, "mfa:recovery", 10, 900, suffix=user.id)
     row = db.get(UserMfa, user.id, with_for_update=True)
     if row is None or not row.enabled:

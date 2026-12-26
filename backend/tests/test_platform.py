@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.db import SessionLocal
 from app.core.security import hash_password
 from app.models import (
@@ -462,7 +463,20 @@ def test_workspaces_members_invites_and_suspension(client):
     assert owner.delete(f"/api/v1/workspaces/{ws_id}", headers=headers(owner)).status_code == 200
 
 
-def test_developer_api_keys_and_webhook_ssrf(client):
+def test_developer_api_keys_and_webhook_ssrf(client, monkeypatch):
+    import socket
+
+    from app.services import url_safety
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if str(host).strip().lower().rstrip(".") == "example.com":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_safety.socket, "getaddrinfo", fake_getaddrinfo)
+
     user = new_client()
     register(user, "dev")
     created = user.post(
@@ -590,13 +604,16 @@ def test_admin_settings_secrets_announcements_and_playground(client):
     assert items["llm_api_key"]["value"] != "sk-test-super-secret-1234"
     assert "secret" in items["llm_api_key"]["value"] or "sk-" in items["llm_api_key"]["value"]
     assert items["dense_top_k"]["value"] == 12
-    # Restore defaults.
+    # Restore defaults (clearing the secret with "" actually clears the stored key).
     reset = admin.patch(
         "/api/v1/admin/settings",
         json={"values": {"llm_api_key": "", "dense_top_k": 25}},
         headers=headers(admin),
     )
     assert reset.status_code == 200
+    reset_items = {item["key"]: item for item in reset.json()["items"]}
+    assert reset_items["llm_api_key"]["value"] == ""
+    assert get_settings().llm_api_key == ""
 
     ann = admin.post(
         "/api/v1/admin/announcements",

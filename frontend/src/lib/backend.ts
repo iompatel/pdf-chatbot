@@ -19,6 +19,7 @@ import type {
   QuizSummary,
   SavedNote,
   SessionInfo,
+  ShareLinkInfo,
   SystemInfo,
   User,
   UserPreferences,
@@ -76,6 +77,14 @@ export async function getMe(): Promise<User> {
   return normalizeUser(data.user);
 }
 
+export async function demoLogin(remember = true): Promise<User> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/auth/demo`, {
+    method: "POST",
+    body: JSON.stringify({ remember }),
+  });
+  return normalizeUser(data.user);
+}
+
 export async function getSystemInfo(): Promise<SystemInfo> {
   const [providersRes, healthRes] = await Promise.allSettled([
     apiFetch<{ google: boolean; firebase?: boolean; apple: boolean; demo: boolean }>(`${API}/auth/providers`),
@@ -91,8 +100,8 @@ export async function getSystemInfo(): Promise<SystemInfo> {
       typeof window !== "undefined" ? `${window.location.origin}/auth/callback/google` : "",
     llm_provider: String(health.llm_model || (health.ai_mode === "provider" ? "provider" : "local-hybrid-rag")),
     embedding_backend: String(health.embedding_model || health.embedding_mode || "local"),
-    max_upload_mb: 50,
-    max_files_per_batch: 10,
+    max_upload_mb: Number(health.max_upload_mb) || 50,
+    max_files_per_batch: Number(health.max_files_per_batch) || 10,
   };
 }
 
@@ -100,13 +109,15 @@ export async function getGoogleAuthInfo(): Promise<{
   configured: boolean;
   redirect_uri: string;
   js_origin: string;
+  demo: boolean;
 }> {
-  const providers = await apiFetch<{ google: boolean }>(`${API}/auth/providers`);
+  const providers = await apiFetch<{ google: boolean; demo?: boolean }>(`${API}/auth/providers`);
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   return {
     configured: Boolean(providers.google),
     redirect_uri: `${origin}/auth/callback/google`,
     js_origin: origin,
+    demo: Boolean(providers.demo),
   };
 }
 
@@ -118,10 +129,36 @@ export async function startGoogleOAuth(): Promise<string | null> {
   return res.oauth_url || null;
 }
 
-export async function completeGoogleOAuth(code: string, state: string): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(
+export type AuthFlowResult =
+  | { mfa_required: false; user: User }
+  | { mfa_required: true; mfa_token: string };
+
+function normalizeAuthResult(data: Record<string, unknown>): AuthFlowResult {
+  if (data.mfa_required && typeof data.mfa_token === "string" && data.mfa_token) {
+    return { mfa_required: true, mfa_token: data.mfa_token };
+  }
+  return {
+    mfa_required: false,
+    user: normalizeUser((data.user as Record<string, unknown>) || {}),
+  };
+}
+
+export async function completeGoogleOAuth(code: string, state: string): Promise<AuthFlowResult> {
+  const data = await apiFetch<Record<string, unknown>>(
     `${API}/auth/callback/google?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
   );
+  return normalizeAuthResult(data);
+}
+
+export async function completeMfaChallenge(payload: {
+  mfa_token: string;
+  mfa_code?: string;
+  recovery_code?: string;
+}): Promise<User> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/auth/mfa/challenge`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
   return normalizeUser(data.user);
 }
 
@@ -165,19 +202,16 @@ export async function requestEmailVerification(): Promise<{ message: string; ver
   });
 }
 
-export async function verifyEmailToken(token: string): Promise<{ message: string }> {
-  return apiFetch<{ message: string }>(`${API}/auth/verify-email`, {
+export async function firebaseLogin(
+  idToken: string,
+  inviteToken?: string | null,
+  remember = true,
+): Promise<AuthFlowResult> {
+  const data = await apiFetch<Record<string, unknown>>(`${API}/auth/firebase`, {
     method: "POST",
-    body: JSON.stringify({ token }),
+    body: JSON.stringify({ id_token: idToken, remember, invite_token: inviteToken || null }),
   });
-}
-
-export async function firebaseLogin(idToken: string, inviteToken?: string | null): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/auth/firebase`, {
-    method: "POST",
-    body: JSON.stringify({ id_token: idToken, remember: true, invite_token: inviteToken || null }),
-  });
-  return normalizeUser(data.user);
+  return normalizeAuthResult(data);
 }
 
 export async function listActivities(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -189,6 +223,15 @@ export async function acceptWorkspaceInvite(token: string): Promise<void> {
     method: "POST",
     body: JSON.stringify({ token }),
   });
+}
+
+export async function acceptWorkspaceInviteById(
+  inviteId: string,
+): Promise<{ workspace: Record<string, unknown> }> {
+  return apiFetch<{ workspace: Record<string, unknown> }>(
+    `${API}/workspaces/invites/${encodeURIComponent(inviteId)}/accept`,
+    { method: "POST" },
+  );
 }
 
 export async function globalSearch(q: string, scope = "all"): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -234,22 +277,22 @@ export async function createFlashcardDeck(payload: { title: string; description?
 }
 
 export async function deleteFlashcardDeck(id: string): Promise<void> {
-  await apiFetch(`${API}/flashcards/decks/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/flashcards/decks/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function generateFlashcards(deckId: string, source: "document" | "saved_note" | "quiz_mistakes", sourceId: string, limit = 12) {
-  return apiFetch<{ deck: Record<string, unknown>; created: number }>(`${API}/flashcards/decks/${deckId}/generate`, {
+  return apiFetch<{ deck: Record<string, unknown>; created: number }>(`${API}/flashcards/decks/${encodeURIComponent(deckId)}/generate`, {
     method: "POST",
     body: JSON.stringify({ source, source_id: sourceId, limit }),
   });
 }
 
 export async function listFlashcards(deckId: string): Promise<{ cards: Array<Record<string, unknown>> }> {
-  return apiFetch<{ cards: Array<Record<string, unknown>> }>(`${API}/flashcards/decks/${deckId}/cards?limit=200`);
+  return apiFetch<{ cards: Array<Record<string, unknown>> }>(`${API}/flashcards/decks/${encodeURIComponent(deckId)}/cards?limit=200`);
 }
 
 export async function reviewFlashcard(cardId: string, quality: number): Promise<{ card: Record<string, unknown> }> {
-  return apiFetch<{ card: Record<string, unknown> }>(`${API}/flashcards/cards/${cardId}/review`, {
+  return apiFetch<{ card: Record<string, unknown> }>(`${API}/flashcards/cards/${encodeURIComponent(cardId)}/review`, {
     method: "POST",
     body: JSON.stringify({ quality }),
   });
@@ -267,18 +310,36 @@ export async function createWorkspace(name: string): Promise<{ workspace: Record
 }
 
 export async function getWorkspace(id: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${id}`);
+  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${encodeURIComponent(id)}`);
 }
 
 export async function createWorkspaceInvite(workspaceId: string, email: string, role: "editor" | "viewer" = "viewer"): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${workspaceId}/invites`, {
+  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${encodeURIComponent(workspaceId)}/invites`, {
     method: "POST",
     body: JSON.stringify({ email, role, expires_in_days: 7 }),
   });
 }
 
+export async function listWorkspaceInvites(): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/workspaces/invites`);
+}
+
+export async function revokeWorkspaceInvite(workspaceId: string, inviteId: string): Promise<void> {
+  await apiFetch(
+    `${API}/workspaces/${encodeURIComponent(workspaceId)}/invites/${encodeURIComponent(inviteId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function detachWorkspaceDocument(workspaceId: string, documentId: string): Promise<void> {
+  await apiFetch(
+    `${API}/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE" },
+  );
+}
+
 export async function removeWorkspace(workspaceId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}`, { method: "DELETE" });
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
 }
 
 export async function listApiKeys(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -293,7 +354,7 @@ export async function createApiKey(name: string, scopes: string[]): Promise<{ ap
 }
 
 export async function revokeApiKey(id: string): Promise<void> {
-  await apiFetch(`${API}/developer/api-keys/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/developer/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listWebhooks(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -308,7 +369,7 @@ export async function createWebhook(url: string, events: string[]): Promise<{ we
 }
 
 export async function deleteWebhook(id: string): Promise<void> {
-  await apiFetch(`${API}/developer/webhooks/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/developer/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listFeatureFlags(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -317,7 +378,7 @@ export async function listFeatureFlags(): Promise<{ items: Array<Record<string, 
 
 export async function setFeatureFlag(key: string, enabled: boolean): Promise<void> {
   try {
-    await apiFetch(`${API}/admin/feature-flags/${key}`, {
+    await apiFetch(`${API}/admin/feature-flags/${encodeURIComponent(key)}`, {
       method: "PATCH",
       body: JSON.stringify({ enabled, rollout_pct: 100, allowed_roles: [] }),
     });
@@ -345,11 +406,20 @@ export async function createShareLink(payload: {
   });
 }
 
+export async function listShares(): Promise<ShareLinkInfo[]> {
+  const data = await apiFetch<{ items: ShareLinkInfo[] }>(`${API}/shares`);
+  return data.items || [];
+}
+
+export async function revokeShare(id: string): Promise<void> {
+  await apiFetch(`${API}/shares/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 export async function updateDocument(
   id: string,
   payload: { title?: string; collection_id?: string | null; tags?: string[] },
 ): Promise<PdfDocument> {
-  const res = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${id}`, {
+  const res = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
@@ -372,11 +442,11 @@ export async function downloadDocumentsZip(documentIds: string[]): Promise<void>
 }
 
 export async function deleteCollection(id: string): Promise<void> {
-  await apiFetch(`${API}/collections/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function renameCollection(id: string, name: string): Promise<void> {
-  await apiFetch(`${API}/collections/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+  await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
 }
 
 export async function listAdminDocuments(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -386,7 +456,7 @@ export async function listAdminDocuments(search?: string): Promise<{ items: Arra
 }
 
 export async function deleteAdminDocument(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/documents/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listAdminCollections(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -396,7 +466,7 @@ export async function listAdminCollections(search?: string): Promise<{ items: Ar
 }
 
 export async function deleteAdminCollection(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/collections/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listAdminJobs(status = "all"): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -406,7 +476,7 @@ export async function listAdminJobs(status = "all"): Promise<{ items: Array<Reco
 }
 
 export async function adminJobAction(jobId: string, action: "retry" | "cancel"): Promise<void> {
-  await apiFetch(`${API}/admin/jobs/${jobId}/${action}`, { method: "POST" });
+  await apiFetch(`${API}/admin/jobs/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`, { method: "POST" });
 }
 
 export async function adminRetryFailedJobs(): Promise<{ queued: number }> {
@@ -426,7 +496,7 @@ export async function listAdminSessions(search?: string): Promise<{ items: Array
 }
 
 export async function revokeAdminSession(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/sessions/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function createAdminUser(payload: {
@@ -445,21 +515,21 @@ export async function createAdminUser(payload: {
 }
 
 export async function deleteAdminUser(id: string, password: string, mode: "soft" | "hard" = "soft"): Promise<void> {
-  await apiFetch(`${API}/admin/users/${id}?mode=${mode}`, {
+  await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}?mode=${encodeURIComponent(mode)}`, {
     method: "DELETE",
     body: JSON.stringify({ password }),
   });
 }
 
 export async function resetAdminUserPassword(id: string, forceReset = true): Promise<{ reset_token: string; reset_url: string }> {
-  return apiFetch<{ reset_token: string; reset_url: string }>(`${API}/admin/users/${id}/reset-password`, {
+  return apiFetch<{ reset_token: string; reset_url: string }>(`${API}/admin/users/${encodeURIComponent(id)}/reset-password`, {
     method: "POST",
     body: JSON.stringify({ force_reset: forceReset }),
   });
 }
 
 export async function impersonateAdminUser(id: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/admin/users/${id}/impersonate`, { method: "POST" });
+  return apiFetch<Record<string, unknown>>(`${API}/admin/users/${encodeURIComponent(id)}/impersonate`, { method: "POST" });
 }
 
 export async function stopImpersonation(): Promise<{ user: Record<string, unknown> }> {
@@ -487,7 +557,7 @@ export async function createAdminAnnouncement(payload: { title: string; body: st
 }
 
 export async function deleteAdminAnnouncement(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/announcements/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/announcements/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listAdminFeedback(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -495,7 +565,7 @@ export async function listAdminFeedback(): Promise<{ items: Array<Record<string,
 }
 
 export async function updateAdminFeedback(messageId: string, status: string, adminNote?: string): Promise<void> {
-  await apiFetch(`${API}/admin/feedback/${messageId}`, {
+  await apiFetch(`${API}/admin/feedback/${encodeURIComponent(messageId)}`, {
     method: "PATCH",
     body: JSON.stringify({ status, admin_note: adminNote || null }),
   });
@@ -510,7 +580,7 @@ export async function createPromptTemplate(payload: { slug: string; title: strin
 }
 
 export async function deletePromptTemplate(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/prompt-templates/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/prompt-templates/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function testProvider(kind: "llm" | "embedding" | "ocr"): Promise<Record<string, unknown>> {
@@ -520,12 +590,8 @@ export async function testProvider(kind: "llm" | "embedding" | "ocr"): Promise<R
   });
 }
 
-export async function listDueFlashcards(): Promise<{ cards: Array<Record<string, unknown>> }> {
-  return apiFetch<{ cards: Array<Record<string, unknown>> }>(`${API}/flashcards/due?limit=50`);
-}
-
 export async function downloadFlashcardExport(deckId: string, title: string): Promise<void> {
-  const res = await apiDownload(`${API}/flashcards/decks/${deckId}/export`);
+  const res = await apiDownload(`${API}/flashcards/decks/${encodeURIComponent(deckId)}/export`);
   const url = URL.createObjectURL(res.blob);
   const a = document.createElement("a");
   a.href = url;
@@ -537,30 +603,22 @@ export async function downloadFlashcardExport(deckId: string, title: string): Pr
 }
 
 export async function addWorkspaceMember(workspaceId: string, email: string, role: "editor" | "viewer"): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/members`, {
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}/members`, {
     method: "POST",
     body: JSON.stringify({ email, role }),
   });
 }
 
 export async function removeWorkspaceMember(workspaceId: string, userId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/members/${userId}`, { method: "DELETE" });
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`, { method: "DELETE" });
 }
 
 export async function attachWorkspaceDocument(workspaceId: string, documentId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/documents/${documentId}`, { method: "POST" });
-}
-
-export async function detachWorkspaceDocument(workspaceId: string, documentId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/documents/${documentId}`, { method: "DELETE" });
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}`, { method: "POST" });
 }
 
 export async function testWebhook(hookId: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/developer/webhooks/${hookId}/test`, { method: "POST" });
-}
-
-export async function listWebhookDeliveries(hookId: string): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/developer/webhooks/${hookId}/deliveries`);
+  return apiFetch<Record<string, unknown>>(`${API}/developer/webhooks/${encodeURIComponent(hookId)}/test`, { method: "POST" });
 }
 
 export async function mfaStatus(): Promise<Record<string, unknown>> {
@@ -607,7 +665,7 @@ export async function listSessions(): Promise<SessionInfo[]> {
 }
 
 export async function revokeSession(id: string): Promise<void> {
-  await apiFetch(`${API}/me/sessions/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/me/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function deleteAccount(password?: string): Promise<void> {
@@ -730,16 +788,9 @@ export async function deleteDocuments(documentIds: string[]): Promise<void> {
 }
 
 export async function unlockDocument(documentId: string, password: string): Promise<PdfDocument> {
-  const data = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${documentId}/unlock`, {
+  const data = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${encodeURIComponent(documentId)}/unlock`, {
     method: "POST",
     body: JSON.stringify({ password }),
-  });
-  return normalizeDocument(data.document);
-}
-
-export async function reindexDocument(documentId: string): Promise<PdfDocument> {
-  const data = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${documentId}/reindex`, {
-    method: "POST",
   });
   return normalizeDocument(data.document);
 }
@@ -749,18 +800,6 @@ export async function importDocumentFromUrl(url: string, collectionId?: string |
     method: "POST",
     body: JSON.stringify({ url, collection_id: collectionId || null }),
   });
-}
-
-export async function downloadDocument(documentId: string, filename?: string): Promise<void> {
-  const res = await apiDownload(`${API}/documents/${documentId}/file?download=true`);
-  const url = URL.createObjectURL(res.blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = res.filename || filename || "document.pdf";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
 /* ------------------------------------------------------------------ dashboard */
@@ -789,6 +828,11 @@ export function normalizeMessage(raw: Record<string, unknown>): ChatMessage {
     mode: (raw.mode as string | null) ?? null,
     model_name: (raw.model_name as string | null) ?? null,
     latency_ms: typeof raw.latency_ms === "number" ? raw.latency_ms : null,
+    low_confidence: typeof raw.low_confidence === "boolean" ? raw.low_confidence : undefined,
+    grounding:
+      raw.grounding && typeof raw.grounding === "object"
+        ? (raw.grounding as Record<string, unknown>)
+        : null,
     feedback: typeof raw.feedback === "number" ? raw.feedback : null,
     followups: Array.isArray(raw.followups)
       ? (raw.followups as unknown[]).map(String)
@@ -894,7 +938,7 @@ export async function listConversations(params: { search?: string; document_id?:
 }
 
 export async function getConversationDetail(id: string): Promise<{ conversation: ConversationDetail }> {
-  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${id}`);
+  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${encodeURIComponent(id)}`);
   return { conversation: normalizeConversationDetail(data) };
 }
 
@@ -924,7 +968,7 @@ export async function updateConversation(
     is_archived?: boolean;
   },
 ): Promise<{ conversation: ConversationDetail }> {
-  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${id}`, {
+  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
@@ -932,11 +976,11 @@ export async function updateConversation(
 }
 
 export async function deleteConversation(id: string): Promise<void> {
-  await apiFetch(`${API}/conversations/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function downloadConversationExport(id: string, format: "md" | "txt" | "pdf", title: string): Promise<void> {
-  const res = await apiDownload(`${API}/conversations/${id}/export`, {
+  const res = await apiDownload(`${API}/conversations/${encodeURIComponent(id)}/export`, {
     method: "POST",
     body: JSON.stringify({ format }),
   });
@@ -988,7 +1032,7 @@ export async function createSavedNote(payload: {
 }
 
 export async function deleteSavedNote(id: string): Promise<void> {
-  await apiFetch(`${API}/saved/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/saved/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 /* ------------------------------------------------------------------ Q&A banks */
@@ -1001,7 +1045,7 @@ export async function listQABanks(search?: string): Promise<{ banks: QABank[] }>
 }
 
 export async function getQABank(id: string): Promise<{ bank: QABank }> {
-  return apiFetch<{ bank: QABank }>(`${API}/qa/${id}`);
+  return apiFetch<{ bank: QABank }>(`${API}/qa/${encodeURIComponent(id)}`);
 }
 
 export async function generateQABank(document_ids: string[], style = "detailed", max_items = 40): Promise<{
@@ -1014,25 +1058,25 @@ export async function generateQABank(document_ids: string[], style = "detailed",
 }
 
 export async function generateQuizFromQABank(bankId: string): Promise<{ quiz: QuizSummary }> {
-  const raw = await apiFetch<Record<string, unknown>>(`${API}/qa/${bankId}/quiz`, { method: "POST" });
+  const raw = await apiFetch<Record<string, unknown>>(`${API}/qa/${encodeURIComponent(bankId)}/quiz`, { method: "POST" });
   const quiz = normalizeQuizSummary(raw);
   rememberQuizId(quiz.id);
   return { quiz };
 }
 
 export async function bookmarkQAItem(itemId: string, bookmarked: boolean): Promise<void> {
-  await apiFetch(`${API}/qa/items/${itemId}`, {
+  await apiFetch(`${API}/qa/items/${encodeURIComponent(itemId)}`, {
     method: "PATCH",
     body: JSON.stringify({ bookmarked }),
   });
 }
 
 export async function deleteQABank(id: string): Promise<void> {
-  await apiFetch(`${API}/qa/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/qa/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function downloadQABankExport(id: string, format: "md" | "pdf", title: string): Promise<void> {
-  const res = await apiDownload(`${API}/qa/${id}/export`, {
+  const res = await apiDownload(`${API}/qa/${encodeURIComponent(id)}/export`, {
     method: "POST",
     body: JSON.stringify({ format }),
   });
@@ -1218,7 +1262,7 @@ export async function generateQuiz(payload: {
 }
 
 export async function getQuizAttempt(quizId: string): Promise<{ quiz: QuizSummary; attempt: QuizAttempt | null }> {
-  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${quizId}`);
+  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${encodeURIComponent(quizId)}`);
   const quiz = normalizeQuizSummary(raw);
   const result = raw.result && typeof raw.result === "object" ? (raw.result as Record<string, unknown>) : null;
   const attempt = result ? resultToAttempt(result, quiz.id, quiz.title) : null;
@@ -1245,7 +1289,7 @@ export async function submitQuiz(
       converted[q.id] = typeof value === "number" ? value : Number(value);
     }
   }
-  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${quizId}/submit`, {
+  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${encodeURIComponent(quizId)}/submit`, {
     method: "POST",
     body: JSON.stringify({ answers: converted }),
   });
@@ -1325,7 +1369,7 @@ export async function generateWeakAreasQuiz(): Promise<{ quiz: QuizSummary }> {
 }
 
 export async function deleteQuiz(quizId: string): Promise<void> {
-  await apiFetch(`${API}/quiz/${quizId}`, { method: "DELETE" });
+  await apiFetch(`${API}/quiz/${encodeURIComponent(quizId)}`, { method: "DELETE" });
   if (typeof window !== "undefined") {
     try {
       const ids = storedQuizIds().filter((id) => id !== quizId);
@@ -1443,20 +1487,20 @@ export async function updateAdminUser(
   if (payload.role !== undefined) body.role = payload.role;
   if (payload.quotaMb !== undefined) body.storage_quota_bytes = Math.max(0, Math.round(payload.quotaMb * 1024 * 1024));
   if (Object.keys(body).length > 0) {
-    await apiFetch(`${API}/admin/users/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
   }
   if (payload.status === "suspended") {
-    await apiFetch(`${API}/admin/users/${id}/suspend`, {
+    await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}/suspend`, {
       method: "POST",
       body: JSON.stringify({ reason: "Suspended from admin console" }),
     });
   } else if (payload.status === "active") {
-    await apiFetch(`${API}/admin/users/${id}/activate`, { method: "POST", body: JSON.stringify({}) });
+    await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}/activate`, { method: "POST", body: JSON.stringify({}) });
   }
 }
 
 export async function revokeAdminUserSessions(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/users/${id}/revoke-sessions`, { method: "POST" });
+  await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}/revoke-sessions`, { method: "POST" });
 }
 
 function settingsMap(items: Array<Record<string, unknown>>): Record<string, unknown> {
@@ -1475,15 +1519,25 @@ export async function getAdminSystem(): Promise<AdminSystemData> {
     apiFetch<{
       embeddings?: AdminEmbeddingStatus;
       reranker?: AdminRerankerStatus | null;
-      system?: { ocr_enabled?: boolean };
+      system?: { ocr_enabled?: boolean; llm_enabled?: boolean; ai_mode?: string };
     }>(`${API}/admin/system/health-detail`).catch(() => null),
   ]);
   const map = settingsMap(settingsRes.items || []);
-  const llmModel = String(map.llm_model || "");
+  const llmModel = String(map.llm_model || "").trim();
+  const aiActive =
+    healthRes?.system?.ai_mode !== undefined
+      ? healthRes.system.ai_mode === "provider"
+      : healthRes?.system?.llm_enabled !== undefined
+        ? Boolean(healthRes.system.llm_enabled)
+        : Boolean(String(map.llm_base_url || "").trim() && String(map.llm_api_key || "").trim());
   const synthesizer =
-    llmModel.includes("gemini") ? `gemini:${llmModel}` :
-    llmModel && !llmModel.includes("local") ? `openai:${llmModel}` :
-    "local-extractive-rag";
+    aiActive && llmModel && !llmModel.includes("local")
+      ? llmModel.includes("gemini")
+        ? `gemini:${llmModel}`
+        : `openai:${llmModel}`
+      : aiActive
+        ? "provider"
+        : "local-extractive-rag";
   const audit_logs: AuditLogRow[] = (logsRes.items || []).map((log) => {
     const targetParts = [log.target_type, log.target_id].filter(Boolean).map(String);
     return {

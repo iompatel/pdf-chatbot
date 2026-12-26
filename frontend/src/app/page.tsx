@@ -4,7 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import {
   ArrowRight,
   BookOpen,
@@ -118,7 +118,7 @@ export default function HomePage() {
           <nav className="hidden items-center gap-7 text-[13px] text-[var(--text-secondary)] md:flex">
             <a href="#workflow" className="transition-colors hover:text-[var(--text-primary)]">How it works</a>
             <a href="#features" className="transition-colors hover:text-[var(--text-primary)]">Features</a>
-            <a href="#privacy" className="transition-colors hover:text-[var(--text-primary)]">Privacy</a>
+            <Link href="/privacy" className="transition-colors hover:text-[var(--text-primary)]">Privacy</Link>
           </nav>
           <div className="flex items-center gap-3 text-[13px]">
             <ThemeToggle />
@@ -334,6 +334,8 @@ export default function HomePage() {
             <Link href="/login" className="hover:text-[var(--text-primary)]">Sign in</Link>
             <Link href="/signup" className="hover:text-[var(--text-primary)]">Create account</Link>
             <Link href="/forgot-password" className="hover:text-[var(--text-primary)]">Reset password</Link>
+            <Link href="/privacy" className="hover:text-[var(--text-primary)]">Privacy</Link>
+            <Link href="/terms" className="hover:text-[var(--text-primary)]">Terms</Link>
           </div>
         </div>
       </footer>

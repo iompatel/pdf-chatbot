@@ -86,7 +86,7 @@ def _validate_document_ids(db: Session, user_id: str, document_ids: list[str]) -
     missing = [doc_id for doc_id in unique if doc_id not in owned]
     if missing:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="One or more selected PDFs are unavailable. Refresh the page and try again.",
         )
     return unique
@@ -308,13 +308,13 @@ def create_conversation(
         collection = db.get(Collection, collection_id) if collection_id else None
         if collection is None or collection.user_id != user.id:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Choose one of your collections for this chat.",
             )
     elif collection_id:
         collection = db.get(Collection, collection_id)
         if collection is None or collection.user_id != user.id:
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Collection not found.")
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Collection not found.")
     doc_ids = _validate_document_ids(db, user.id, payload.document_ids if mode == "selected" else [])
     title = " ".join((payload.title or "").split()) or "New Chat"
     conv = Conversation(
@@ -382,7 +382,7 @@ def update_conversation(
             collection = db.get(Collection, candidate) if candidate else None
             if collection is None or collection.user_id != user.id:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="Choose one of your collections for this chat.",
                 )
             conv.collection_id = candidate

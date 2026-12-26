@@ -34,21 +34,9 @@ class JobCanceled(Exception):
 
 
 def _notify_document_event(user_id: str, event: str, payload: dict) -> None:
-    def deliver() -> None:
-        try:
-            from app.core.db import SessionLocal
-            from app.services.webhooks import dispatch_event
+    from app.services.webhooks import dispatch_event_async
 
-            db = SessionLocal()
-            try:
-                dispatch_event(db, user_id=user_id, event=event, payload=payload)
-                db.commit()
-            finally:
-                db.close()
-        except Exception:
-            logger.debug("Document event dispatch skipped", exc_info=True)
-
-    threading.Thread(target=deliver, name="pdfchat-webhook", daemon=True).start()
+    dispatch_event_async(user_id, event, payload)
 
 
 def _is_stale_job(db, job: IngestionJob) -> bool:
@@ -379,7 +367,7 @@ class IngestionManager:
                 db.commit()
                 _notify_document_event(
                     user_id,
-                    "document.ready",
+                    "document.ingested",
                     {"document_id": document_id, "title": title, "status": "ready", "chunk_count": len(chunks)},
                 )
             except JobCanceled:

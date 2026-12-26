@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Check, Plus, Search, UserCog } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
-import { ModalSheet } from "@/components/ui/primitives";
+import { ModalSheet, PromptDialog } from "@/components/ui/primitives";
 import {
   createAdminUser,
   deleteAdminUser,
@@ -21,6 +21,7 @@ import {
   grantableRoles,
 } from "@/lib/permissions";
 import { cn, formatBytes, getInitials } from "@/lib/utils";
+import { apiFetch } from "@/lib/api";
 
 export default function AdminUsersPage() {
   const { toast } = useToast();
@@ -40,6 +41,7 @@ export default function AdminUsersPage() {
   const [tempPassword, setTempPassword] = useState("");
   const [resetLink, setResetLink] = useState("");
   const [impersonating, setImpersonating] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<AdminUserRow | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -54,6 +56,18 @@ export default function AdminUsersPage() {
     const t = setTimeout(load, 120);
     return () => clearTimeout(t);
   }, [load]);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ impersonating?: unknown }>("/api/v1/me")
+      .then((res) => {
+        if (!cancelled) setImpersonating(Boolean(res.impersonating));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -138,16 +152,15 @@ export default function AdminUsersPage() {
     }
   };
 
-  const handleDelete = async (u: AdminUserRow) => {
-    const confirmation = window.prompt(
-      user?.has_password
-        ? "Confirm your admin password to delete this user"
-        : "Type your admin account email to confirm deleting this user",
-    );
-    if (!confirmation) return;
-    if (!window.confirm(`Soft-delete ${u.email}?`)) return;
+  const handleDelete = (u: AdminUserRow) => {
+    setDeleteTarget(u);
+  };
+
+  const confirmDeleteUser = async (confirmation: string) => {
+    if (!deleteTarget) return;
     try {
-      await deleteAdminUser(u.id, confirmation, "soft");
+      await deleteAdminUser(deleteTarget.id, confirmation, "soft");
+      setDeleteTarget(null);
       await load();
       toast("User deleted", "info");
     } catch (err) {
@@ -378,6 +391,22 @@ export default function AdminUsersPage() {
           <button type="submit" className="ios-btn-primary inline-flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[14.5px]"><Check className="h-4 w-4" /> Create user</button>
         </form>
       </ModalSheet>
+
+      <PromptDialog
+        open={!!deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        title={`Soft-delete ${deleteTarget?.email || "user"}`}
+        description={
+          user?.has_password
+            ? "Confirm your admin password to delete this user."
+            : "Type your admin account email to confirm deleting this user."
+        }
+        inputType={user?.has_password ? "password" : "text"}
+        placeholder={user?.has_password ? "Admin password" : "Admin email"}
+        required
+        confirmLabel="Delete user"
+        onSubmit={(value) => confirmDeleteUser(value)}
+      />
     </div>
   );
 }

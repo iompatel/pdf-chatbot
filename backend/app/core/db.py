@@ -92,15 +92,42 @@ def run_migrations() -> None:
             existing_tables = set(inspector.get_table_names())
             all_tables_match = set(Base.metadata.tables).issubset(existing_tables)
             all_columns_match = all_tables_match
+            all_indexes_match = all_tables_match
             if all_columns_match:
                 for table_name, table in Base.metadata.tables.items():
                     existing_columns = {c["name"] for c in inspector.get_columns(table_name)}
                     if not {c.name for c in table.columns}.issubset(existing_columns):
                         all_columns_match = False
                         break
-            # A create_all database already containing the current schema is stamped at head;
-            # an older baseline database is stamped at 0001 so later migrations can run.
-            command.stamp(cfg, "head" if all_columns_match else "0001_baseline")
+            if all_columns_match:
+                for table_name, table in Base.metadata.tables.items():
+                    expected_indexes = {idx.name for idx in table.indexes if idx.name}
+                    if not expected_indexes:
+                        continue
+                    existing_indexes = {
+                        idx.get("name") for idx in inspector.get_indexes(table_name)
+                    }
+                    if not expected_indexes.issubset(existing_indexes):
+                        all_indexes_match = False
+                        break
+            # A create_all database already containing the current schema is stamped at head.
+            # Otherwise stamp the latest migration milestone its tables prove it reached, so
+            # the remaining (idempotent) migrations upgrade partially-current schemas.
+            if all_tables_match and all_columns_match and all_indexes_match:
+                stamp_revision = "head"
+            elif "storage_quota_custom" in {
+                c["name"] for c in inspector.get_columns("users")
+            }:
+                stamp_revision = "0007_user_quota_override"
+            elif "qa_banks" in existing_tables:
+                stamp_revision = "0005_qa_banks"
+            elif "workspaces" in existing_tables:
+                stamp_revision = "0003_platform_features"
+            elif "audit_logs" in existing_tables:
+                stamp_revision = "0002_admin_core"
+            else:
+                stamp_revision = "0001_baseline"
+            command.stamp(cfg, stamp_revision)
     if settings.is_postgres:
         with engine.connect() as lock_conn:
             lock_conn.execute(text("SELECT pg_advisory_lock(948213774)"))
@@ -151,7 +178,3 @@ def init_db() -> None:
                 )
             )
 
-
-def reset_engine_for_tests() -> None:  # pragma: no cover - helper for local experiments
-    Base.metadata.drop_all(bind=engine)
-    init_db()

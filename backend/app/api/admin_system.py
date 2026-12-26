@@ -30,6 +30,7 @@ from app.models import (
 )
 from app.serializers import iso
 from app.services.audit import audit_out, record_audit
+from app.services.export import sanitize_csv_cell
 from app.core.sql_utils import like_pattern
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -337,7 +338,7 @@ def export_audit_logs(
     for item in items:
         writer.writerow(
             {
-                key: (
+                key: sanitize_csv_cell(
                     json.dumps(item.get(key), ensure_ascii=False)
                     if key in {"before_json", "after_json"} and item.get(key) is not None
                     else ("" if item.get(key) is None else item.get(key))

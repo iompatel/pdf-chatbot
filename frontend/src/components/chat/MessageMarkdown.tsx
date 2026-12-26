@@ -58,6 +58,10 @@ export function MessageMarkdown({
               </a>
             );
           },
+          img: ({ alt }) =>
+            alt ? (
+              <span className="text-[var(--text-tertiary)]">[Image: {alt}]</span>
+            ) : null,
         }}
       >
         {transformed}

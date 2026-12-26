@@ -1,7 +1,7 @@
 "use client";
 
-import React from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import React, { useEffect, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -147,6 +147,86 @@ export function ModalSheet({
         </div>
       )}
     </AnimatePresence>
+  );
+}
+
+export function PromptDialog({
+  open,
+  onClose,
+  title,
+  description,
+  inputType = "text",
+  placeholder,
+  defaultValue = "",
+  required = false,
+  confirmLabel = "Confirm",
+  readOnly = false,
+  onSubmit,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  description?: string;
+  inputType?: "text" | "password" | "email" | "url";
+  placeholder?: string;
+  defaultValue?: string;
+  required?: boolean;
+  confirmLabel?: string;
+  readOnly?: boolean;
+  onSubmit: (value: string) => void | Promise<void>;
+}) {
+  const [value, setValue] = useState(defaultValue);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setValue(defaultValue);
+      setBusy(false);
+    }
+  }, [open, defaultValue]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    if (required && !value.trim()) return;
+    setBusy(true);
+    try {
+      await onSubmit(value);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalSheet open={open} onClose={onClose} title={title} subtitle={description} maxWidth="max-w-md">
+      <form onSubmit={submit} className="space-y-4">
+        <input
+          autoFocus
+          type={inputType}
+          readOnly={readOnly}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={placeholder}
+          className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+        />
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={busy || (required && !value.trim())}
+            className="ios-btn-primary rounded-full px-4 py-2 text-[13px]"
+          >
+            {busy ? "Working…" : confirmLabel}
+          </button>
+        </div>
+      </form>
+    </ModalSheet>
   );
 }
 

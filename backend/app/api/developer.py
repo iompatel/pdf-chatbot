@@ -4,12 +4,12 @@ import uuid
 from datetime import timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, reject_impersonation
 from app.core.db import get_db
 from app.core.security import generate_token, hash_token
 from app.models import ApiKey, User, Webhook, WebhookDelivery, utcnow
@@ -77,9 +77,11 @@ def list_api_keys(
 @router.post("/api-keys", status_code=status.HTTP_201_CREATED)
 def create_api_key(
     payload: ApiKeyCreate,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     scopes = list(dict.fromkeys(s.strip().lower() for s in payload.scopes if s and s.strip()))
     invalid = [s for s in scopes if s not in ALLOWED_SCOPES]
     if invalid:
@@ -106,9 +108,11 @@ def create_api_key(
 @router.delete("/api-keys/{key_id}")
 def revoke_api_key(
     key_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     key = db.get(ApiKey, key_id)
     if key is None or key.user_id != user.id:
         raise HTTPException(status_code=404, detail="API key not found.")
@@ -166,9 +170,11 @@ def list_webhooks(
 @router.post("/webhooks", status_code=status.HTTP_201_CREATED)
 def create_webhook(
     payload: WebhookCreate,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     url = _validated_url(payload.url)
     events = _clean_events(payload.events)
     secret = "whsec_" + generate_token(24)
@@ -189,9 +195,11 @@ def create_webhook(
 def update_webhook(
     hook_id: str,
     payload: WebhookUpdate,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     hook = _get_hook(db, user.id, hook_id)
     fields = payload.model_fields_set
     if "url" in fields and payload.url is not None:
@@ -209,9 +217,11 @@ def update_webhook(
 @router.delete("/webhooks/{hook_id}")
 def delete_webhook(
     hook_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     hook = _get_hook(db, user.id, hook_id)
     db.delete(hook)
     db.commit()
@@ -252,9 +262,11 @@ def list_deliveries(
 @router.post("/webhooks/{hook_id}/test")
 def test_webhook(
     hook_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     hook = _get_hook(db, user.id, hook_id)
     try:
         validate_public_url(hook.url, allow_http=False)

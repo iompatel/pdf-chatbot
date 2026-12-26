@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import { ArrowLeft, CheckCircle2, Loader2 } from "lucide-react";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { apiFetch } from "@/lib/api";
@@ -11,7 +11,7 @@ export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
   const [token, setToken] = useState("");
   const [newPassword, setNewPassword] = useState("");
-  const [step, setStep] = useState<"request" | "reset" | "done">("request");
+  const [step, setStep] = useState<"request" | "sent" | "reset" | "done">("request");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -30,7 +30,7 @@ export default function ForgotPasswordPage() {
         setToken(res.reset_token);
         setStep("reset");
       } else {
-        setStep("reset");
+        setStep("sent");
       }
     } catch (err) {
       setError((err as Error).message);
@@ -92,6 +92,18 @@ export default function ForgotPasswordPage() {
               Continue
             </button>
           </form>
+        )}
+
+        {step === "sent" && (
+          <div className="mt-6 text-center space-y-4">
+            <CheckCircle2 className="mx-auto h-12 w-12 text-[var(--success)]" />
+            <p className="text-[14px] text-[var(--text-secondary)]">
+              {message || "If an account exists for that email, we've sent a password reset link."}
+            </p>
+            <Link href="/login" className="ios-btn-primary block w-full py-3 text-[15px]">
+              Back to Sign In
+            </Link>
+          </div>
         )}
 
         {step === "reset" && (

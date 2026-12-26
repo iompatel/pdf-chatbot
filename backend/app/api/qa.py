@@ -7,7 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import get_db
@@ -15,7 +15,7 @@ from app.core.sql_utils import like_pattern
 from app.models import Document, DocumentChunk, QABank, QAItem, QuizAttempt, User, utcnow
 from app.serializers import iso
 from app.services.access import accessible_documents_clause
-from app.services.limits import enforce_daily_limit
+from app.services.limits import enforce_daily_limit, refund_daily_limit
 from app.services.quiz_generator import SourceChunk, generate_quiz, public_question
 
 router = APIRouter(prefix="/qa", tags=["qa"])
@@ -95,6 +95,16 @@ def _load_chunks(db: Session, user: User, document_ids: list[str]) -> tuple[list
     doc_map = {doc.id: doc for doc in docs}
     rows = db.execute(
         select(DocumentChunk)
+        .options(
+            load_only(
+                DocumentChunk.id,
+                DocumentChunk.document_id,
+                DocumentChunk.chunk_index,
+                DocumentChunk.page_number,
+                DocumentChunk.section_title,
+                DocumentChunk.content,
+            )
+        )
         .where(DocumentChunk.document_id.in_(doc_map.keys()))
         .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
     ).scalars().all()
@@ -155,18 +165,23 @@ def generate_qa_bank(
 ) -> dict[str, Any]:
     enforce_rate_limit(request, "qa:generate", 20, 3600, suffix=user.id)
     chunks, docs = _load_chunks(db, user, list(dict.fromkeys(payload.document_ids)))
-    questions = generate_quiz(
-        chunks,
-        question_count=min(50, max(1, payload.max_items)),
-        difficulty="mixed",
-        question_type="short_answer",
-    )
+    enforce_daily_limit(db, user, "quiz")
+    try:
+        questions = generate_quiz(
+            chunks,
+            question_count=min(50, max(1, payload.max_items)),
+            difficulty="mixed",
+            question_type="short_answer",
+        )
+    except Exception:
+        refund_daily_limit(db, user.id, "quiz")
+        raise
     if not questions:
+        refund_daily_limit(db, user.id, "quiz")
         raise HTTPException(
             status_code=422,
             detail="Could not extract Q&As from this selection. Try a document with more text.",
         )
-    enforce_daily_limit(db, user, "quiz")
     titles = [((doc.title or doc.original_name or "Document").strip()) for doc in docs]
     title = " + ".join(titles[:2])
     if len(titles) > 2:

@@ -10,8 +10,11 @@ PDFChat ships as two services (FastAPI API + Next.js web) with optional PostgreS
 SECRET_KEY=replace-with-a-long-random-string
 POSTGRES_PASSWORD=replace-with-a-strong-db-password
 FRONTEND_URL=https://pdfchat.example.com
+COOKIE_SECURE=true
 METRICS_TOKEN=replace-with-a-scrape-token
 ```
+
+> **HTTPS vs local HTTP testing:** `docker-compose.yml` defaults to `ENVIRONMENT=production` and `COOKIE_SECURE=true` (which `backend/app/core/config.py` requires in production behind HTTPS). If you want to test `docker compose up` locally over plain HTTP at `http://localhost:3000`, set `ENVIRONMENT=development`, `COOKIE_SECURE=false`, and `FRONTEND_URL=http://localhost:3000` in `.env`.
 
 2. Start the stack:
 
@@ -63,12 +66,20 @@ Terminate TLS at nginx/Caddy/Traefik in front of `web`, and optionally expose on
 - Set `TRUST_PROXY_HEADERS=true` only when a trusted reverse proxy sets `X-Forwarded-For`
 - Optional Firebase Authentication scaffold: see `docs/FIREBASE_AUTH_SETUP.md`
 - If the API is exposed directly, route `/api/*` to `http://api:8000/*` or configure `API_PROXY_TARGET`
+- Next.js rewrites are baked at build time: pass `API_PROXY_TARGET` as a Docker build argument (`--build-arg API_PROXY_TARGET=https://api.example.com`), not only as a runtime env var
+- Long LLM/generation responses: the Next proxy timeout is 120 s; keep worker/reverse-proxy timeouts at or above that and test the Cloudflare/vinext deployment path with your provider latency
+- Metrics are collected in-process per API worker: if you run multiple API instances/replicas, scrape each instance (or aggregate in Prometheus) rather than expecting one shared counter
+- Email verification: when `SMTP_HOST` is configured, new password accounts must verify their email before using workspace APIs; allow `/auth/verify-email/request` and account routes through any upstream proxy
+- Privacy and Terms pages (`/privacy`, `/terms`) are templates and should be reviewed by the deployment operator before public launch
 
 ### Backups
 
-- PostgreSQL: `pg_dump -Fc pdfchat > backup.dump`
+- PostgreSQL: `pg_dump -Fc -U pdfchat pdfchat > backup.dump`
+- Restore: `pg_restore --clean --if-exists -U pdfchat -d pdfchat backup.dump`
 - Uploaded files: back up the `apidata` volume when using local storage, or use `STORAGE_BACKEND=s3` with versioned buckets.
-- Runtime admin settings (including encrypted AI/SMTP secrets) live in `system_settings` in the database; `SECRET_KEY` is required to decrypt them, so store it securely.
+- Runtime admin settings (including encrypted AI/SMTP secrets) live in `system_settings` in the database; `SECRET_KEY` is required to decrypt them, so store it securely alongside backups.
+- Recommended retention: daily database + uploads backups for at least 14 days, plus a monthly archive and a periodic restore test. Keep `SECRET_KEY` in a separate secret manager from database backups.
+- SQLite local installs: stop the API briefly and copy `DATA_DIR/pdfchat.db` (plus the `uploads/` directory), or use SQLite's online backup API.
 
 ### Optional AI providers
 
@@ -92,10 +103,10 @@ The chat generator uses the OpenAI-compatible protocol, so NVIDIA NIM works with
 ```dotenv
 LLM_BASE_URL=https://integrate.api.nvidia.com/v1
 LLM_API_KEY=nvapi-xxxxxxxxxxxxxxxx
-LLM_MODEL=meta/llama-3.3-70b-instruct
+LLM_MODEL=<chat-model-id>
 ```
 
-Use the same key for embeddings and reranker if you want all three stages on NIM. Model IDs depend on the NIM version — list them from `GET <base>/v1/models` (for example `meta/llama-3.3-70b-instruct`, `nvidia/llama-3.1-nemotron-70b-instruct`). Run **Admin → AI & Plans → Test llm** after configuring; it makes a real minimal chat-completion call and reports latency or a redacted error. If the provider fails or streams partially, the API falls back to the local extractive answer instead of failing the chat.
+Use the same key for embeddings and reranker if you want all three stages on NIM. Model availability changes — list current IDs from `GET <base>/v1/models` and use one your account can access (retired models return 410). Run **Admin → AI & Plans → Test llm** after configuring; it makes a real minimal chat-completion call and reports latency or a redacted error. If the provider fails or streams partially, the API falls back to the local extractive answer instead of failing the chat.
 
 Workflow reference:
 
@@ -123,25 +134,18 @@ Docker Compose already sets `REDIS_URL` and `INGESTION_MODE=redis`.
 
 ### NVIDIA NIM embeddings and reranker
 
-NIM exposes an OpenAI-compatible `/v1/embeddings` API, so the existing provider embedder can use it. Retrieval-tuned NIM models (for example `nvidia/nv-embedqa-e5-v5`, `nvidia/llama-nemotron-embed-1b-v2`) are asymmetric: documents must be embedded as `passage` and queries as `query`. Set `EMBEDDING_INPUT_TYPE=true` and, for models with a token limit, `EMBEDDING_TRUNCATE=END`:
+NIM exposes an OpenAI-compatible `/v1/embeddings` API, so the existing provider embedder can use it. Retrieval-tuned embedding models are commonly asymmetric: documents must be embedded as `passage` and queries as `query`. Set `EMBEDDING_INPUT_TYPE=true` and, for models with a token limit, `EMBEDDING_TRUNCATE=END`:
 
 ```dotenv
 EMBEDDING_BASE_URL=https://integrate.api.nvidia.com/v1
 EMBEDDING_API_KEY=nvapi-xxxxxxxxxxxxxxxx
-EMBEDDING_MODEL=nvidia/nv-embedqa-e5-v5
-EMBEDDING_DIM=1024
+EMBEDDING_MODEL=<embedding-model-id>
+EMBEDDING_DIM=<native-output-dimension>
 EMBEDDING_INPUT_TYPE=true
 EMBEDDING_TRUNCATE=END
-CHUNK_TARGET_TOKENS=350
 ```
 
-| Model | Native dim | Max input tokens | Notes |
-| --- | --- | --- | --- |
-| `nvidia/nv-embedqa-e5-v5` | 1024 | 512 | Set `CHUNK_TARGET_TOKENS<=350` or rely on `EMBEDDING_TRUNCATE=END` |
-| `nvidia/llama-nemotron-embed-1b-v2` | 2048 | 8192 | Good fit for default 600-token chunks |
-| `baai/bge-m3` | 1024 | 8192 | Multilingual |
-
-Model IDs depend on the NIM version — list them from `GET <base>/v1/models`. Self-hosted NIM uses `EMBEDDING_BASE_URL=http://<host>:8000/v1` with any non-empty `EMBEDDING_API_KEY`.
+Model IDs, dimensions and token limits depend on the hosted catalog and your account — list them from `GET <base>/v1/models`. Set `EMBEDDING_DIM` to the model's native dimension and keep `CHUNK_TARGET_TOKENS` within its input limit (or rely on `EMBEDDING_TRUNCATE=END`). Self-hosted NIM uses `EMBEDDING_BASE_URL=http://<host>:8000/v1` with any non-empty `EMBEDDING_API_KEY`.
 
 Notes:
 - `EMBEDDING_DIM` must match the model's native dimension. Larger model output than `EMBEDDING_DIM` is rejected instead of truncated; smaller output is zero-padded. On PostgreSQL the `document_chunks.embedding` column dimension is fixed at migration time.
@@ -164,7 +168,7 @@ RERANKER_ENABLED=true
 RERANKER_BACKEND=provider
 RERANKER_BASE_URL=https://integrate.api.nvidia.com/v1
 RERANKER_API_KEY=nvapi-xxxxxxxxxxxxxxxx
-RERANKER_MODEL=nvidia/llama-3.2-nv-rerankqa-1b-v2
+RERANKER_MODEL=<reranker-model-id>
 ```
 
 Set `RERANKER_BASE_URL` to the NIM base (`.../v1`) and the API calls `<base>/v1/ranking`, or pass a full `/ranking` / `/reranking` URL. Reranker failures fall back to the fused order. The API key is stored encrypted if edited at runtime. Hosted NIM receives document text; review your provider data policy before use.
@@ -201,40 +205,120 @@ Set environment variables in `backend/.env` and `frontend/.env.local` as needed.
 
 ## Cloudflare Workers + GitHub Actions CI/CD
 
-The `frontend/` Next.js app is configured to deploy to **Cloudflare Workers** via `vinext` ([frontend/cloudflare.config.ts](frontend/cloudflare.config.ts) and [frontend/vite.config.ts](frontend/vite.config.ts)) with Workers Logs, Traces, and query-string redaction enabled.
+### Target Cloudflare Account (`pdfchatbot5@gmail.com`)
 
-Because `backend/` depends on native system packages (PyMuPDF, pdfplumber, Tesseract OCR, Argon2) and persistent database/file storage, host `backend/` using Docker ([backend/Dockerfile](backend/Dockerfile) / [docker-compose.yml](docker-compose.yml)) on a container platform (or Cloudflare Containers on a Workers Paid plan) and point `API_PROXY_TARGET` at its public HTTPS URL.
+| Resource | Value | Current Status |
+| --- | --- | --- |
+| Account email | `pdfchatbot5@gmail.com` | Connected |
+| Account ID | `3aec49d60618642ca051ae6b64d7731d` | Set as GitHub repo variable `CLOUDFLARE_ACCOUNT_ID` |
+| `workers.dev` subdomain | `pdfchatbot5` | Registered |
+| Frontend Worker URL | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` | Ready for deploy once `CLOUDFLARE_API_TOKEN` (+ backend URL) is set |
+| Cloudflare Containers (backend) | `backend/Dockerfile` | Requires **Workers Paid** plan (Free plan returns HTTP 401) |
+| Cloudflare R2 (PDF storage) | S3-compatible (`STORAGE_BACKEND=s3`) | Requires enabling R2 in Cloudflare Dashboard (currently HTTP 403 `10042`) |
+
+### Why backend cannot run as a standard Free-tier Worker
+
+The FastAPI backend (`backend/`) depends on native C/system binaries (`pymupdf`, `tesseract-ocr`, `argon2-cffi`, `pillow`, `psycopg[binary]`, `reportlab`) plus persistent PostgreSQL + pgvector storage and file storage. Cloudflare Python Workers only support pure Python / PyEmscripten wheels.
+
+To run **all components on Cloudflare**:
+1. Upgrade `pdfchatbot5@gmail.com` to **Workers Paid** (unlocks **Cloudflare Containers** for `backend/Dockerfile`).
+2. Enable **R2** in the Cloudflare Dashboard, create a bucket (e.g. `pdfchat-uploads`), generate an R2 S3 API token, and configure the backend with:
+   - `STORAGE_BACKEND=s3`
+   - `S3_ENDPOINT_URL=https://3aec49d60618642ca051ae6b64d7731d.r2.cloudflarestorage.com`
+   - `S3_REGION=auto`
+   - `S3_BUCKET=pdfchat-uploads`
+   - `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` (stored as secrets, never committed)
+3. Connect a persistent **PostgreSQL 16 + pgvector** database (container disk is ephemeral; e.g., Neon, Supabase, or self-hosted Postgres with **Hyperdrive** in front if desired) and set `DATABASE_URL`.
+4. Deploy `backend/Dockerfile` in Cloudflare Containers behind a Worker route (e.g. `https://pdf-chatbot-api.pdfchatbot5.workers.dev`), then set `API_PROXY_TARGET` to that HTTPS URL.
 
 ### Local Cloudflare commands
 
 ```bash
 cd frontend
-npx cf auth login
+npx cf auth login          # sign in as pdfchatbot5@gmail.com
+npm run copy-pdf-worker
 npm run build:vinext
 npm run deploy:vinext
 ```
 
 ### GitHub Actions CI/CD (`.github/workflows/ci-cd.yml`)
 
+Repository target: `iompatel/pdf-chatbot` (`main` branch).
+
 Every push / pull request to `main` runs:
-1. `backend-tests` — Python 3.12 + `pytest -q -p no:cacheprovider --disable-warnings`
-2. `frontend-checks` — Node 22 + `npm ci` + `npx cf workers types` + `npx tsc --noEmit --incremental false` + `npm run build:vinext`
-3. `deploy-cloudflare` — on push to `main` (or manual `workflow_dispatch`), runs `npm run deploy:vinext` once these repository secrets are configured:
+1. `backend-tests` — Python 3.12 + PostgreSQL 16 (`pgvector/pgvector:pg16`) + `pytest` + fresh SQLite & PostgreSQL migration smoke tests
+2. `backend-docker` — verifies `backend/Dockerfile` builds cleanly with Buildx cache (ready for Cloudflare Containers)
+3. `frontend-checks` — Node 24 + `npm ci` + `npx cf workers types` + `npm run typecheck` + `npm audit --omit=dev --audit-level=high` + `npm run copy-pdf-worker` + `npm run build:vinext`
+4. `deploy-cloudflare` — on push to `main` (or manual `workflow_dispatch`), runs `npm run copy-pdf-worker && npm run deploy:vinext` and smoke-checks `https://pdf-chatbot-web.pdfchatbot5.workers.dev`.
 
-| Secret | Required | Purpose |
+### Complete GitHub Actions Variables & Secrets
+
+Set non-secret values as **Variables** and sensitive values as **Secrets** in `iompatel/pdf-chatbot` → **Settings → Secrets and variables → Actions** (or via `gh variable set` / `gh secret set`).
+
+| Name | Type | Required | Purpose / Value |
+| --- | --- | --- | --- |
+| `CLOUDFLARE_ACCOUNT_ID` | Variable (or Secret) | Yes | `3aec49d60618642ca051ae6b64d7731d` |
+| `FRONTEND_URL` | Variable | Yes | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` |
+| `CLOUDFLARE_API_TOKEN` | **Secret** | Yes | Create in Cloudflare Dashboard (`pdfchatbot5@gmail.com`) → API Tokens with **Workers Scripts: Edit**, **Account Settings: Read**, **Workers Observability: Edit** |
+| `API_PROXY_TARGET` | Variable (or Secret) | Yes (or override on manual dispatch) | Public HTTPS URL of your deployed FastAPI backend (e.g. `https://pdf-chatbot-api.pdfchatbot5.workers.dev`) |
+| `NEXT_PUBLIC_FIREBASE_API_KEY` | Variable (or Secret) | Optional | Firebase Web App `apiKey` |
+| `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` | Variable | Optional | `<project-id>.firebaseapp.com` |
+| `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | Variable | Optional | New Firebase project ID under `pdfchatbot5@gmail.com` |
+| `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET` | Variable | Optional | `<project-id>.firebasestorage.app` |
+| `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID` | Variable | Optional | Firebase Web App `messagingSenderId` |
+| `NEXT_PUBLIC_FIREBASE_APP_ID` | Variable | Optional | Firebase Web App `appId` |
+
+Quick CLI setup (run locally — never paste secrets into chat):
+
+```bash
+gh secret set CLOUDFLARE_API_TOKEN -R iompatel/pdf-chatbot
+gh variable set API_PROXY_TARGET -R iompatel/pdf-chatbot --body "https://YOUR-BACKEND-URL"
+```
+
+### Complete Backend Production Environment Variables
+
+Configure these in your backend host / Cloudflare Container runtime secrets (never commit real values):
+
+| Name | Required | Example / Notes |
 | --- | --- | --- |
-| `CLOUDFLARE_API_TOKEN` | Yes (for deploy) | Cloudflare API token with Workers deploy permission |
-| `CLOUDFLARE_ACCOUNT_ID` | Yes (for deploy) | Target Cloudflare Account ID |
-| `API_PROXY_TARGET` | Recommended | Public HTTPS URL of your deployed FastAPI backend (e.g. `https://api.example.com`) |
-| `NEXT_PUBLIC_FIREBASE_*` | Optional | Same Firebase Web SDK values from `frontend/.env.local` |
+| `ENVIRONMENT` | Yes | `production` |
+| `SECRET_KEY` | Yes | 32+ random bytes (`openssl rand -hex 32`) |
+| `DATABASE_URL` | Yes | `postgresql+psycopg://USER:PASS@HOST:5432/DB?sslmode=require` |
+| `FRONTEND_URL` | Yes | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` |
+| `CORS_ORIGINS` | Yes | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` |
+| `COOKIE_SECURE` | Yes | `true` |
+| `TRUST_PROXY_HEADERS` | Yes | `true` |
+| `SEED_DEMO_ON_STARTUP` | Yes | `false` |
+| `METRICS_TOKEN` | Recommended | Random scrape token |
+| `STORAGE_BACKEND` | Yes (for Containers) | `s3` |
+| `S3_ENDPOINT_URL` | Yes (for R2) | `https://3aec49d60618642ca051ae6b64d7731d.r2.cloudflarestorage.com` |
+| `S3_REGION` | Yes (for R2) | `auto` |
+| `S3_BUCKET` | Yes (for R2) | `pdfchat-uploads` |
+| `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | Yes (for R2) | R2 S3 API token credentials (secret) |
+| `REDIS_URL` / `INGESTION_MODE` | Optional | `redis://...` and `redis` (defaults to `thread`) |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | Optional | e.g. NVIDIA NIM `https://integrate.api.nvidia.com/v1` |
+| `EMBEDDING_BACKEND` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` / `EMBEDDING_DIM` | Optional | Match native output dimension |
+| `RERANKER_ENABLED` / `RERANKER_BACKEND` / `RERANKER_BASE_URL` / `RERANKER_API_KEY` / `RERANKER_MODEL` | Optional | Optional reranker |
+| `OCR_BASE_URL` / `OCR_API_KEY` / `OCR_MODEL` | Optional | Local Tesseract is built into `backend/Dockerfile` |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` / `SMTP_TLS` | Optional | Enables emailed verification/reset links |
+| `FIREBASE_PROJECT_ID` | Optional | Same project ID created under `pdfchatbot5@gmail.com` |
 
-Remember to add your deployed `*.workers.dev` (or custom) domain to:
-- Backend `CORS_ORIGINS` and `FRONTEND_URL` (with `COOKIE_SECURE=true`)
-- Firebase Console → Authentication → Settings → **Authorized domains** (domain only, no `https://`)
+### Firebase Setup (`pdfchatbot5@gmail.com`)
+
+1. Run locally and sign in with **`pdfchatbot5@gmail.com`**:
+   ```bash
+   npx -y firebase-tools@latest login
+   ```
+2. Create a new Firebase project (or create it in [Firebase Console](https://console.firebase.google.com/) signed in as `pdfchatbot5@gmail.com`):
+   - Enable **Authentication → Sign-in method → Google** (support email: `pdfchatbot5@gmail.com`).
+   - Add **Authorized domain**: `pdf-chatbot-web.pdfchatbot5.workers.dev` (domain only, no `https://`).
+   - Register a **Web app** (`pdf-chatbot-web`) and copy its 6 non-secret config values into `frontend/.env.local` and GitHub repository variables (`NEXT_PUBLIC_FIREBASE_*`).
+   - Set `FIREBASE_PROJECT_ID` in `backend/.env` and backend production env vars.
+   - Update `.firebaserc` (`default`) and `firebase.json` (`authorizedDomains` / `authorizedRedirectUris`) with your new project ID.
 
 ## Tests
 
 ```bash
-cd backend && .venv/bin/pytest
-cd frontend && npx tsc --noEmit && npm run build
+cd backend && .venv/bin/python -m pytest
+cd frontend && npm run typecheck && npm run build
 ```

@@ -15,6 +15,7 @@ EXEMPT_EXACT = {
     "/api/v1/auth/login",
     "/api/v1/auth/register",
     "/api/v1/auth/firebase",
+    "/api/v1/auth/mfa/challenge",
     "/api/v1/auth/forgot-password",
     "/api/v1/auth/reset-password",
     "/api/v1/auth/verify-email",
@@ -54,10 +55,22 @@ class SecurityMiddleware:
         for raw_key, raw_value in scope.get("headers", []):
             headers[raw_key.decode("latin-1").lower()] = raw_value.decode("latin-1")
 
-        if method in UNSAFE_METHODS:
-            from app.core.config import get_settings
+        from app.core.config import get_settings
 
-            prefix = get_settings().api_prefix
+        settings = get_settings()
+        forwarded_proto = (
+            headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+            if settings.trust_proxy_headers
+            else ""
+        )
+        is_https = (
+            str(scope.get("scheme", "")).lower() == "https"
+            or forwarded_proto == "https"
+            or bool(settings.cookie_secure)
+        )
+
+        if method in UNSAFE_METHODS:
+            prefix = settings.api_prefix
             exempt_exact = {path_item.replace("/api/v1", prefix) for path_item in EXEMPT_EXACT}
             exempt_prefixes = tuple(path_item.replace("/api/v1", prefix) for path_item in EXEMPT_PREFIXES)
             exempt = path in exempt_exact or path.startswith(exempt_prefixes)
@@ -97,7 +110,10 @@ class SecurityMiddleware:
                     (b"x-content-type-options", b"nosniff"),
                     (b"x-frame-options", b"DENY"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (b"permissions-policy", b"camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
                 ]
+                if is_https:
+                    extra.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
                 for key, value in extra:
                     if key not in existing:
                         message.setdefault("headers", []).append((key, value))

@@ -118,7 +118,7 @@ export function PdfViewer({
   const fileObj = useMemo(() => {
     if (!activeDocId) return null;
     return {
-      url: `/api/v1/documents/${activeDocId}/file`,
+      url: `/api/v1/documents/${encodeURIComponent(activeDocId)}/file`,
       withCredentials: true,
     };
   }, [activeDocId]);
@@ -266,7 +266,7 @@ export function PdfViewer({
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
           <a
-            href={`/api/v1/documents/${activeDocId}/file?download=true`}
+            href={`/api/v1/documents/${encodeURIComponent(activeDocId)}/file?download=true`}
             className="ml-1 flex h-7.5 w-7.5 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)]"
             title="Download PDF"
             aria-label="Download PDF"
@@ -315,7 +315,7 @@ export function PdfViewer({
               <div className="mx-auto flex h-64 w-full max-w-md flex-col items-center justify-center rounded-2xl bg-[var(--bg-surface)] border border-[var(--separator)] p-6 text-center">
                 <p className="text-[14px] font-semibold">Preview unavailable</p>
                 <a
-                  href={`/api/v1/documents/${activeDocId}/file`}
+                  href={`/api/v1/documents/${encodeURIComponent(activeDocId)}/file`}
                   target="_blank"
                   rel="noreferrer"
                   className="mt-3 text-[13px] font-semibold text-[var(--accent)] hover:underline"

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import time
 
 import httpx
@@ -12,13 +13,9 @@ from sqlalchemy.orm import Session
 
 from app.models import Webhook, WebhookDelivery, utcnow
 from app.services.runtime_config import decrypt_secret
-from app.services.url_safety import pin_public_url, validate_public_url
+from app.services.url_safety import pin_public_url
 
 logger = logging.getLogger(__name__)
-
-
-def validate_webhook_url(url: str) -> str:
-    return validate_public_url(url, allow_http=False)
 
 
 def _signature(secret: str, body: str) -> str:
@@ -105,3 +102,22 @@ def dispatch_event(db: Session, *, user_id: str, event: str, payload: dict) -> i
         except Exception:
             logger.exception("Webhook delivery failed for %s", hook.id)
     return delivered
+
+
+def dispatch_event_async(user_id: str, event: str, payload: dict) -> None:
+    """Deliver a webhook event in a daemon thread so API responses are never blocked."""
+
+    def deliver() -> None:
+        try:
+            from app.core.db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                dispatch_event(db, user_id=user_id, event=event, payload=payload)
+                db.commit()
+            finally:
+                db.close()
+        except Exception:
+            logger.debug("Webhook event dispatch failed", exc_info=True)
+
+    threading.Thread(target=deliver, name="pdfchat-webhook", daemon=True).start()

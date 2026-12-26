@@ -10,7 +10,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import enforce_rate_limit, require_admin
+from app.api.deps import (
+    enforce_rate_limit,
+    ensure_can_manage_user,
+    manageable_owner_clause,
+    require_admin,
+)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.storage import LocalStorage, get_storage
@@ -57,6 +62,38 @@ from app.services.runtime_config import (
 )
 
 router = APIRouter(prefix="/admin", tags=["admin-ai"])
+
+# Provider endpoints and credentials can redirect document content or email; only super admins
+# may change them.
+SUPER_ADMIN_ONLY_SETTINGS = {
+    "llm_base_url",
+    "llm_api_key",
+    "llm_model",
+    "embedding_base_url",
+    "embedding_api_key",
+    "embedding_model",
+    "embedding_backend",
+    "local_embedding_model",
+    "embedding_input_type",
+    "embedding_truncate",
+    "reranker_enabled",
+    "reranker_backend",
+    "reranker_base_url",
+    "reranker_api_key",
+    "reranker_model",
+    "reranker_timeout_s",
+    "ocr_model",
+    "ocr_base_url",
+    "ocr_api_key",
+    "smtp_host",
+    "smtp_port",
+    "smtp_user",
+    "smtp_password",
+    "smtp_from",
+    "smtp_tls",
+    "enforce_mfa_roles",
+    "rate_limit_enabled",
+}
 
 
 class SettingsUpdateRequest(BaseModel):
@@ -164,8 +201,13 @@ def update_admin_settings(
     for key, raw_value in payload.values.items():
         if key not in DEFAULT_KEYS:
             raise HTTPException(status_code=422, detail=f"Unknown setting: {key}.")
-        if key in SECRET_KEYS and isinstance(raw_value, str):
-            if raw_value == "" or raw_value == mask_secret(before.get(key)) or set(raw_value) <= {"•"}:
+        if key in SUPER_ADMIN_ONLY_SETTINGS and actor.role != "super_admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Only a super admin can change provider, email, MFA or rate-limit settings.",
+            )
+        if key in SECRET_KEYS and isinstance(raw_value, str) and raw_value != "":
+            if raw_value == mask_secret(before.get(key)) or set(raw_value) <= {"•"}:
                 continue
         try:
             value = _coerce_setting(key, raw_value)
@@ -332,20 +374,19 @@ def reindex_stale_embeddings(
     stale_chunk_docs = select(DocumentChunk.document_id).where(
         or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
     )
-    docs = list(
-        db.scalars(
-            select(Document)
-            .where(
-                Document.status == "ready",
-                or_(
-                    Document.embedding_model.is_(None),
-                    Document.embedding_model != active_model,
-                    Document.id.in_(stale_chunk_docs),
-                ),
-            )
-            .order_by(Document.created_at.asc())
-        ).all()
+    stale_filter = or_(
+        Document.embedding_model.is_(None),
+        Document.embedding_model != active_model,
+        Document.id.in_(stale_chunk_docs),
     )
+    visibility = manageable_owner_clause(actor, Document.user_id)
+    stmt = select(Document).where(
+        Document.status == "ready",
+        stale_filter,
+    )
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    docs = list(db.scalars(stmt.order_by(Document.created_at.asc())).all())
     queued: list[str] = []
     skipped = 0
     for doc in docs:
@@ -400,6 +441,10 @@ def rag_playground(
                 select(Document.id).where(Document.user_id == target_user_id, Document.status == "ready")
             ).all()
         )
+    target_owner = db.get(User, target_user_id)
+    if target_owner is None:
+        raise HTTPException(status_code=404, detail="Target user not found.")
+    ensure_can_manage_user(actor, target_owner)
     diagnostics = retrieve_diagnostics(
         db,
         user_id=target_user_id,
@@ -427,6 +472,9 @@ def list_feedback(
         .join(User, User.id == Message.user_id)
         .outerjoin(FeedbackReview, FeedbackReview.message_id == Message.id)
     )
+    visibility = manageable_owner_clause(actor, Message.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if kind == "thumbs_down":
         stmt = stmt.where(Message.feedback == -1)
     elif kind == "thumbs_up":

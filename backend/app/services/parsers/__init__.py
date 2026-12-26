@@ -57,17 +57,6 @@ def extension_of(filename: str | None) -> str:
     return Path(filename or "").suffix.lower()
 
 
-def detect_extension(filename: str | None, content_type: str | None = None) -> str:
-    ext = extension_of(filename)
-    if ext in SUPPORTED_EXTENSIONS:
-        return ext
-    ctype = (content_type or "").split(";")[0].strip().lower()
-    for candidate, mime in MIME_BY_EXTENSION.items():
-        if mime == ctype:
-            return candidate
-    return ext
-
-
 def validate_magic(ext: str, data: bytes) -> None:
     if ext == ".pdf":
         if b"%PDF-" not in data[:1024]:
@@ -101,15 +90,81 @@ def _decode_text(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def _estimate_pages(text: str) -> int:
-    # Form feeds create explicit pages, so count them as well as the length estimate.
-    return max(1, int(math.ceil(len(text) / 3000)), text.count("\f") + 1)
+_TEXT_PAGE_CHARS = 3000
+
+
+def _chunk_text_segment(segment: str, page_chars: int = _TEXT_PAGE_CHARS) -> list[str]:
+    if len(segment) <= page_chars:
+        return [segment]
+    paragraphs = re.split(r"(\n\s*\n)", segment)
+    pages: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+
+    def flush() -> None:
+        nonlocal buf, buf_len
+        if buf:
+            joined = "".join(buf).strip()
+            if joined:
+                pages.append(joined)
+            buf = []
+            buf_len = 0
+
+    def push_piece(piece: str) -> None:
+        nonlocal buf_len
+        if len(piece) > page_chars:
+            lines = piece.splitlines(keepends=True)
+            if len(lines) > 1:
+                for ln in lines:
+                    if len(ln) > page_chars:
+                        flush()
+                        for i in range(0, len(ln), page_chars):
+                            part = ln[i : i + page_chars]
+                            if part.strip():
+                                pages.append(part)
+                    elif buf_len + len(ln) > page_chars and buf:
+                        flush()
+                        buf.append(ln)
+                        buf_len += len(ln)
+                    else:
+                        buf.append(ln)
+                        buf_len += len(ln)
+            else:
+                flush()
+                for i in range(0, len(piece), page_chars):
+                    part = piece[i : i + page_chars]
+                    if part.strip():
+                        pages.append(part)
+            return
+        if buf_len + len(piece) > page_chars and buf:
+            flush()
+        buf.append(piece)
+        buf_len += len(piece)
+
+    for part in paragraphs:
+        if not part:
+            continue
+        if re.fullmatch(r"\n\s*\n", part):
+            if buf:
+                buf.append(part)
+                buf_len += len(part)
+            continue
+        push_piece(part)
+    flush()
+    return pages or [segment]
 
 
 def _split_into_pages(text: str) -> list[str]:
     if "\f" in text:
-        return [part for part in text.split("\f")]
-    return [text]
+        pages: list[str] = []
+        for segment in text.split("\f"):
+            pages.extend(_chunk_text_segment(segment))
+        return pages
+    return _chunk_text_segment(text)
+
+
+def _estimate_pages(text: str) -> int:
+    return max(1, len(_split_into_pages(text)))
 
 
 def _plain_text_parsed(text: str, *, markdown: bool = False, max_pages: int | None = None) -> ParsedDocument:
@@ -151,7 +206,7 @@ def _plain_text_parsed(text: str, *, markdown: bool = False, max_pages: int | No
     return ParsedDocument(page_count=len(pages), pages=pages, is_scanned=False, ocr_pages=0)
 
 
-def _csv_parsed(data: bytes, *, max_pages: int | None = None) -> ParsedDocument:
+def _csv_body(data: bytes) -> str:
     text = _decode_text(data)
     try:
         dialect = csv.Sniffer().sniff(text[:2048], delimiters=",;\t|")
@@ -176,7 +231,11 @@ def _csv_parsed(data: bytes, *, max_pages: int | None = None) -> ParsedDocument:
     if not lines:
         # Header-only CSV: emit the header row as content.
         lines = [" | ".join(header)]
-    body = "\n\n".join(lines)
+    return "\n\n".join(lines)
+
+
+def _csv_parsed(data: bytes, *, max_pages: int | None = None) -> ParsedDocument:
+    body = _csv_body(data)
     parsed = _plain_text_parsed(body, max_pages=max_pages)
     for page in parsed.pages:
         for block in page.blocks:
@@ -185,14 +244,38 @@ def _csv_parsed(data: bytes, *, max_pages: int | None = None) -> ParsedDocument:
     return parsed
 
 
-def _safe_zip(data: bytes) -> zipfile.ZipFile:
+class _SafeZipFile(zipfile.ZipFile):
+    """ZipFile that enforces cumulative decompressed bytes on actual read member bytes."""
+
+    def __init__(self, file_obj: io.BytesIO, *, max_bytes: int) -> None:
+        super().__init__(file_obj)
+        self._max_bytes = max_bytes
+        self._bytes_read = 0
+
+    def read(self, name: str | zipfile.ZipInfo, pwd: bytes | None = None) -> bytes:
+        if pwd is not None:
+            raise PdfParseError("Encrypted ZIP containers are not supported.")
+        chunks: list[bytes] = []
+        with self.open(name, "r") as member:
+            while True:
+                chunk = member.read(65536)
+                if not chunk:
+                    break
+                self._bytes_read += len(chunk)
+                if self._bytes_read > self._max_bytes:
+                    raise PdfParseError("This document is too large after decompression.")
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+
+def _safe_zip(data: bytes) -> _SafeZipFile:
+    # Bound decompression relative to the compressed file as well as an absolute cap.
+    limit = min(MAX_UNCOMPRESSED_BYTES, max(len(data) * 20, 10 * 1024 * 1024))
     try:
-        zf = zipfile.ZipFile(io.BytesIO(data))
+        zf = _SafeZipFile(io.BytesIO(data), max_bytes=limit)
     except zipfile.BadZipFile as exc:
         raise PdfParseError("This file could not be opened (invalid ZIP container).") from exc
     total = sum(info.file_size for info in zf.infolist())
-    # Bound decompression relative to the compressed file as well as an absolute cap.
-    limit = min(MAX_UNCOMPRESSED_BYTES, max(len(data) * 20, 10 * 1024 * 1024))
     if total > limit or len(zf.infolist()) > 10_000:
         zf.close()
         raise PdfParseError("This document is too large after decompression.")
@@ -231,7 +314,8 @@ def _docx_parsed(data: bytes, *, max_pages: int | None = None) -> ParsedDocument
             pstyle = ppr.find(f"{W}pStyle")
             if pstyle is not None:
                 style = pstyle.get(f"{W}val") or ""
-        is_heading = bool(re.match(r"(?i)heading|title", style)) or (len(text) <= 90 and not text.endswith((".", "!", "?")) and style != "")
+        style_key = re.sub(r"\s+", "", style).lower()
+        is_heading = style_key.startswith("heading") or style_key in {"title", "subtitle"}
         paragraphs.append((is_heading, text))
     if not paragraphs:
         raise PdfParseError("No readable text could be extracted from this DOCX file.")
@@ -350,7 +434,7 @@ def _xlsx_parsed(data: bytes, *, max_pages: int | None = None) -> ParsedDocument
                     pairs.append(f"{label}: {value}" if label else value)
                 if pairs:
                     lines.append("; ".join(pairs) + ".")
-            blocks = [TextBlock(page_number=idx, text=line, section_title=f"Sheet {idx}") for line in lines[:400]]
+            blocks = [TextBlock(page_number=idx, text=line, section_title=f"Sheet {idx}") for line in lines]
             if blocks:
                 page = ParsedPage(page_number=idx, blocks=blocks)
                 page.text = "\n\n".join(b.text for b in blocks)
@@ -422,6 +506,8 @@ def inspect_file(data: bytes, *, filename: str | None) -> dict:
         elif ext == ".docx":
             # Avoid a full XML parse in the upload request; page count is computed during ingestion.
             page_count = 1
+        elif ext == ".csv":
+            page_count = _estimate_pages(_csv_body(data))
         else:
             text = _decode_text(data)
             page_count = _estimate_pages(text)

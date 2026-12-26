@@ -9,10 +9,11 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
-    confirm_admin_credentials,
     ensure_can_manage_user,
+    manageable_owner_clause,
     require_admin,
     require_moderator,
+    require_super_admin,
 )
 from app.core.db import get_db
 from app.core.storage import LocalStorage, get_storage
@@ -72,6 +73,9 @@ def admin_list_jobs(
         .outerjoin(Document, Document.id == IngestionJob.document_id)
         .outerjoin(User, User.id == IngestionJob.user_id)
     )
+    visibility = manageable_owner_clause(actor, IngestionJob.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if status_filter and status_filter not in {"all", ""}:
         if status_filter == "active":
             stmt = stmt.where(IngestionJob.status.in_(("queued", "running")))
@@ -156,14 +160,14 @@ def admin_cleanup_jobs(
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     cutoff = utcnow() - timedelta(days=older_than_days)
-    jobs = list(
-        db.scalars(
-            select(IngestionJob).where(
-                IngestionJob.status == "succeeded",
-                or_(IngestionJob.finished_at < cutoff, IngestionJob.created_at < cutoff),
-            )
-        ).all()
+    job_stmt = select(IngestionJob).where(
+        IngestionJob.status == "succeeded",
+        or_(IngestionJob.finished_at < cutoff, IngestionJob.created_at < cutoff),
     )
+    visibility = manageable_owner_clause(actor, IngestionJob.user_id)
+    if visibility is not None:
+        job_stmt = job_stmt.where(visibility)
+    jobs = list(db.scalars(job_stmt).all())
     count = len(jobs)
     for job in jobs:
         db.delete(job)
@@ -308,7 +312,7 @@ def _scan_storage(db: Session) -> tuple[list[dict[str, Any]], list[dict[str, Any
 @router.get("/storage/orphans")
 def admin_storage_orphans(
     db: Session = Depends(get_db),
-    actor: User = Depends(require_moderator),
+    actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     orphan_files, missing_files = _scan_storage(db)
     return {
@@ -325,7 +329,7 @@ def admin_storage_cleanup(
     payload: StorageCleanupRequest,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_admin),
+    actor: User = Depends(require_super_admin),
 ) -> dict[str, Any]:
     confirm_admin_credentials(actor, payload.password)
     referenced = set(db.scalars(select(Document.storage_key)).all())

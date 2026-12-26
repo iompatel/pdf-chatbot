@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -60,6 +60,14 @@ class FeatureFlagUpdate(BaseModel):
     allowed_roles: list[str] | None = Field(default=None, max_length=10)
 
 
+def _naive_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 class AnnouncementCreate(BaseModel):
     title: str = Field(min_length=2, max_length=200)
     body: str = Field(min_length=2, max_length=8000)
@@ -68,6 +76,11 @@ class AnnouncementCreate(BaseModel):
     ends_at: datetime | None = None
     target_role: str | None = Field(default=None, max_length=24)
     is_active: bool = True
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def _normalize_times(cls, value: datetime | None) -> datetime | None:
+        return _naive_utc(value)
 
 
 class AnnouncementUpdate(BaseModel):
@@ -78,6 +91,11 @@ class AnnouncementUpdate(BaseModel):
     ends_at: datetime | None = None
     target_role: str | None = Field(default=None, max_length=24)
     is_active: bool | None = None
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def _normalize_times(cls, value: datetime | None) -> datetime | None:
+        return _naive_utc(value)
 
 
 def _plan_out(plan: Plan) -> dict[str, Any]:

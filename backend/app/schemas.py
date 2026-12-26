@@ -48,6 +48,10 @@ class LoginRequest(BaseModel):
     recovery_code: str | None = Field(default=None, max_length=64)
 
 
+class DemoLoginRequest(BaseModel):
+    remember: bool = True
+
+
 class VerifyEmailRequest(BaseModel):
     token: str = Field(min_length=10, max_length=200)
 
@@ -213,19 +217,6 @@ class ExportRequest(BaseModel):
 # ---------------------------------------------------------------- Ops
 
 
-class HealthOut(BaseModel):
-    status: str
-    version: str
-    environment: str
-    database: str
-    storage: str
-    ai_mode: str
-    llm_model: str | None = None
-    embedding_mode: str
-    embedding_model: str
-    ocr_enabled: bool
-
-
 class OAuthRequest(BaseModel):
     provider: Literal["google", "apple"] | None = None
     id_token: str | None = None
@@ -236,6 +227,14 @@ class FirebaseAuthRequest(BaseModel):
     id_token: str = Field(min_length=20, max_length=8192)
     remember: bool = True
     invite_token: str | None = Field(default=None, max_length=200)
+    mfa_code: str | None = Field(default=None, max_length=12)
+    recovery_code: str | None = Field(default=None, max_length=64)
+
+
+class MfaChallengeRequest(BaseModel):
+    mfa_token: str = Field(min_length=10, max_length=4096)
+    mfa_code: str | None = Field(default=None, max_length=12)
+    recovery_code: str | None = Field(default=None, max_length=64)
 
 
 # ---------------------------------------------------------------- Admin
@@ -453,4 +452,3 @@ class ImportUrlRequest(BaseModel):
 
 class QuizProgressRequest(BaseModel):
     answers: dict[str, Any] = Field(default_factory=dict)
-    deadline_at: datetime | None = None

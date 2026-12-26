@@ -290,7 +290,7 @@ export default function AdminSystemPage() {
                 <div className="min-w-0">
                   <p className="text-[14.5px] font-semibold">Google OAuth 2.0 + PKCE</p>
                   <p className="truncate text-[12px] text-[var(--text-tertiary)]">
-                    {data?.google_redirect_uri || "http://localhost:3000/api/v1/auth/oauth/google/callback"}
+                    {data?.google_redirect_uri || (typeof window !== "undefined" ? `${window.location.origin}/auth/callback/google` : "/auth/callback/google")}
                   </p>
                 </div>
                 <span className={cn(
