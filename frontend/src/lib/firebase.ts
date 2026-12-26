@@ -38,8 +38,8 @@ export async function signInWithFirebaseGoogle(): Promise<string> {
 
 export async function firebaseSignOut(): Promise<void> {
   if (!isFirebaseConfigured()) return;
-  const { getApp, getApps } = await import("firebase/app");
+  const { initializeApp, getApp, getApps } = await import("firebase/app");
   const { getAuth, signOut } = await import("firebase/auth");
-  if (!getApps().length) return;
-  await signOut(getAuth(getApp()));
+  const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+  await signOut(getAuth(app));
 }

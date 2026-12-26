@@ -111,12 +111,14 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}, retried 
   }
 
   const isAuthCall =
-    /\/auth\/(login|register|refresh|forgot-password|reset-password|oauth|callback|firebase)/.test(path) ||
+    /\/auth\/(login|register|refresh|forgot-password|reset-password|oauth|callback|firebase|demo|verify-email|logout)/.test(path) ||
     /\/auth\/mfa\//.test(path) ||
     /\/mfa\/(disable|recovery-codes|verify|setup|enable)/.test(path);
-  if (res.status === 401 && !retried && !isAuthCall) {
-    const refreshed = await tryRefreshSession();
-    if (refreshed) return apiFetch<T>(path, init, true);
+  if (res.status === 401 && !isAuthCall) {
+    if (!retried) {
+      const refreshed = await tryRefreshSession();
+      if (refreshed) return apiFetch<T>(path, init, true);
+    }
     sessionExpiredHandler?.();
   }
   if (res.status === 403 && path.startsWith(`${API_BASE}/admin/`)) {
@@ -124,10 +126,10 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}, retried 
   }
 
   if (!res.ok) throw await errorFromResponse(res);
+  if (res.status === 204) return undefined as T;
 
   const contentType = res.headers.get("content-type") || "";
   if (contentType.includes("application/json")) {
-    if (res.status === 204) return undefined as T;
     return res.json() as Promise<T>;
   }
   return res as unknown as T;
@@ -150,9 +152,11 @@ export async function apiDownload(path: string, init: RequestInit = {}, retried 
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     throw new ApiError("Can't reach the server. Check your connection and try again.", 0);
   }
-  if (res.status === 401 && !retried) {
-    const refreshed = await tryRefreshSession();
-    if (refreshed) return apiDownload(path, init, true);
+  if (res.status === 401) {
+    if (!retried) {
+      const refreshed = await tryRefreshSession();
+      if (refreshed) return apiDownload(path, init, true);
+    }
     sessionExpiredHandler?.();
   }
   if (!res.ok) throw await errorFromResponse(res);
@@ -187,7 +191,10 @@ export interface StreamCallbacks {
     }>;
     max_confidence: number;
     doc_count: number;
+    low_confidence?: boolean;
+    mode?: string;
   }) => void;
+  onCitation?: (data: { num: number; offset: number }) => void;
   onToken?: (text: string) => void;
   onReplace?: (content: string) => void;
   onDone?: (data: {
@@ -231,36 +238,36 @@ export async function streamChatMessage(
 
   let res: Response;
   try {
-    res = await fetch(`${API_BASE}/conversations/${conversationId}/${regenerate ? "regenerate" : "messages"}`, {
-      method: "POST",
-      headers,
-      credentials: "include",
-      body: regenerate ? undefined : JSON.stringify({ content, mode }),
-      signal,
-    });
+    res = await fetch(
+      `${API_BASE}/conversations/${encodeURIComponent(conversationId)}/${regenerate ? "regenerate" : "messages"}`,
+      {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body: regenerate ? undefined : JSON.stringify({ content, mode }),
+        signal,
+      },
+    );
   } catch (error) {
     if (error instanceof DOMException && error.name === "AbortError") throw error;
     callbacks.onError?.("Can't reach the server. Check your connection and try again.");
     return;
   }
 
-  if (res.status === 401 && !retried) {
-    const refreshed = await tryRefreshSession();
-    if (refreshed) {
-      return streamChatMessage(conversationId, content, mode, callbacks, signal, regenerate, true);
+  if (res.status === 401) {
+    if (!retried) {
+      const refreshed = await tryRefreshSession();
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (refreshed) {
+        return streamChatMessage(conversationId, content, mode, callbacks, signal, regenerate, true);
+      }
     }
     sessionExpiredHandler?.();
   }
 
   if (!res.ok || !res.body) {
-    let errText = `Stream error (${res.status})`;
-    try {
-      const data = (await res.json()) as { detail?: unknown; message?: unknown } | null;
-      if (typeof data?.detail === "string") errText = data.detail;
-    } catch {
-      // ignore
-    }
-    callbacks.onError?.(errText);
+    const err = await errorFromResponse(res);
+    callbacks.onError?.(err.message || `Stream error (${res.status})`);
     return;
   }
 
@@ -270,17 +277,20 @@ export async function streamChatMessage(
   const mapCitation = (item: unknown, idx: number): DoneCitation => {
     const src = (item && typeof item === "object" ? item : {}) as Record<string, unknown>;
     const chunkId = String(src.chunk_id || "");
-    const citNum = Number(src.citation_num ?? src.num ?? 0) || idx + 1;
+    const rawNum = Number(src.citation_num ?? src.num);
+    const citNum = Number.isFinite(rawNum) && rawNum > 0 ? Math.floor(rawNum) : idx + 1;
+    const rawPage = Number(src.page_number ?? src.page ?? 1);
+    const rawScore = Number(src.score ?? 0);
     return {
       id: String(src.id || chunkId || idx),
       chunk_id: chunkId,
       document_id: String(src.document_id || ""),
       document_name: String(src.document_name || src.document_title || "Document"),
-      page_number: Number(src.page_number ?? src.page ?? 1),
+      page_number: Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1,
       section_title: (src.section_title ?? src.section ?? null) as string | null,
       snippet: String(src.snippet || ""),
       citation_num: citNum,
-      score: Number(src.score ?? 0),
+      score: Number.isFinite(rawScore) ? rawScore : 0,
     };
   };
 
@@ -310,6 +320,9 @@ export async function streamChatMessage(
       const rawSources = Array.isArray(parsed.sources) ? parsed.sources : [];
       sourcesAccumulated = rawSources.map(mapCitation);
       const docIds = new Set(sourcesAccumulated.map((s) => s.document_id).filter(Boolean));
+      const maxConfidence = sourcesAccumulated.reduce((max, s) => Math.max(max, s.score), 0);
+      const lowConfidence = typeof parsed.low_confidence === "boolean" ? parsed.low_confidence : undefined;
+      const modeVal = typeof parsed.mode === "string" ? parsed.mode : undefined;
       callbacks.onSources?.({
         sources: sourcesAccumulated.map((s) => ({
           num: s.citation_num,
@@ -321,9 +334,17 @@ export async function streamChatMessage(
           snippet: s.snippet,
           score: s.score,
         })),
-        max_confidence: 0.8,
+        max_confidence: maxConfidence,
         doc_count: docIds.size,
+        ...(lowConfidence !== undefined ? { low_confidence: lowConfidence } : {}),
+        ...(modeVal !== undefined ? { mode: modeVal } : {}),
       });
+    } else if (event === "citation") {
+      const num = Number(parsed.num);
+      const offset = Number(parsed.offset);
+      if (Number.isFinite(num) && num > 0) {
+        callbacks.onCitation?.({ num, offset: Number.isFinite(offset) ? offset : 0 });
+      }
     } else if (event === "token") {
       callbacks.onToken?.(typeof parsed.text === "string" ? parsed.text : "");
     } else if (event === "replace") {
@@ -346,11 +367,12 @@ export async function streamChatMessage(
           : parsed.grounding === null
             ? null
             : undefined;
+      const rawLatency = Number(parsed.latency_ms ?? 0);
       callbacks.onDone?.({
         message_id: String(parsed.message_id || ""),
         title: String(parsed.title || ""),
         model_name: String(parsed.model_name || "local-extractive"),
-        latency_ms: typeof parsed.latency_ms === "number" ? parsed.latency_ms : Number(parsed.latency_ms || 0),
+        latency_ms: Number.isFinite(rawLatency) ? rawLatency : 0,
         ...(lowConfidence !== undefined ? { low_confidence: lowConfidence } : {}),
         ...(grounding !== undefined ? { grounding } : {}),
         followups,
@@ -363,6 +385,10 @@ export async function streamChatMessage(
 
   try {
     while (true) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException("Aborted", "AbortError");
+      }
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -375,7 +401,16 @@ export async function streamChatMessage(
     buffer += decoder.decode();
     if (buffer.trim()) handleBlock(buffer);
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") throw error;
+    if (error instanceof DOMException && error.name === "AbortError") {
+      await reader.cancel().catch(() => {});
+      throw error;
+    }
     callbacks.onError?.("The connection was interrupted while streaming the answer.");
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore if already released
+    }
   }
 }

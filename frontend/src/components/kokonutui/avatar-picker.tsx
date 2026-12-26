@@ -448,27 +448,34 @@ function MorphingFace({
     if (settledRef.current === seed) {
       return;
     }
-    const target = createFace(seed);
     if (!morph || reduceMotion) {
+      const target = createFace(seed);
       shownRef.current = target;
       settledRef.current = seed;
       setFace(target);
       return;
     }
-    const from = shownRef.current;
-    settledRef.current = null;
-    const controls = animate(0, 1, {
-      ...MORPH,
-      onUpdate: (t) => {
-        const next = lerpFace(from, target, t);
-        shownRef.current = next;
-        setFace(next);
-      },
-      onComplete: () => {
-        settledRef.current = seed;
-      },
-    });
-    return () => controls.stop();
+    let controls: ReturnType<typeof animate> | null = null;
+    const timer = window.setTimeout(() => {
+      const target = createFace(seed);
+      const from = shownRef.current;
+      settledRef.current = null;
+      controls = animate(0, 1, {
+        ...MORPH,
+        onUpdate: (t) => {
+          const next = lerpFace(from, target, t);
+          shownRef.current = next;
+          setFace(next);
+        },
+        onComplete: () => {
+          settledRef.current = seed;
+        },
+      });
+    }, 120);
+    return () => {
+      window.clearTimeout(timer);
+      controls?.stop();
+    };
   }, [seed, morph, reduceMotion]);
 
   return <FaceArt face={face} {...rest} />;
@@ -736,6 +743,8 @@ function useSpinner(onLand: (steps: number) => void) {
     controls.current?.stop();
     controls.current = null;
   }, []);
+
+  useEffect(() => stop, [stop]);
 
   const spinTo = useCallback(
     (

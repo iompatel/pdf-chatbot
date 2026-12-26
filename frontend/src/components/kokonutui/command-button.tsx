@@ -230,6 +230,9 @@ export default function CommandButton({
       );
     };
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) {
+        return;
+      }
       const current = parsedRef.current;
       const needsModifier = current.modifiers.some((m) => m !== "shift");
       if (!needsModifier && isTyping(event.target)) {

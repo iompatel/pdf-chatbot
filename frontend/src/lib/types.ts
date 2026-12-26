@@ -10,6 +10,13 @@ export interface UserPreferences {
 }
 
 export type UserRole = "user" | "moderator" | "admin" | "super_admin";
+export type UserStatus = "active" | "pending_verification" | "suspended" | "deleted";
+
+export interface ImpersonationInfo {
+  impersonator_id: string;
+  impersonator_email?: string | null;
+  impersonator_name?: string | null;
+}
 
 export interface User {
   id: string;
@@ -18,7 +25,7 @@ export interface User {
   avatar_url?: string | null;
   auth_provider: string;
   role?: UserRole;
-  status?: "active" | "suspended";
+  status?: UserStatus;
   has_password: boolean;
   force_password_reset?: boolean;
   email_verified?: boolean;
@@ -251,6 +258,7 @@ export interface QuizSummary {
   quiz_type: string;
   question_count: number;
   time_limit_sec: number;
+  include_timer?: boolean;
   is_pinned: boolean;
   created_at: string;
   status?: string;
@@ -330,7 +338,7 @@ export interface AdminUserRow {
   full_name: string;
   auth_provider: string;
   role: UserRole;
-  status: "active" | "suspended";
+  status: UserStatus;
   storage_quota_b: number;
   storage_used_b: number;
   doc_count: number;

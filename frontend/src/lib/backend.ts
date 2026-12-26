@@ -1,4 +1,5 @@
 import { apiDownload, apiFetch, ApiError } from "@/lib/api";
+import { canAccessAdminPath } from "@/lib/permissions";
 import type {
   AdminEmbeddingStatus,
   AdminOverview,
@@ -12,6 +13,7 @@ import type {
   ConversationDetail,
   ConversationSummary,
   DashboardSummary,
+  ImpersonationInfo,
   PdfDocument,
   QABank,
   QuizAttempt,
@@ -24,9 +26,25 @@ import type {
   User,
   UserPreferences,
   UserRole,
+  UserStatus,
 } from "@/lib/types";
 
 const API = "/api/v1";
+const VALID_USER_STATUSES: readonly UserStatus[] = ["active", "pending_verification", "suspended", "deleted"];
+const VALID_DOC_STATUSES: readonly PdfDocument["status"][] = ["queued", "parsing", "ocr", "indexing", "ready", "failed"];
+
+let activeUserId: string | null = null;
+let activeUserRole: UserRole | null = null;
+
+export function setActiveUserScope(userId: string | null, role: UserRole | null): void {
+  activeUserId = userId;
+  activeUserRole = role;
+}
+
+function normalizeUserStatus(raw: unknown): UserStatus {
+  const s = String(raw || "active");
+  return VALID_USER_STATUSES.includes(s as UserStatus) ? (s as UserStatus) : "active";
+}
 
 /* ------------------------------------------------------------------ auth / user */
 
@@ -62,19 +80,36 @@ export function normalizeUser(raw: Record<string, unknown>): User {
     avatar_url: (raw.avatar_url as string | null) ?? null,
     auth_provider: provider,
     role,
-    status: raw.status === "suspended" ? "suspended" : "active",
+    status: normalizeUserStatus(raw.status),
     has_password: raw.has_password === undefined ? true : Boolean(raw.has_password),
     force_password_reset: Boolean(raw.force_password_reset),
     email_verified: raw.email_verified === undefined ? true : Boolean(raw.email_verified),
     preferences: normalizePreferences(prefsRaw),
-    storage_quota_b: quota,
+    storage_quota_b: Number.isFinite(quota) ? quota : 0,
     created_at: String(raw.created_at || new Date().toISOString()),
   };
 }
 
+export async function getMeWithMeta(): Promise<{ user: User; impersonating: ImpersonationInfo | null }> {
+  const data = await apiFetch<{
+    user: Record<string, unknown>;
+    impersonating?: Record<string, unknown> | null;
+  }>(`${API}/me`);
+  const imp = data.impersonating;
+  const impersonating: ImpersonationInfo | null =
+    imp && typeof imp === "object" && typeof imp.impersonator_id === "string"
+      ? {
+          impersonator_id: imp.impersonator_id,
+          impersonator_email: typeof imp.impersonator_email === "string" ? imp.impersonator_email : null,
+          impersonator_name: typeof imp.impersonator_name === "string" ? imp.impersonator_name : null,
+        }
+      : null;
+  return { user: normalizeUser(data.user), impersonating };
+}
+
 export async function getMe(): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/me`);
-  return normalizeUser(data.user);
+  const { user } = await getMeWithMeta();
+  return user;
 }
 
 export async function demoLogin(remember = true): Promise<User> {
@@ -380,7 +415,7 @@ export async function setFeatureFlag(key: string, enabled: boolean): Promise<voi
   try {
     await apiFetch(`${API}/admin/feature-flags/${encodeURIComponent(key)}`, {
       method: "PATCH",
-      body: JSON.stringify({ enabled, rollout_pct: 100, allowed_roles: [] }),
+      body: JSON.stringify({ enabled }),
     });
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
@@ -521,8 +556,16 @@ export async function deleteAdminUser(id: string, password: string, mode: "soft"
   });
 }
 
-export async function resetAdminUserPassword(id: string, forceReset = true): Promise<{ reset_token: string; reset_url: string }> {
-  return apiFetch<{ reset_token: string; reset_url: string }>(`${API}/admin/users/${encodeURIComponent(id)}/reset-password`, {
+export async function resetAdminUserPassword(
+  id: string,
+  forceReset = true,
+): Promise<{ reset_token?: string | null; reset_url?: string | null; email_sent?: boolean; message?: string }> {
+  return apiFetch<{
+    reset_token?: string | null;
+    reset_url?: string | null;
+    email_sent?: boolean;
+    message?: string;
+  }>(`${API}/admin/users/${encodeURIComponent(id)}/reset-password`, {
     method: "POST",
     body: JSON.stringify({ force_reset: forceReset }),
   });
@@ -625,9 +668,10 @@ export async function mfaStatus(): Promise<Record<string, unknown>> {
   return apiFetch<Record<string, unknown>>(`${API}/mfa/status`);
 }
 
-export async function mfaSetup(): Promise<{ secret: string; otpauth_url: string; recovery_codes: string[] }> {
+export async function mfaSetup(password?: string): Promise<{ secret: string; otpauth_url: string; recovery_codes: string[] }> {
   return apiFetch<{ secret: string; otpauth_url: string; recovery_codes: string[] }>(`${API}/mfa/setup`, {
     method: "POST",
+    body: JSON.stringify(password ? { password } : {}),
   });
 }
 
@@ -637,6 +681,17 @@ export async function mfaEnable(code: string): Promise<void> {
 
 export async function mfaDisable(payload: { password?: string; code?: string; recovery_code?: string }): Promise<void> {
   await apiFetch(`${API}/mfa/disable`, { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function mfaRegenerateRecoveryCodes(payload: {
+  password?: string;
+  code?: string;
+  recovery_code?: string;
+}): Promise<{ recovery_codes: string[] }> {
+  return apiFetch<{ recovery_codes: string[] }>(`${API}/mfa/recovery-codes`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function downloadAccountExport(): Promise<void> {
@@ -689,20 +744,28 @@ export function normalizeCollection(raw: Record<string, unknown>): Collection {
 }
 
 export function normalizeDocument(raw: Record<string, unknown>): PdfDocument {
+  const statusRaw = String(raw.status || "queued");
+  const status: PdfDocument["status"] = VALID_DOC_STATUSES.includes(statusRaw as PdfDocument["status"])
+    ? (statusRaw as PdfDocument["status"])
+    : "queued";
+  const size = Number(raw.size_bytes ?? raw.file_size ?? 0);
+  const pages = Number(raw.page_count ?? 0);
+  const chunks = Number(raw.chunk_count ?? 0);
+  const progress = Number(raw.progress_pct ?? 0);
   return {
     id: String(raw.id),
     title: String(raw.title || raw.original_name || "Untitled"),
     original_name: String(raw.original_name || "document.pdf"),
-    size_bytes: Number(raw.size_bytes || 0),
-    page_count: Number(raw.page_count ?? 0),
-    chunk_count: Number(raw.chunk_count ?? 0),
-    word_count: typeof raw.word_count === "number" ? raw.word_count : undefined,
+    size_bytes: Number.isFinite(size) && size >= 0 ? size : 0,
+    page_count: Number.isFinite(pages) && pages >= 0 ? Math.floor(pages) : 0,
+    chunk_count: Number.isFinite(chunks) && chunks >= 0 ? Math.floor(chunks) : 0,
+    word_count: typeof raw.word_count === "number" && Number.isFinite(raw.word_count) ? raw.word_count : undefined,
     is_scanned: Boolean(raw.is_scanned),
     requires_password: Boolean(raw.requires_password),
-    status: (raw.status as PdfDocument["status"]) || "queued",
-    progress_pct: Number(raw.progress_pct ?? 0),
+    status,
+    progress_pct: Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : 0,
     error_message: (raw.error_message as string | null) ?? null,
-    tags: Array.isArray(raw.tags) ? (raw.tags as string[]) : [],
+    tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
     collection_id: (raw.collection_id as string | null) ?? null,
     collection_name: (raw.collection_name as string | null) ?? null,
     collection_color: (raw.collection_color as string | null) ?? null,
@@ -725,24 +788,27 @@ export async function createCollection(payload: { name: string; color?: string }
   return { collection: normalizeCollection(data.collection) };
 }
 
-export async function listDocuments(params: {
-  search?: string;
-  status?: string;
-  collection_id?: string | null;
-  sort?: string;
-  limit?: number;
-} = {}): Promise<{ documents: PdfDocument[] }> {
+export async function listDocuments(
+  params: {
+    search?: string;
+    status?: string;
+    collection_id?: string | null;
+    sort?: string;
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<{ documents: PdfDocument[] }> {
   const sp = new URLSearchParams();
   if (params.search?.trim()) sp.set("search", params.search.trim());
   if (params.status && params.status !== "all") sp.set("status", params.status);
   if (params.collection_id && params.collection_id !== "all") sp.set("collection_id", params.collection_id);
   sp.set("sort", params.sort || "newest");
   sp.set("limit", String(params.limit || 200));
-  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/documents?${sp.toString()}`);
+  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/documents?${sp.toString()}`, { signal });
   return { documents: (data.items || []).map(normalizeDocument) };
 }
 
-export async function uploadDocuments(files: File[], collectionId?: string | null) {
+export async function uploadDocuments(files: File[], collectionId?: string | null, signal?: AbortSignal) {
   const form = new FormData();
   files.forEach((file) => form.append("files", file, file.name));
   if (collectionId) form.append("collection_id", collectionId);
@@ -754,7 +820,7 @@ export async function uploadDocuments(files: File[], collectionId?: string | nul
       error: string | null;
       error_code: string | null;
     }>;
-  }>(`${API}/documents/upload`, { method: "POST", body: form });
+  }>(`${API}/documents/upload`, { method: "POST", body: form, signal });
   return {
     results: (data.items || []).map((item) => {
       const doc = item.document ? normalizeDocument(item.document) : undefined;
@@ -805,7 +871,11 @@ export async function importDocumentFromUrl(url: string, collectionId?: string |
 /* ------------------------------------------------------------------ dashboard */
 
 export function normalizeCitation(raw: Record<string, unknown>): Citation {
-  const page = Number(raw.page_number ?? raw.page ?? 1) || 1;
+  const rawPage = Number(raw.page_number ?? raw.page ?? 1);
+  const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+  const rawNum = Number(raw.citation_num ?? raw.num);
+  const citNum = Number.isFinite(rawNum) && rawNum > 0 ? Math.floor(rawNum) : 1;
+  const rawScore = raw.score == null ? null : Number(raw.score);
   return {
     id: raw.id ? String(raw.id) : undefined,
     chunk_id: raw.chunk_id ? String(raw.chunk_id) : null,
@@ -814,30 +884,34 @@ export function normalizeCitation(raw: Record<string, unknown>): Citation {
     page_number: page,
     section_title: (raw.section_title ?? raw.section ?? null) as string | null,
     snippet: String(raw.snippet || ""),
-    citation_num: Number(raw.citation_num ?? raw.num ?? 0) || 1,
-    score: typeof raw.score === "number" ? raw.score : null,
+    citation_num: citNum,
+    score: rawScore !== null && Number.isFinite(rawScore) ? rawScore : null,
   };
 }
 
 export function normalizeMessage(raw: Record<string, unknown>): ChatMessage {
   const citationsRaw = Array.isArray(raw.citations) ? raw.citations : [];
+  const roleRaw = String(raw.role || "assistant");
+  const role: ChatMessage["role"] = roleRaw === "user" || roleRaw === "system" ? roleRaw : "assistant";
+  const rawLatency = raw.latency_ms == null ? null : Number(raw.latency_ms);
+  const rawFeedback = raw.feedback == null ? null : Number(raw.feedback);
   return {
     id: String(raw.id),
-    role: (raw.role as ChatMessage["role"]) || "assistant",
+    role,
     content: String(raw.content || ""),
     mode: (raw.mode as string | null) ?? null,
     model_name: (raw.model_name as string | null) ?? null,
-    latency_ms: typeof raw.latency_ms === "number" ? raw.latency_ms : null,
+    latency_ms: rawLatency !== null && Number.isFinite(rawLatency) ? rawLatency : null,
     low_confidence: typeof raw.low_confidence === "boolean" ? raw.low_confidence : undefined,
     grounding:
       raw.grounding && typeof raw.grounding === "object"
         ? (raw.grounding as Record<string, unknown>)
         : null,
-    feedback: typeof raw.feedback === "number" ? raw.feedback : null,
+    feedback: rawFeedback !== null && Number.isFinite(rawFeedback) ? rawFeedback : null,
     followups: Array.isArray(raw.followups)
-      ? (raw.followups as unknown[]).map(String)
+      ? raw.followups.filter((item) => item != null && String(item).trim() !== "").map(String)
       : Array.isArray(raw.suggested_followups)
-        ? (raw.suggested_followups as unknown[]).map(String)
+        ? raw.suggested_followups.filter((item) => item != null && String(item).trim() !== "").map(String)
         : [],
     citations: citationsRaw.map((c) => normalizeCitation(c as Record<string, unknown>)),
     created_at: String(raw.created_at || new Date().toISOString()),
@@ -925,7 +999,10 @@ export async function getDashboard(): Promise<DashboardSummary> {
 
 /* ------------------------------------------------------------------ conversations */
 
-export async function listConversations(params: { search?: string; document_id?: string } = {}): Promise<{
+export async function listConversations(
+  params: { search?: string; document_id?: string } = {},
+  signal?: AbortSignal,
+): Promise<{
   conversations: ConversationSummary[];
 }> {
   const sp = new URLSearchParams();
@@ -933,7 +1010,7 @@ export async function listConversations(params: { search?: string; document_id?:
   if (params.document_id && params.document_id !== "all") sp.set("document_id", params.document_id);
   sp.set("filter", "all");
   sp.set("limit", "200");
-  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/conversations?${sp.toString()}`);
+  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/conversations?${sp.toString()}`, { signal });
   return { conversations: (data.items || []).map((c) => normalizeConversationSummary(c)) };
 }
 
@@ -1137,6 +1214,8 @@ function normalizeQuizSummary(raw: Record<string, unknown>): QuizSummary {
   const config = (raw.config && typeof raw.config === "object" ? raw.config : {}) as Record<string, unknown>;
   const questionsRaw = Array.isArray(raw.questions) ? raw.questions : [];
   const result = raw.result && typeof raw.result === "object" ? (raw.result as Record<string, unknown>) : null;
+  const questionCount = Number(raw.total_questions || questionsRaw.length || 0);
+  const includeTimer = Boolean(config.include_timer);
   return {
     id: String(raw.quiz_id || raw.id || ""),
     title: String(raw.title || "Practice Quiz"),
@@ -1144,8 +1223,9 @@ function normalizeQuizSummary(raw: Record<string, unknown>): QuizSummary {
     document_ids: Array.isArray(config.selected_pdf_ids) ? (config.selected_pdf_ids as string[]) : [],
     difficulty: String(config.difficulty || "medium"),
     quiz_type: String(config.question_type || "mcq"),
-    question_count: Number(raw.total_questions || questionsRaw.length || 0),
-    time_limit_sec: Math.max(60, Number(raw.total_questions || questionsRaw.length || 6) * 60),
+    question_count: questionCount,
+    time_limit_sec: includeTimer ? Math.max(60, (questionCount || 6) * 60) : 0,
+    include_timer: includeTimer,
     is_pinned: false,
     created_at: String(raw.created_at || raw.started_at || new Date().toISOString()),
     status: String(raw.status || "in_progress"),
@@ -1211,13 +1291,52 @@ function resultToAttempt(
 
 const QUIZ_STORE_KEY = "pdfchat_quiz_ids_v2";
 
+function quizStoreKey(userId: string | null = activeUserId): string | null {
+  return userId ? `${QUIZ_STORE_KEY}:${userId}` : null;
+}
+
+export function clearStoredQuizIds(userId?: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(QUIZ_STORE_KEY);
+    const key = quizStoreKey(userId ?? activeUserId);
+    if (key) window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function writeStoredQuizIds(ids: string[]): void {
+  if (typeof window === "undefined") return;
+  const key = quizStoreKey();
+  if (!key) return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(ids.slice(0, 20)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function rememberQuizId(id: string) {
   if (typeof window === "undefined" || !id) return;
+  const key = quizStoreKey();
+  if (!key) return;
   try {
-    const raw = window.localStorage.getItem(QUIZ_STORE_KEY);
-    const ids: string[] = raw ? (JSON.parse(raw) as string[]) : [];
+    const ids = storedQuizIds();
     if (!ids.includes(id)) ids.unshift(id);
-    window.localStorage.setItem(QUIZ_STORE_KEY, JSON.stringify(ids.slice(0, 20)));
+    writeStoredQuizIds(ids);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function forgetQuizId(id: string) {
+  if (typeof window === "undefined" || !id) return;
+  const key = quizStoreKey();
+  if (!key) return;
+  try {
+    const ids = storedQuizIds().filter((item) => item !== id);
+    writeStoredQuizIds(ids);
   } catch {
     // ignore storage errors
   }
@@ -1225,10 +1344,12 @@ function rememberQuizId(id: string) {
 
 function storedQuizIds(): string[] {
   if (typeof window === "undefined") return [];
+  const key = quizStoreKey();
+  if (!key) return [];
   try {
-    const raw = window.localStorage.getItem(QUIZ_STORE_KEY);
+    const raw = window.localStorage.getItem(key);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(parsed) ? parsed.map(String) : [];
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
   } catch {
     return [];
   }
@@ -1282,11 +1403,19 @@ export async function submitQuiz(
     const value = answers[q.id];
     if (value === undefined || value === null) continue;
     if (q.question_type === "tf") {
-      converted[q.id] = value === 0 || value === "0" || value === "True" || value === "true";
+      if (value === "" || (typeof value === "string" && !["0", "1", "true", "false"].includes(value.trim().toLowerCase()))) {
+        continue;
+      }
+      converted[q.id] = value === 0 || value === "0" || String(value).trim().toLowerCase() === "true";
     } else if (q.question_type === "short") {
-      converted[q.id] = String(value);
+      const trimmed = String(value).trim();
+      if (!trimmed) continue;
+      converted[q.id] = trimmed;
     } else {
-      converted[q.id] = typeof value === "number" ? value : Number(value);
+      if (typeof value === "string" && value.trim() === "") continue;
+      const idx = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(idx) || !Number.isInteger(idx) || idx < 0) continue;
+      converted[q.id] = idx;
     }
   }
   const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${encodeURIComponent(quizId)}/submit`, {
@@ -1332,11 +1461,21 @@ export async function listQuizSummaries(): Promise<QuizSummary[]> {
   const results = await Promise.allSettled(ids.map((id) => getQuizAttempt(id)));
   const out: QuizSummary[] = [];
   const seen = new Set<string>();
-  for (const result of results) {
+  const staleIds: string[] = [];
+  results.forEach((result, idx) => {
     if (result.status === "fulfilled") {
       out.push(result.value.quiz);
       seen.add(result.value.quiz.id);
+    } else if (
+      result.reason instanceof ApiError &&
+      (result.reason.status === 404 || result.reason.status === 403)
+    ) {
+      staleIds.push(ids[idx]);
     }
+  });
+  if (staleIds.length > 0) {
+    const staleSet = new Set(staleIds);
+    writeStoredQuizIds(ids.filter((id) => !staleSet.has(id)));
   }
   const history = await listQuizAttempts().catch(() => ({ attempts: [] }));
   for (const attempt of history.attempts) {
@@ -1350,9 +1489,11 @@ export async function listQuizSummaries(): Promise<QuizSummary[]> {
       difficulty: "mixed",
       quiz_type: "mcq",
       question_count: attempt.total_count,
-      time_limit_sec: 600,
+      time_limit_sec: 0,
+      include_timer: false,
       is_pinned: false,
       created_at: attempt.created_at,
+      status: "completed",
       latest_score: attempt.score_pct,
       latest_passed: attempt.passed,
       attempt_count: 1,
@@ -1370,27 +1511,35 @@ export async function generateWeakAreasQuiz(): Promise<{ quiz: QuizSummary }> {
 
 export async function deleteQuiz(quizId: string): Promise<void> {
   await apiFetch(`${API}/quiz/${encodeURIComponent(quizId)}`, { method: "DELETE" });
-  if (typeof window !== "undefined") {
-    try {
-      const ids = storedQuizIds().filter((id) => id !== quizId);
-      window.localStorage.setItem(QUIZ_STORE_KEY, JSON.stringify(ids));
-    } catch {
-      // ignore storage errors
-    }
-  }
+  forgetQuizId(quizId);
 }
 
 /* ------------------------------------------------------------------ admin */
 
-export async function getAdminOverview(): Promise<AdminOverview> {
+export async function getAdminOverview(
+  roleOrOptions?: UserRole | null | { includeAnalytics?: boolean },
+): Promise<AdminOverview> {
+  const includeAnalytics =
+    typeof roleOrOptions === "string"
+      ? canAccessAdminPath(roleOrOptions, "/admin/ai")
+      : roleOrOptions && typeof roleOrOptions === "object" && roleOrOptions.includeAnalytics !== undefined
+        ? roleOrOptions.includeAnalytics
+        : activeUserRole !== null
+          ? canAccessAdminPath(activeUserRole, "/admin/ai")
+          : false;
+  const emptySeries = Promise.resolve({ points: [] as Array<{ date: string; value: number }> });
   const [overview, queriesRes, quizzesRes, jobsRes] = await Promise.all([
     apiFetch<Record<string, any>>(`${API}/admin/overview`),
-    apiFetch<{ points: Array<{ date: string; value: number }> }>(
-      `${API}/admin/analytics/timeseries?metric=messages&range=7d`,
-    ).catch(() => ({ points: [] })),
-    apiFetch<{ points: Array<{ date: string; value: number }> }>(
-      `${API}/admin/analytics/timeseries?metric=quizzes_generated&range=7d`,
-    ).catch(() => ({ points: [] })),
+    includeAnalytics
+      ? apiFetch<{ points: Array<{ date: string; value: number }> }>(
+          `${API}/admin/analytics/timeseries?metric=messages&range=7d`,
+        ).catch(() => ({ points: [] }))
+      : emptySeries,
+    includeAnalytics
+      ? apiFetch<{ points: Array<{ date: string; value: number }> }>(
+          `${API}/admin/analytics/timeseries?metric=quizzes_generated&range=7d`,
+        ).catch(() => ({ points: [] }))
+      : emptySeries,
     apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/admin/jobs?limit=5`).catch(() => ({ items: [] })),
   ]);
   const byDate = new Map<string, { day: string; queries: number; quizzes: number }>();
@@ -1452,7 +1601,7 @@ export async function listAdminUsers(search?: string, filterBy = "all"): Promise
       : "user";
     const quota = Number(item.storage_quota_bytes || 0);
     const used = Number(item.storage_used_bytes ?? 0);
-    const statusRaw = String(item.status || "active");
+    const status = normalizeUserStatus(item.status);
     const prefsRaw = (item.preferences && typeof item.preferences === "object"
       ? item.preferences
       : {}) as Record<string, unknown>;
@@ -1462,9 +1611,9 @@ export async function listAdminUsers(search?: string, filterBy = "all"): Promise
       full_name: String(item.full_name || "User"),
       auth_provider: prefsRaw.oauth_provider === "google" ? "google" : prefsRaw.oauth_provider === "firebase" ? "firebase" : "password",
       role,
-      status: statusRaw === "active" ? "active" : "suspended",
-      storage_quota_b: quota,
-      storage_used_b: used,
+      status,
+      storage_quota_b: Number.isFinite(quota) ? quota : 0,
+      storage_used_b: Number.isFinite(used) ? used : 0,
       doc_count: Number(item.documents_count ?? 0),
       active_sessions: 0,
       created_at: String(item.created_at || new Date().toISOString()),
@@ -1476,6 +1625,8 @@ export async function listAdminUsers(search?: string, filterBy = "all"): Promise
     filtered = rows.filter((u) => ["moderator", "admin", "super_admin"].includes(u.role));
   else if (filterBy === "google") filtered = rows.filter((u) => u.auth_provider === "google");
   else if (filterBy === "suspended") filtered = rows.filter((u) => u.status === "suspended");
+  else if (filterBy === "pending_verification") filtered = rows.filter((u) => u.status === "pending_verification");
+  else if (filterBy === "deleted") filtered = rows.filter((u) => u.status === "deleted");
   return { users: filtered };
 }
 
@@ -1545,7 +1696,7 @@ export async function getAdminSystem(): Promise<AdminSystemData> {
       actor_email: String(log.actor_email || "system"),
       action: String(log.action || ""),
       target: targetParts.length ? targetParts.join(" · ") : null,
-      status: "updated",
+      status: String(log.status || "recorded"),
       created_at: String(log.created_at || new Date().toISOString()),
     };
   });
