@@ -802,3 +802,119 @@ def test_hsts_header_sent_only_for_https(monkeypatch):
     monkeypatch.setattr(settings, "cookie_secure", True)
     res_cookie_sec = http_client.get("/health")
     assert res_cookie_sec.headers.get("strict-transport-security") == "max-age=31536000; includeSubDomains"
+
+
+def test_s3_storage_error_handling_and_whitespace_trim(monkeypatch):
+    import sys
+    import types
+    from botocore.exceptions import ClientError
+    from app.core.storage import S3Storage
+
+    calls: list[tuple[str, dict]] = []
+    init_kwargs: dict = {}
+
+    class FakeBody:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self.closed = False
+
+        def read(self) -> bytes:
+            return self._data
+
+        def close(self) -> None:
+            self.closed = True
+
+    last_body: list[FakeBody] = []
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.head_error: Exception | None = None
+            self.head_obj_error: Exception | None = None
+
+        def head_bucket(self, **kw):
+            calls.append(("head_bucket", kw))
+            if self.head_error:
+                raise self.head_error
+
+        def create_bucket(self, **kw):
+            calls.append(("create_bucket", kw))
+
+        def put_object(self, **kw):
+            calls.append(("put_object", kw))
+
+        def get_object(self, **kw):
+            calls.append(("get_object", kw))
+            body = FakeBody(b"hello")
+            last_body.append(body)
+            return {"Body": body}
+
+        def head_object(self, **kw):
+            calls.append(("head_object", kw))
+            if self.head_obj_error:
+                raise self.head_obj_error
+
+        def delete_object(self, **kw):
+            calls.append(("delete_object", kw))
+
+    fake_client = FakeClient()
+
+    fake_boto3 = types.ModuleType("boto3")
+
+    def fake_factory(service, **kw):
+        init_kwargs.update(kw)
+        return fake_client
+
+    fake_boto3.client = fake_factory  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "s3_bucket", "  my-bucket \n")
+    monkeypatch.setattr(settings, "s3_endpoint_url", " https://s3.us-east-005.backblazeb2.com\n")
+    monkeypatch.setattr(settings, "s3_region", " us-east-005 ")
+    monkeypatch.setattr(settings, "s3_access_key_id", "\n005abc ")
+    monkeypatch.setattr(settings, "s3_secret_access_key", " K005secret\n")
+
+    store = S3Storage()
+    assert store.bucket == "my-bucket"
+    assert init_kwargs["endpoint_url"] == "https://s3.us-east-005.backblazeb2.com"
+    assert init_kwargs["region_name"] == "us-east-005"
+    assert init_kwargs["aws_access_key_id"] == "005abc"
+    assert init_kwargs["aws_secret_access_key"] == "K005secret"
+
+    # health() and ensure_bucket() must NOT call create_bucket() on auth/signature errors.
+    auth_err = ClientError(
+        {"Error": {"Code": "SignatureDoesNotMatch", "Message": "bad sig"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+        "HeadBucket",
+    )
+    fake_client.head_error = auth_err
+    ok, msg = store.health()
+    assert ok is False and "SignatureDoesNotMatch" in msg
+    with pytest.raises(ClientError):
+        store.ensure_bucket()
+    assert all(name != "create_bucket" for name, _ in calls)
+
+    # ensure_bucket() DOES create on 404 (without AWS LocationConstraint when custom endpoint_url is set).
+    fake_client.head_error = ClientError(
+        {"Error": {"Code": "404", "Message": "Not Found"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+        "HeadBucket",
+    )
+    store.ensure_bucket()
+    create_calls = [kw for name, kw in calls if name == "create_bucket"]
+    assert create_calls == [{"Bucket": "my-bucket"}]
+
+    # exists() returns False on 404 and re-raises 403.
+    fake_client.head_obj_error = ClientError(
+        {"Error": {"Code": "NoSuchKey", "Message": "missing"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+        "HeadObject",
+    )
+    assert store.exists("doc.pdf") is False
+    fake_client.head_obj_error = auth_err
+    with pytest.raises(ClientError):
+        store.exists("doc.pdf")
+
+    # save() detects MIME type and read() closes response body.
+    store.save("notes.txt", b"hi")
+    put_calls = [kw for name, kw in calls if name == "put_object"]
+    assert put_calls[-1]["ContentType"] == "text/plain"
+    assert store.read("notes.txt") == b"hello"
+    assert last_body[-1].closed is True
