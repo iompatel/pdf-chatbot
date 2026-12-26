@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import re
 from datetime import datetime, timezone
+from typing import Any
 from xml.sax.saxutils import escape
 
 from app.models import Conversation, Message, MessageCitation
@@ -127,7 +128,7 @@ def build_pdf(
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import mm
-    from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer
+    from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer, Table, TableStyle
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -162,6 +163,49 @@ def build_pdf(
     if not messages:
         story.append(Paragraph("No messages in this conversation yet.", styles["body"]))
 
+    def _render_table(rows_raw: list[str]) -> None:
+        parsed_rows: list[list[str]] = []
+        for raw_row in rows_raw:
+            cells = [c.strip() for c in raw_row.strip().strip("|").split("|")]
+            if cells:
+                parsed_rows.append(cells)
+        if not parsed_rows:
+            return
+        col_count = max(len(r) for r in parsed_rows)
+        if col_count == 0 or col_count > 10:
+            story.append(Preformatted("\n".join(rows_raw), styles["table"], maxLineLength=95))
+            return
+        normalized = [r + [""] * (col_count - len(r)) for r in parsed_rows]
+        cell_style = ParagraphStyle("PdfTableCell", parent=styles["table"], fontName="Helvetica", fontSize=7.8, leading=10.2, spaceAfter=0, wordWrap="CJK")
+        head_style = ParagraphStyle("PdfTableHead", parent=cell_style, fontName="Helvetica-Bold", textColor=colors.HexColor("#1C1C1E"))
+        data = [
+            [
+                Paragraph(escape(_md_inline_to_plain(cell)), head_style if r_idx == 0 else cell_style)
+                for cell in row
+            ]
+            for r_idx, row in enumerate(normalized)
+        ]
+        # Allocate proportional widths capped to keep narrow columns readable within doc.width.
+        weights = [max(4, min(40, max((len(row[c]) for row in normalized), default=4))) for c in range(col_count)]
+        total_weight = sum(weights) or col_count
+        col_widths = [doc.width * (w / total_weight) for w in weights]
+        table = Table(data, colWidths=col_widths, repeatRows=1)
+        table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#F2F2F7")),
+                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D1D1D6")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ]
+            )
+        )
+        story.append(table)
+        story.append(Spacer(1, 4))
+
     def emit_markdown(text: str) -> None:
         pending_table: list[str] = []
         for raw in (text or "").splitlines():
@@ -171,7 +215,7 @@ def build_pdf(
                     pending_table.append(line.strip())
                 continue
             if pending_table:
-                story.append(Preformatted("\n".join(pending_table), styles["table"]))
+                _render_table(pending_table)
                 pending_table = []
             stripped = line.strip()
             if not stripped:
@@ -191,7 +235,7 @@ def build_pdf(
             content = _md_inline_to_plain(stripped)
             story.append(Paragraph(escape(content), styles["body"]))
         if pending_table:
-            story.append(Preformatted("\n".join(pending_table), styles["table"]))
+            _render_table(pending_table)
 
     for msg in messages:
         if msg.role == "user":
@@ -310,7 +354,10 @@ def sanitize_csv_cell(value: Any) -> Any:
     if value is None:
         return value
     text = str(value)
-    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+    if text and (
+        text[0] in ("=", "+", "-", "@", "\t", "\r", "\n")
+        or text.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@")
+    ):
         return "'" + text
     return text
 
@@ -321,15 +368,15 @@ def note_to_anki_csv(note) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Front", "Back"])
-    front = (note.title or "Saved note").strip()
-    back = _md_inline_to_plain(note.content or "").strip()
+    front = escape((note.title or "Saved note").strip())
+    back = escape(_md_inline_to_plain(note.content or "").strip())
     citations = note.citations_json or []
     if citations:
         sources = []
         for citation in citations:
-            name = citation.get("document_name") or "Document"
+            name = escape(str(citation.get("document_name") or "Document"))
             page = citation.get("page") or citation.get("page_number")
-            sources.append(f"{name}{' p.' + str(page) if page else ''}")
+            sources.append(f"{name}{' p.' + escape(str(page)) if page else ''}")
         back += "\n\nSources: " + "; ".join(sources)
     writer.writerow([sanitize_csv_cell(front), sanitize_csv_cell(back)])
     return buffer.getvalue()

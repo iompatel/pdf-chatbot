@@ -34,7 +34,7 @@ def totp_code(secret: str, *, for_time: float | None = None, period: int = 30, d
 
 def verify_totp_step(secret: str, code: str, *, window: int = 1, for_time: float | None = None) -> int | None:
     cleaned = (code or "").strip().replace(" ", "")
-    if not cleaned.isdigit() or len(cleaned) != 6:
+    if not cleaned.isascii() or not cleaned.isdigit() or len(cleaned) != 6:
         return None
     now = for_time if for_time is not None else time.time()
     for offset in range(-window, window + 1):
@@ -70,8 +70,10 @@ def hash_recovery_codes(codes: list[str]) -> list[str]:
 def consume_recovery_code(hashed_codes: list[str], code: str) -> tuple[bool, list[str]]:
     """Verify and remove a recovery code. Returns (matched, remaining_hashes)."""
     normalized = (code or "").strip().lower()
-    target = hash_token(normalized)
     remaining = list(hashed_codes or [])
+    if not normalized or len(normalized) > 64:
+        return False, remaining
+    target = hash_token(normalized)
     for idx, candidate in enumerate(remaining):
         if candidate.startswith("$argon2"):
             matched = verify_password(normalized, candidate)

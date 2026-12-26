@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
 from typing import Any
 
@@ -28,6 +29,14 @@ class LLMAdapter:
             max_retries=1,
         )
 
+    def close(self) -> None:
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.debug("Ignoring error closing LLM client", exc_info=True)
+
     def stream_chat(
         self,
         messages: list[dict[str, Any]],
@@ -35,6 +44,7 @@ class LLMAdapter:
         temperature: float = 0.2,
         max_tokens: int = 1400,
     ) -> Iterator[str]:
+        stream = None
         try:
             stream = self.client.chat.completions.create(
                 model=self.model,
@@ -53,6 +63,14 @@ class LLMAdapter:
         except Exception as exc:  # pragma: no cover - network/provider dependent
             logger.warning("LLM provider streaming failed: %s", type(exc).__name__)
             raise LLMError("The AI provider request failed.") from exc
+        finally:
+            if stream is not None:
+                close_fn = getattr(stream, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        logger.debug("Ignoring error closing LLM stream", exc_info=True)
 
     def complete(
         self,
@@ -75,6 +93,7 @@ class LLMAdapter:
 
 
 _llm: LLMAdapter | None = None
+_llm_lock = threading.Lock()
 
 
 def get_llm() -> LLMAdapter | None:
@@ -82,11 +101,16 @@ def get_llm() -> LLMAdapter | None:
     settings = get_settings()
     if not settings.llm_enabled:
         return None
-    if _llm is None:
-        _llm = LLMAdapter()
-    return _llm
+    with _llm_lock:
+        if _llm is None:
+            _llm = LLMAdapter()
+        return _llm
 
 
 def reset_llm() -> None:
     global _llm
-    _llm = None
+    with _llm_lock:
+        old = _llm
+        _llm = None
+    if old is not None:
+        old.close()

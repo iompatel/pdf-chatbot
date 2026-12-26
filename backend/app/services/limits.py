@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import math
 import threading
 from datetime import date, datetime, timezone
 from typing import Any
@@ -96,8 +97,9 @@ def ensure_default_plans(db: Session) -> None:
                 )
             db.flush()
     except IntegrityError:
-        # Another request seeded the plans concurrently; the existing rows are sufficient.
-        db.rollback()
+        # Another request seeded the plans concurrently; begin_nested() already rolled back
+        # the savepoint without discarding the caller's outer transaction.
+        pass
 
 
 def get_plan(db: Session, tier: str | None) -> dict[str, Any]:
@@ -137,7 +139,7 @@ def resolve_user_limits(db: Session, user: User) -> dict[str, Any]:
         quota = int(plan["storage_quota_bytes"])
     return {
         "storage_quota_bytes": quota,
-        "max_file_mb": int(user.max_file_mb_override) if user.max_file_mb_override else int(plan["max_file_mb"]),
+        "max_file_mb": int(user.max_file_mb_override) if user.max_file_mb_override is not None else int(plan["max_file_mb"]),
         "max_pages": int(plan["max_pages"]),
         "daily_chat_limit": (
             int(user.daily_chat_limit) if user.daily_chat_limit is not None else int(plan["daily_chat_limit"])
@@ -212,11 +214,15 @@ def increment_usage(
     if quizzes:
         values["quizzes_generated"] = UsageDaily.quizzes_generated + quizzes
     if latency_ms is not None:
+        sample = float(latency_ms)
+        if not math.isfinite(sample) or sample < 0.0:
+            sample = 0.0
         # Chat quota reservation already incremented messages_count, so a call with
         # messages=0 records latency for the latest message; messages>0 records new ones.
+        # Note: UsageDaily has no separate latency_samples column; schema is unchanged here.
         if messages:
             values["avg_latency_ms"] = (
-                UsageDaily.avg_latency_ms * UsageDaily.messages_count + float(latency_ms) * messages
+                UsageDaily.avg_latency_ms * UsageDaily.messages_count + sample * messages
             ) / (UsageDaily.messages_count + messages)
         else:
             from sqlalchemy import case
@@ -224,7 +230,7 @@ def increment_usage(
             prev_count = case((UsageDaily.messages_count > 0, UsageDaily.messages_count - 1), else_=0)
             denom = case((UsageDaily.messages_count > 0, UsageDaily.messages_count), else_=1)
             values["avg_latency_ms"] = (
-                UsageDaily.avg_latency_ms * prev_count + float(latency_ms)
+                UsageDaily.avg_latency_ms * prev_count + sample
             ) / denom
     if values:
         db.execute(
@@ -266,15 +272,15 @@ def enforce_daily_limit(db: Session, user: User, kind: str) -> None:
     db.commit()
 
 
-def refund_daily_limit(db: Session, user_id: str, kind: str) -> None:
+def refund_daily_limit(db: Session, user_id: str, kind: str, *, day: date | None = None) -> None:
     """Return a previously reserved allowance when a request fails preflight validation."""
     if kind not in {"chat", "quiz"}:
         return
-    day = today_utc()
+    target_day = day or today_utc()
     column = UsageDaily.messages_count if kind == "chat" else UsageDaily.quizzes_generated
     db.execute(
         sa_update(UsageDaily)
-        .where(UsageDaily.date == day, UsageDaily.user_id == user_id, column > 0)
+        .where(UsageDaily.date == target_day, UsageDaily.user_id == user_id, column > 0)
         .values({column.key: column - 1})
     )
     db.commit()

@@ -198,6 +198,10 @@ class ProviderEmbedder:
             raise
         observe_operation("embedding.provider_call", time.perf_counter() - started, "ok")
         ordered = sorted(response.data, key=lambda item: item.index)
+        if len(ordered) != len(inputs) or [int(item.index) for item in ordered] != list(range(len(inputs))):
+            raise EmbeddingProviderError(
+                f"Embedding model '{self.model}' returned {len(ordered)} vectors for {len(inputs)} inputs."
+            )
         vectors: list[list[float]] = []
         for item in ordered:
             raw = [float(v) for v in item.embedding]
@@ -221,10 +225,11 @@ class ProviderEmbedder:
         url = getattr(get_settings(), "redis_url", "")
         if not url:
             return None
-        if self._redis is not None:
-            return self._redis
-        if time.monotonic() < self._redis_disabled_until:
-            return None
+        with self._lock:
+            if self._redis is not None:
+                return self._redis
+            if time.monotonic() < self._redis_disabled_until:
+                return None
         try:
             import redis  # type: ignore[import-not-found]
 
@@ -235,13 +240,16 @@ class ProviderEmbedder:
                 decode_responses=True,
             )
             client.ping()
-            self._redis = client
+            with self._lock:
+                self._redis = client
             return client
         except Exception:
-            self._redis_disabled_until = time.monotonic() + 30.0
-            if not self._redis_warned:
-                logger.info("Redis query-embedding cache unavailable; using in-process cache only.")
+            with self._lock:
+                self._redis_disabled_until = time.monotonic() + 30.0
+                should_warn = not self._redis_warned
                 self._redis_warned = True
+            if should_warn:
+                logger.info("Redis query-embedding cache unavailable; using in-process cache only.")
             return None
 
     def _redis_cached_query(self, query: str) -> list[float] | None:
@@ -255,8 +263,9 @@ class ProviderEmbedder:
             vector = [float(value) for value in json.loads(raw)]
             return vector if len(vector) == self.dim else None
         except Exception:
-            self._redis = None
-            self._redis_disabled_until = time.monotonic() + 30.0
+            with self._lock:
+                self._redis = None
+                self._redis_disabled_until = time.monotonic() + 30.0
             return None
 
     def _redis_store_query(self, query: str, vector: list[float]) -> None:
@@ -270,8 +279,9 @@ class ProviderEmbedder:
                 ex=7 * 24 * 3600,
             )
         except Exception:
-            self._redis = None
-            self._redis_disabled_until = time.monotonic() + 30.0
+            with self._lock:
+                self._redis = None
+                self._redis_disabled_until = time.monotonic() + 30.0
 
     def embed_query(self, text: str) -> list[float]:
         query = text if text and text.strip() else "(empty)"
@@ -285,10 +295,14 @@ class ProviderEmbedder:
         if shared is not None:
             with self._lock:
                 self._query_cache[key] = list(shared)
+                self._query_cache.move_to_end(key)
+                while len(self._query_cache) > 256:
+                    self._query_cache.popitem(last=False)
             return shared
         vector = self._create([query], input_type="query")[0]
         with self._lock:
             self._query_cache[key] = list(vector)
+            self._query_cache.move_to_end(key)
             while len(self._query_cache) > 256:
                 self._query_cache.popitem(last=False)
         self._redis_store_query(query, vector)
@@ -306,8 +320,8 @@ class LocalModelEmbedder:
         from sentence_transformers import SentenceTransformer  # type: ignore
 
         self._model = SentenceTransformer(model_name)
-        self.model_id = f"local-model:{model_name}"
         self.dim = int(dim)
+        self.model_id = f"local-model:{model_name}:{self.dim}"
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         vectors = self._model.encode(list(texts), normalize_embeddings=True, convert_to_numpy=True)
@@ -319,29 +333,32 @@ class LocalModelEmbedder:
 
 
 _embedder: Embedder | None = None
+_embedder_lock = threading.Lock()
 
 
 def get_embedder() -> Embedder:
     global _embedder
-    if _embedder is None:
-        settings = get_settings()
-        if settings.embedding_mode == "provider":
-            _embedder = ProviderEmbedder()
-        elif getattr(settings, "embedding_backend", "hash") == "local_model" and getattr(
-            settings, "local_embedding_model", ""
-        ):
-            try:
-                _embedder = LocalModelEmbedder(settings.local_embedding_model, settings.embedding_dim)
-            except Exception:
+    with _embedder_lock:
+        if _embedder is None:
+            settings = get_settings()
+            if settings.embedding_mode == "provider":
+                _embedder = ProviderEmbedder()
+            elif getattr(settings, "embedding_backend", "hash") == "local_model" and getattr(
+                settings, "local_embedding_model", ""
+            ):
+                try:
+                    _embedder = LocalModelEmbedder(settings.local_embedding_model, settings.embedding_dim)
+                except Exception:
+                    _embedder = LocalHashEmbedder(settings.embedding_dim)
+            else:
                 _embedder = LocalHashEmbedder(settings.embedding_dim)
-        else:
-            _embedder = LocalHashEmbedder(settings.embedding_dim)
-    return _embedder
+        return _embedder
 
 
 def reset_embedder() -> None:
     global _embedder
-    _embedder = None
+    with _embedder_lock:
+        _embedder = None
 
 
 def stored_vector_dimension(db: Any) -> int | None:
@@ -357,6 +374,7 @@ def stored_vector_dimension(db: Any) -> int | None:
                 "SELECT format_type(a.atttypid, a.atttypmod) "
                 "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
                 "WHERE c.relname = 'document_chunks' AND a.attname = 'embedding' "
+                "AND pg_table_is_visible(c.oid) "
                 "AND a.attnum > 0 AND NOT a.attisdropped LIMIT 1"
             )
         ).scalar()
