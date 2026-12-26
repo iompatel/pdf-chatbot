@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 import time
 from urllib.parse import unquote
@@ -9,6 +10,8 @@ from urllib.parse import unquote
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.security import ACCESS_COOKIE, CSRF_COOKIE, REFRESH_COOKIE
+
+logger = logging.getLogger(__name__)
 
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 EXEMPT_EXACT = {
@@ -52,8 +55,16 @@ class SecurityMiddleware:
         path: str = scope.get("path", "")
         method: str = scope.get("method", "GET").upper()
         headers: dict[str, str] = {}
+        cookie_parts: list[str] = []
         for raw_key, raw_value in scope.get("headers", []):
-            headers[raw_key.decode("latin-1").lower()] = raw_value.decode("latin-1")
+            key = raw_key.decode("latin-1").lower()
+            value = raw_value.decode("latin-1")
+            if key == "cookie":
+                cookie_parts.append(value)
+            else:
+                headers[key] = value
+        if cookie_parts:
+            headers["cookie"] = "; ".join(cookie_parts)
 
         from app.core.config import get_settings
 
@@ -82,7 +93,10 @@ class SecurityMiddleware:
                     if (
                         not cookie_token
                         or not header_token
-                        or not secrets.compare_digest(cookie_token, header_token)
+                        or not secrets.compare_digest(
+                            cookie_token.encode("utf-8"),
+                            header_token.encode("utf-8"),
+                        )
                     ):
                         body = json.dumps(
                             {
@@ -143,16 +157,20 @@ class RuntimeConfigMiddleware:
         try:
             apply_runtime_overrides(db)
         except Exception:
-            pass
+            logger.warning("Failed to refresh runtime configuration overrides", exc_info=True)
         finally:
             db.close()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
+            should_refresh = False
             now = time.monotonic()
             if now >= self._next_check:
                 async with self._lock:
+                    now = time.monotonic()
                     if now >= self._next_check:
                         self._next_check = now + self.interval
-                        await asyncio.to_thread(self._refresh)
+                        should_refresh = True
+            if should_refresh:
+                await asyncio.to_thread(self._refresh)
         await self.app(scope, receive, send)

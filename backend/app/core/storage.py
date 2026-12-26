@@ -4,6 +4,9 @@ from abc import ABC, abstractmethod
 from contextlib import closing
 import logging
 import mimetypes
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import BinaryIO
 
@@ -34,22 +37,43 @@ class StorageBackend(ABC):
 
 class LocalStorage(StorageBackend):
     def __init__(self, base_dir: Path) -> None:
-        self.base_dir = base_dir
+        self.base_dir = base_dir.resolve()
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
-    def _path(self, key: str) -> Path:
+    def _path(self, key: str, *, create_parent: bool = False) -> Path:
+        if not key or "\x00" in key:
+            raise ValueError("Invalid storage key")
         safe = Path(key)
         if safe.is_absolute() or ".." in safe.parts:
             raise ValueError("Invalid storage key")
-        path = self.base_dir / safe
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
+        resolved = (self.base_dir / safe).resolve()
+        if resolved == self.base_dir or not resolved.is_relative_to(self.base_dir):
+            raise ValueError("Invalid storage key")
+        if create_parent:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+        return resolved
 
     def save(self, key: str, data: bytes) -> None:
-        path = self._path(key)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(path)
+        path = self._path(key, create_parent=True)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(data)
+                tmp.flush()
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def open(self, key: str) -> BinaryIO:
         return self._path(key).open("rb")
@@ -58,9 +82,7 @@ class LocalStorage(StorageBackend):
         return self._path(key).read_bytes()
 
     def delete(self, key: str) -> None:
-        path = self._path(key)
-        if path.exists():
-            path.unlink()
+        self._path(key).unlink(missing_ok=True)
 
     def exists(self, key: str) -> bool:
         return self._path(key).exists()
@@ -158,14 +180,17 @@ class S3Storage(StorageBackend):
 
 
 _storage: StorageBackend | None = None
+_storage_lock = threading.Lock()
 
 
 def get_storage() -> StorageBackend:
     global _storage
     if _storage is None:
-        settings = get_settings()
-        if settings.storage_backend.lower() == "s3":
-            _storage = S3Storage()
-        else:
-            _storage = LocalStorage(settings.upload_path)
+        with _storage_lock:
+            if _storage is None:
+                settings = get_settings()
+                if settings.storage_backend.lower() == "s3":
+                    _storage = S3Storage()
+                else:
+                    _storage = LocalStorage(settings.upload_path)
     return _storage

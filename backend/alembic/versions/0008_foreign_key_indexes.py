@@ -7,7 +7,7 @@ Create Date: 2026-12-26
 
 from __future__ import annotations
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision = "0008_fk_indexes"
@@ -30,6 +30,10 @@ _INDEXES = (
 
 
 def upgrade() -> None:
+    if context.is_offline_mode():
+        for table, column in _INDEXES:
+            op.create_index(f"ix_{table}_{column}", table, [column])
+        return
     inspector = sa.inspect(op.get_bind())
     tables = set(inspector.get_table_names())
     for table, column in _INDEXES:
@@ -46,6 +50,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if context.is_offline_mode():
+        for table, column in _INDEXES:
+            op.drop_index(f"ix_{table}_{column}", table_name=table)
+        return
     inspector = sa.inspect(op.get_bind())
     tables = set(inspector.get_table_names())
     for table, column in _INDEXES:

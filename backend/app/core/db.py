@@ -18,12 +18,22 @@ settings = get_settings()
 
 _is_sqlite = settings.database_url.startswith("sqlite")
 
-engine = create_engine(
-    settings.database_url,
-    connect_args={"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
-    pool_pre_ping=True,
-    future=True,
-)
+_engine_kwargs: dict = {
+    "connect_args": {"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
+    "pool_pre_ping": True,
+    "future": True,
+}
+if not _is_sqlite:
+    _engine_kwargs.update(
+        {
+            "pool_size": settings.db_pool_size,
+            "max_overflow": settings.db_max_overflow,
+            "pool_recycle": settings.db_pool_recycle_s,
+            "pool_timeout": 30,
+        }
+    )
+
+engine = create_engine(settings.database_url, **_engine_kwargs)
 
 if _is_sqlite:
 
@@ -71,17 +81,11 @@ def alembic_config():
     return cfg
 
 
-def run_migrations() -> None:
-    """Upgrade the database to the latest Alembic revision.
-
-    Databases created by an older release with ``create_all`` (no ``alembic_version`` table
-    but existing tables) are adopted by stamping the baseline revision first.
-    """
+def _run_migrations_unlocked(cfg) -> None:  # type: ignore[no-untyped-def]
     from alembic import command
     from alembic.runtime.migration import MigrationContext
     from sqlalchemy import inspect
 
-    cfg = alembic_config()
     with engine.connect() as conn:
         current = MigrationContext.configure(conn).get_current_revision()
         inspector = inspect(conn)
@@ -128,15 +132,28 @@ def run_migrations() -> None:
             else:
                 stamp_revision = "0001_baseline"
             command.stamp(cfg, stamp_revision)
+    command.upgrade(cfg, "head")
+
+
+def run_migrations() -> None:
+    """Upgrade the database to the latest Alembic revision.
+
+    Databases created by an older release with ``create_all`` (no ``alembic_version`` table
+    but existing tables) are adopted by stamping the baseline revision first.
+    """
+    cfg = alembic_config()
     if settings.is_postgres:
-        with engine.connect() as lock_conn:
-            lock_conn.execute(text("SELECT pg_advisory_lock(948213774)"))
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock_conn:
+            lock_acquired = False
             try:
-                command.upgrade(cfg, "head")
+                lock_conn.execute(text("SELECT pg_advisory_lock(948213774)"))
+                lock_acquired = True
+                _run_migrations_unlocked(cfg)
             finally:
-                lock_conn.execute(text("SELECT pg_advisory_unlock(948213774)"))
+                if lock_acquired:
+                    lock_conn.execute(text("SELECT pg_advisory_unlock(948213774)"))
     else:
-        command.upgrade(cfg, "head")
+        _run_migrations_unlocked(cfg)
 
 
 def init_db() -> None:
@@ -155,7 +172,7 @@ def init_db() -> None:
             conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
             conn.execute(text('CREATE EXTENSION IF NOT EXISTS "vector"'))
 
-    if settings.environment.lower() == "test":
+    if settings.normalized_environment == "test":
         # Fast schema creation for the isolated SQLite test database.
         Base.metadata.create_all(bind=engine)
     else:

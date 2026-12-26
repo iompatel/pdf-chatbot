@@ -14,6 +14,11 @@ def like_pattern(value: str) -> str:
     return f"%{escape_like(value)}%"
 
 
+def ilike_contains(column: Any, value: str) -> Any:
+    """Case-insensitive substring match with explicit escape for SQLite/PostgreSQL parity."""
+    return column.ilike(like_pattern(value), escape="\\")
+
+
 def json_array_contains(
     column: Any,
     value: str,

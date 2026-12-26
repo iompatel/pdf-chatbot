@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 ScopeMode = Literal["selected", "collection", "all"]
+PG_INT_MAX = 2_147_483_647
+PG_BIGINT_MAX = 9_223_372_036_854_775_807
 
 
 def _validate_password(value: str) -> str:
@@ -61,7 +64,7 @@ class ForgotPasswordRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    token: str = Field(min_length=10)
+    token: str = Field(min_length=10, max_length=200)
     password: str = Field(min_length=8, max_length=128)
 
     _validate_pw = field_validator("password")(_validate_password)
@@ -103,6 +106,21 @@ class UserUpdateRequest(BaseModel):
             raise ValueError("Please enter your full name.")
         return cleaned
 
+    @field_validator("avatar_url")
+    @classmethod
+    def clean_avatar_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in {'"', "'", "\\", "(", ")", " ", "\t"} for ch in cleaned):
+            raise ValueError("Avatar URL contains invalid characters.")
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("Avatar URL must be a valid http:// or https:// URL.")
+        return cleaned
+
 
 class DeleteAccountRequest(BaseModel):
     password: str | None = Field(default=None, max_length=128)
@@ -122,7 +140,10 @@ class CollectionCreate(BaseModel):
     @field_validator("name")
     @classmethod
     def clean_name(cls, value: str) -> str:
-        return " ".join(value.split())
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("Collection name cannot be empty.")
+        return cleaned
 
 
 class CollectionUpdate(BaseModel):
@@ -136,7 +157,12 @@ class CollectionUpdate(BaseModel):
     @field_validator("name")
     @classmethod
     def clean_name(cls, value: str | None) -> str | None:
-        return " ".join(value.split()) if value is not None else None
+        if value is None:
+            return None
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("Collection name cannot be empty.")
+        return cleaned
 
 
 # ---------------------------------------------------------------- Documents
@@ -146,6 +172,16 @@ class DocumentUpdateRequest(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=300)
     collection_id: str | None = None
     tags: list[str] | None = Field(default=None, max_length=20)
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Document title cannot be empty.")
+        return cleaned
 
 
 class UnlockDocumentRequest(BaseModel):
@@ -169,6 +205,16 @@ class ConversationUpdate(BaseModel):
     document_ids: list[str] | None = Field(default=None, max_length=100)
     is_pinned: bool | None = None
     is_archived: bool | None = None
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Conversation title cannot be empty.")
+        return cleaned
 
 
 class MessageCreate(BaseModel):
@@ -219,8 +265,8 @@ class ExportRequest(BaseModel):
 
 class OAuthRequest(BaseModel):
     provider: Literal["google", "apple"] | None = None
-    id_token: str | None = None
-    code: str | None = None
+    id_token: str | None = Field(default=None, max_length=8192)
+    code: str | None = Field(default=None, max_length=4096)
 
 
 class FirebaseAuthRequest(BaseModel):
@@ -242,7 +288,7 @@ class MfaChallengeRequest(BaseModel):
 
 Role = Literal["user", "moderator", "admin", "super_admin"]
 UserStatus = Literal["active", "suspended", "pending_verification", "deleted"]
-PlanTier = Literal["free", "pro", "enterprise"]
+PlanTier = Annotated[str, Field(min_length=1, max_length=24, pattern=r"^[a-z0-9][a-z0-9_-]*$")]
 
 
 class AdminUserCreate(BaseModel):
@@ -251,9 +297,9 @@ class AdminUserCreate(BaseModel):
     password: str | None = Field(default=None, min_length=8, max_length=128)
     role: Role = "user"
     plan_tier: PlanTier = "free"
-    storage_quota_bytes: int | None = Field(default=None, ge=0)
-    daily_chat_limit: int | None = Field(default=None, ge=0)
-    daily_quiz_limit: int | None = Field(default=None, ge=0)
+    storage_quota_bytes: int | None = Field(default=None, ge=0, le=PG_BIGINT_MAX)
+    daily_chat_limit: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
+    daily_quiz_limit: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
     max_file_mb_override: int | None = Field(default=None, ge=1, le=10000)
     email_verified: bool = True
     force_password_reset: bool = False
@@ -279,9 +325,9 @@ class AdminUserUpdate(BaseModel):
     email: EmailStr | None = None
     role: Role | None = None
     plan_tier: PlanTier | None = None
-    storage_quota_bytes: int | None = Field(default=None, ge=0)
-    daily_chat_limit: int | None = Field(default=None, ge=0)
-    daily_quiz_limit: int | None = Field(default=None, ge=0)
+    storage_quota_bytes: int | None = Field(default=None, ge=0, le=PG_BIGINT_MAX)
+    daily_chat_limit: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
+    daily_quiz_limit: int | None = Field(default=None, ge=0, le=PG_INT_MAX)
     max_file_mb_override: int | None = Field(default=None, ge=1, le=10000)
     email_verified: bool | None = None
     force_password_reset: bool | None = None
@@ -303,7 +349,10 @@ class AdminSuspendRequest(BaseModel):
     @field_validator("reason")
     @classmethod
     def clean_reason(cls, value: str) -> str:
-        return " ".join(value.split())
+        cleaned = " ".join(value.split())
+        if len(cleaned) < 2:
+            raise ValueError("Please provide a suspension reason.")
+        return cleaned
 
 
 class AdminDeleteUserRequest(BaseModel):
@@ -315,7 +364,7 @@ class AdminBulkActionRequest(BaseModel):
     user_ids: list[str] = Field(min_length=1, max_length=200)
     reason: str | None = Field(default=None, max_length=500)
     plan_tier: PlanTier | None = None
-    storage_quota_bytes: int | None = Field(default=None, ge=0)
+    storage_quota_bytes: int | None = Field(default=None, ge=0, le=PG_BIGINT_MAX)
     password: str | None = Field(default=None, max_length=128)
 
 
@@ -338,6 +387,13 @@ class QuizConfig(BaseModel):
 
 class QuizSubmitRequest(BaseModel):
     answers: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("answers")
+    @classmethod
+    def limit_answers(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > 100:
+            raise ValueError("Too many quiz answers submitted.")
+        return value
 
 
 class QuizQuestionPublic(BaseModel):
@@ -452,3 +508,10 @@ class ImportUrlRequest(BaseModel):
 
 class QuizProgressRequest(BaseModel):
     answers: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("answers")
+    @classmethod
+    def limit_answers(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if len(value) > 100:
+            raise ValueError("Too many quiz answers submitted.")
+        return value

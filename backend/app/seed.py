@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import io
 import logging
+import re
+import threading
 from datetime import timedelta
 from typing import Any
 
@@ -33,6 +35,8 @@ from app.services.ingestion import ingestion_manager
 from app.services.rag import stream_rag_response
 
 logger = logging.getLogger(__name__)
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_SEED_SETTINGS_LOCK = threading.Lock()
 
 
 def _build_pdf(title: str, subtitle: str, blocks: list[tuple[str, Any]]) -> bytes:
@@ -350,26 +354,37 @@ def _run_seed(db: Session, *, reset: bool = False) -> dict[str, Any]:
 
     storage = get_storage()
     docs: dict[str, Document] = {}
-    for spec in SAMPLE_DOCS:
-        data = _build_pdf(spec["title"], spec["subtitle"], spec["blocks"])
-        col = collections[spec["collection"]]
-        doc = Document(
-            user_id=user.id,
-            collection_id=col.id,
-            title=spec["title"],
-            original_name=spec["filename"],
-            storage_key="pending",
-            sha256_hash=hashlib.sha256(data).hexdigest(),
-            size_bytes=len(data),
-            tags=list(spec["tags"]),
-        )
-        db.add(doc)
-        db.flush()
-        key = f"{user.id}/{doc.id}.pdf"
-        doc.storage_key = key
-        storage.save(key, data)
-        docs[spec["key"]] = doc
-    db.commit()
+    saved_keys: list[str] = []
+    try:
+        for spec in SAMPLE_DOCS:
+            data = _build_pdf(spec["title"], spec["subtitle"], spec["blocks"])
+            col = collections[spec["collection"]]
+            doc = Document(
+                user_id=user.id,
+                collection_id=col.id,
+                title=spec["title"],
+                original_name=spec["filename"],
+                storage_key="pending",
+                sha256_hash=hashlib.sha256(data).hexdigest(),
+                size_bytes=len(data),
+                tags=list(spec["tags"]),
+            )
+            db.add(doc)
+            db.flush()
+            key = f"{user.id}/{doc.id}.pdf"
+            doc.storage_key = key
+            storage.save(key, data)
+            saved_keys.append(key)
+            docs[spec["key"]] = doc
+        db.commit()
+    except Exception:
+        db.rollback()
+        for key in saved_keys:
+            try:
+                storage.delete(key)
+            except Exception:
+                logger.warning("Failed to clean up demo file '%s' after seed failure", key, exc_info=True)
+        raise
 
     for doc in docs.values():
         ingestion_manager.enqueue(doc.id, sync=True)
@@ -379,94 +394,95 @@ def _run_seed(db: Session, *, reset: bool = False) -> dict[str, Any]:
     ready = {key: doc for key, doc in docs.items() if doc is not None and doc.status == "ready"}
     logger.info("Seeded %d/%d demo PDFs as ready", len(ready), len(docs))
 
-    old_delay = settings.local_stream_delay_ms
-    settings.local_stream_delay_ms = 0
     summary: dict[str, Any] = {"created": True, "documents_ready": len(ready), "conversations": 0, "saved": 0}
-    try:
-        for spec in SEED_CONVERSATIONS:
-            if spec["scope_mode"] == "selected" and not all(k in ready for k in spec.get("documents", [])):
-                continue
-            if spec["scope_mode"] == "collection" and "Finance" not in collections:
-                continue
-            when = utcnow() - spec["ago"]
-            conv = Conversation(
-                user_id=user.id,
-                title="New Chat",
-                scope_mode=spec["scope_mode"],
-                collection_id=collections[spec["collection"]].id if spec["scope_mode"] == "collection" else None,
-                is_pinned=bool(spec.get("pin")),
-                last_msg_at=when,
-                created_at=when,
-                updated_at=when,
-            )
-            db.add(conv)
-            db.flush()
-            if spec["scope_mode"] == "selected":
-                for key in spec.get("documents", []):
-                    if key in ready:
-                        db.add(ConversationDocument(conversation_id=conv.id, document_id=ready[key].id))
-            db.commit()
-
-            events = list(
-                stream_rag_response(conversation_id=conv.id, user_id=user.id, content=spec["question"])
-            )
-            done_payload = next((data for name, data in reversed(events) if name == "done"), None)
-            if done_payload is None:
-                logger.warning("Demo conversation %s did not complete: %s", spec["key"], [e[0] for e in events])
-                continue
-            summary["conversations"] += 1
-
-            db.expire_all()
-            conv_row = db.get(Conversation, conv.id)
-            assistant = db.get(Message, done_payload["message_id"])
-            if conv_row is not None:
-                conv_row.title = spec["title"]
-                conv_row.last_msg_at = when
-                conv_row.updated_at = when
-                user_msg = db.scalar(
-                    select(Message)
-                    .where(Message.conversation_id == conv.id, Message.role == "user")
-                    .order_by(Message.created_at.asc())
-                )
-                if user_msg is not None:
-                    user_msg.created_at = when - timedelta(seconds=20)
-                if assistant is not None:
-                    assistant.created_at = when
-                    if spec.get("feedback"):
-                        assistant.feedback = spec["feedback"]
-                db.commit()
-            if spec.get("save") and assistant is not None:
-                citations = [
-                    {
-                        "num": c.citation_num,
-                        "citation_num": c.citation_num,
-                        "chunk_id": c.chunk_id,
-                        "document_id": c.document_id,
-                        "document_name": c.document_name,
-                        "page": c.page_number,
-                        "page_number": c.page_number,
-                        "section": c.section_title,
-                        "snippet": c.snippet,
-                        "score": c.score,
-                    }
-                    for c in assistant.citations
-                ]
-                note = SavedNote(
+    with _SEED_SETTINGS_LOCK:
+        old_delay = settings.local_stream_delay_ms
+        settings.local_stream_delay_ms = 0
+        try:
+            for spec in SEED_CONVERSATIONS:
+                if spec["scope_mode"] == "selected" and not all(k in ready for k in spec.get("documents", [])):
+                    continue
+                if spec["scope_mode"] == "collection" and "Finance" not in collections:
+                    continue
+                when = utcnow() - spec["ago"]
+                conv = Conversation(
                     user_id=user.id,
-                    message_id=assistant.id,
-                    conversation_id=conv.id,
-                    title=spec["title"],
-                    content=assistant.content,
-                    citations_json=citations,
-                    tags=list(spec.get("tags", [])),
+                    title="New Chat",
+                    scope_mode=spec["scope_mode"],
+                    collection_id=collections[spec["collection"]].id if spec["scope_mode"] == "collection" else None,
+                    is_pinned=bool(spec.get("pin")),
+                    last_msg_at=when,
                     created_at=when,
                     updated_at=when,
                 )
-                db.add(note)
+                db.add(conv)
+                db.flush()
+                if spec["scope_mode"] == "selected":
+                    for key in spec.get("documents", []):
+                        if key in ready:
+                            db.add(ConversationDocument(conversation_id=conv.id, document_id=ready[key].id))
                 db.commit()
-                summary["saved"] += 1
-    finally:
-        settings.local_stream_delay_ms = old_delay
+
+                events = list(
+                    stream_rag_response(conversation_id=conv.id, user_id=user.id, content=spec["question"])
+                )
+                done_payload = next((data for name, data in reversed(events) if name == "done"), None)
+                if done_payload is None:
+                    logger.warning("Demo conversation %s did not complete: %s", spec["key"], [e[0] for e in events])
+                    continue
+                summary["conversations"] += 1
+
+                db.expire_all()
+                conv_row = db.get(Conversation, conv.id)
+                assistant = db.get(Message, done_payload["message_id"])
+                if conv_row is not None:
+                    conv_row.title = spec["title"]
+                    conv_row.last_msg_at = when
+                    conv_row.updated_at = when
+                    user_msg = db.scalar(
+                        select(Message)
+                        .where(Message.conversation_id == conv.id, Message.role == "user")
+                        .order_by(Message.created_at.asc())
+                    )
+                    if user_msg is not None:
+                        user_msg.created_at = when - timedelta(seconds=20)
+                    if assistant is not None:
+                        assistant.created_at = when
+                        if spec.get("feedback"):
+                            assistant.feedback = spec["feedback"]
+                    db.commit()
+                if spec.get("save") and assistant is not None:
+                    citations = [
+                        {
+                            "num": c.citation_num,
+                            "citation_num": c.citation_num,
+                            "chunk_id": c.chunk_id,
+                            "document_id": c.document_id,
+                            "document_name": c.document_name,
+                            "page": c.page_number,
+                            "page_number": c.page_number,
+                            "section": c.section_title,
+                            "snippet": c.snippet,
+                            "score": c.score,
+                        }
+                        for c in assistant.citations
+                    ]
+                    note = SavedNote(
+                        user_id=user.id,
+                        message_id=assistant.id,
+                        conversation_id=conv.id,
+                        title=spec["title"],
+                        content=assistant.content,
+                        citations_json=citations,
+                        tags=list(spec.get("tags", [])),
+                        created_at=when,
+                        updated_at=when,
+                    )
+                    db.add(note)
+                    db.commit()
+                    summary["saved"] += 1
+        finally:
+            settings.local_stream_delay_ms = old_delay
     return summary
 
 
@@ -498,7 +514,7 @@ def seed_admin(
     from app.schemas import Preferences, _validate_password
 
     normalized = (email or "").strip().lower()
-    if not normalized or "@" not in normalized:
+    if not _EMAIL_RE.match(normalized):
         raise ValueError("A valid email is required.")
     if role not in USER_ROLES:
         raise ValueError(f"Role must be one of: {', '.join(USER_ROLES)}.")

@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.db import init_db, session_scope
 from app.core.security import hash_password
-from app.models import USER_ROLES, User, utcnow
+from app.models import USER_ROLES, AuditLog, User, utcnow
 from app.schemas import Preferences, _validate_password
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -74,6 +74,18 @@ def create_admin(
     )
     db.add(user)
     db.flush()
+    db.add(
+        AuditLog(
+            actor_user_id=None,
+            actor_email="cli",
+            action="cli.create_admin",
+            target_type="user",
+            target_id=user.id,
+            before_json=None,
+            after_json={"email": user.email, "role": user.role, "status": user.status},
+        )
+    )
+    db.flush()
     return user
 
 
@@ -96,12 +108,24 @@ def promote_user(db: Session, *, email: str, role: str) -> User:
         ).all()
         if not others:
             raise ValueError("At least one active super admin must remain.")
+    before = {"role": user.role, "status": user.status}
     user.role = role
     if (user.status or "active") in {"suspended", "pending_verification"} and role in {"admin", "super_admin"}:
         user.status = "active"
         user.suspended_reason = None
         user.suspended_at = None
     user.updated_at = utcnow()
+    db.add(
+        AuditLog(
+            actor_user_id=None,
+            actor_email="cli",
+            action="cli.promote_user",
+            target_type="user",
+            target_id=user.id,
+            before_json=before,
+            after_json={"role": user.role, "status": user.status},
+        )
+    )
     db.flush()
     return user
 

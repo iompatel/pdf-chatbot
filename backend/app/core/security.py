@@ -177,7 +177,12 @@ def set_auth_cookies(
     csrf = secrets.token_urlsafe(32)
     access_max_age = settings.access_token_expire_minutes * 60
     now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-    refresh_max_age = max(0, int((refresh_expires_at - now_naive).total_seconds()))
+    expires_naive = (
+        refresh_expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if refresh_expires_at.tzinfo is not None
+        else refresh_expires_at
+    )
+    refresh_max_age = max(0, int((expires_naive - now_naive).total_seconds()))
     common = {
         "secure": settings.cookie_secure,
         "samesite": "lax",
