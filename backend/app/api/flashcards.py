@@ -5,12 +5,12 @@ import io
 from datetime import timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import get_db
 from app.models import (
     Document,
@@ -31,15 +31,28 @@ from app.services.text import truncate
 router = APIRouter(prefix="/flashcards", tags=["flashcards"])
 
 
+def _require_non_blank(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Field cannot be blank.")
+    return cleaned
+
+
 class DeckCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
     document_id: str | None = None
 
+    _strip_title = field_validator("title")(_require_non_blank)
+
 
 class DeckUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
+
+    _strip_title = field_validator("title")(_require_non_blank)
 
 
 class CardCreate(BaseModel):
@@ -49,10 +62,14 @@ class CardCreate(BaseModel):
     page_number: int | None = Field(default=None, ge=1)
     snippet: str | None = Field(default=None, max_length=4000)
 
+    _strip_fields = field_validator("front", "back")(_require_non_blank)
+
 
 class CardUpdate(BaseModel):
     front: str | None = Field(default=None, min_length=1, max_length=2000)
     back: str | None = Field(default=None, min_length=1, max_length=8000)
+
+    _strip_fields = field_validator("front", "back")(_require_non_blank)
 
 
 class CardReview(BaseModel):
@@ -232,9 +249,11 @@ def _existing_fronts(db: Session, deck_id: str) -> set[str]:
 def generate_cards(
     deck_id: str,
     payload: GenerateCardsRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "flashcards:generate", 40, 3600, suffix=user.id)
     deck = _get_deck(db, user.id, deck_id)
     drafts: list[dict[str, Any]] = []
 
@@ -255,6 +274,7 @@ def generate_cards(
                 )
                 .where(DocumentChunk.document_id == doc.id)
                 .order_by(DocumentChunk.chunk_index.asc())
+                .limit(max(payload.limit * 5, 100))
             ).all()
         )
         for chunk in chunks:
@@ -597,5 +617,8 @@ def export_deck(
     return Response(
         content=buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{safe}-anki.csv"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe}-anki.csv"',
+            "Cache-Control": "no-store",
+        },
     )

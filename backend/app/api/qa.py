@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only, selectinload
 
 from app.api.deps import enforce_rate_limit, get_current_user
@@ -23,8 +23,8 @@ router = APIRouter(prefix="/qa", tags=["qa"])
 
 class QAGenerateRequest(BaseModel):
     document_ids: list[str] = Field(default_factory=list, max_length=50)
-    style: str = Field(default="detailed", max_length=32)
-    max_items: int = Field(default=40, ge=1, le=100)
+    style: Literal["detailed", "short", "flashcards"] = "detailed"
+    max_items: int = Field(default=40, ge=1, le=50)
 
 
 class QAItemUpdate(BaseModel):
@@ -93,8 +93,21 @@ def _load_chunks(db: Session, user: User, document_ids: list[str]) -> tuple[list
             detail="No ready PDFs found for this selection. Upload and index a PDF first.",
         )
     doc_map = {doc.id: doc for doc in docs}
+    max_total_chunks = 500
+    per_doc = max(10, max_total_chunks // max(1, len(doc_map)))
+    ranked = (
+        select(
+            DocumentChunk.id.label("cid"),
+            func.row_number()
+            .over(partition_by=DocumentChunk.document_id, order_by=DocumentChunk.chunk_index.asc())
+            .label("rn"),
+        )
+        .where(DocumentChunk.document_id.in_(doc_map.keys()))
+        .subquery()
+    )
     rows = db.execute(
         select(DocumentChunk)
+        .join(ranked, ranked.c.cid == DocumentChunk.id)
         .options(
             load_only(
                 DocumentChunk.id,
@@ -105,8 +118,9 @@ def _load_chunks(db: Session, user: User, document_ids: list[str]) -> tuple[list
                 DocumentChunk.content,
             )
         )
-        .where(DocumentChunk.document_id.in_(doc_map.keys()))
+        .where(ranked.c.rn <= per_doc)
         .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
+        .limit(max_total_chunks)
     ).scalars().all()
     chunks: list[SourceChunk] = []
     for row in rows:
@@ -266,20 +280,27 @@ def create_quiz_from_qa_bank(
                 "topic": item.section_title or item.document_name or "General",
             }
         )
+    source_doc_ids = list(bank.document_ids or [])
+    title_by_id: dict[str, str] = {}
+    if source_doc_ids:
+        for doc_row in db.execute(
+            select(Document.id, Document.title, Document.original_name).where(
+                Document.id.in_(source_doc_ids),
+                accessible_documents_clause(user.id),
+            )
+        ).all():
+            title_by_id[doc_row.id] = (doc_row.title or doc_row.original_name or "Document").strip()
     config = {
         "question_count": len(questions),
         "difficulty": "medium",
         "question_type": "short_answer",
         "include_timer": False,
         "source_scope": "all_pdfs",
-        "selected_pdf_ids": list(bank.document_ids or []),
+        "selected_pdf_ids": source_doc_ids,
         "collection_id": None,
         "source_documents": [
-            {"id": doc_id, "title": title}
-            for doc_id, title in zip(
-                list(bank.document_ids or []),
-                [bank.scope_label or bank.title] * len(bank.document_ids or []),
-            )
+            {"id": doc_id, "title": title_by_id.get(doc_id) or bank.scope_label or bank.title}
+            for doc_id in source_doc_ids
         ],
     }
     enforce_daily_limit(db, user, "quiz")
@@ -369,7 +390,10 @@ def export_qa_bank(
         return Response(
             content="\n".join(lines),
             media_type="text/markdown; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{safe_name}.md"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_name}.md"',
+                "Cache-Control": "no-store",
+            },
         )
 
     import io
@@ -395,5 +419,8 @@ def export_qa_bank(
     return Response(
         content=buffer.getvalue(),
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{safe_name}.pdf"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}.pdf"',
+            "Cache-Control": "no-store",
+        },
     )

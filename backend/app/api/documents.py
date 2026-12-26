@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
+import hmac
 import re
 import tempfile
+import threading
 import time
 import zipfile
 from collections.abc import Iterator
@@ -21,10 +22,11 @@ from sqlalchemy.orm import Session
 from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.config import get_settings
 from app.core.db import SessionLocal, get_db
+from app.core.security import ACCESS_COOKIE, decode_access_token, hash_token
 from app.core.sql_utils import json_array_contains, like_pattern
 from app.core.sse import SSE_HEADERS, sse_comment, sse_line
 from app.core.storage import get_storage
-from app.models import Collection, Document, User, Workspace, WorkspaceMember, utcnow
+from app.models import ApiKey, Collection, Document, IngestionJob, User, UserSession, Workspace, WorkspaceMember, utcnow
 from app.schemas import (
     DocumentBulkRequest,
     DocumentUpdateRequest,
@@ -36,7 +38,7 @@ from app.serializers import PROCESSING_STATUSES, document_out, storage_used_byte
 from app.services.access import accessible_documents_clause
 from app.services.ingestion import PROCESSING_STATUSES as INGEST_PROCESSING
 from app.services.ingestion import ingestion_manager
-from app.services.limits import increment_usage, resolve_user_limits, serialize_sqlite_uploads
+from app.services.limits import _sqlite_upload_lock, increment_usage, resolve_user_limits, serialize_sqlite_uploads
 from app.services.parsers import (
     ALLOWED_CONTENT_TYPES,
     MIME_BY_EXTENSION,
@@ -49,6 +51,98 @@ from app.services.pdf_parser import PdfError
 from app.services.url_safety import pin_public_url
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+
+MAX_BULK_ZIP_BYTES = 500 * 1024 * 1024
+MAX_SSE_STREAMS_PER_USER = 5
+_UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
+_sse_lock = threading.Lock()
+_sse_active_streams: dict[str, int] = {}
+
+
+def _read_upload_bounded(upload: UploadFile, max_bytes: int, *, precheck_ext: str, precheck_content_type: str) -> tuple[bytes, str | None, str | None]:
+    """Stream upload in chunks up to max_bytes + 1, rejecting invalid types before reading large bodies."""
+    first = upload.file.read(1)
+    if not first:
+        return b"", "EMPTY_FILE", "This file is empty."
+    if precheck_ext not in SUPPORTED_EXTENSIONS:
+        return (
+            b"",
+            "INVALID_TYPE",
+            "Unsupported file type. Upload PDF, DOCX, PPTX, TXT, MD, CSV, or XLSX files.",
+        )
+    if precheck_content_type not in ALLOWED_CONTENT_TYPES:
+        return b"", "INVALID_TYPE", "Unsupported file type."
+    parts: list[bytes] = [first]
+    total = len(first)
+    while True:
+        chunk = upload.file.read(min(_UPLOAD_READ_CHUNK_BYTES, max_bytes + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return b"", "FILE_TOO_LARGE", None
+        parts.append(chunk)
+    return b"".join(parts), None, None
+
+
+def _cancel_active_jobs(db: Session, doc_ids: list[str]) -> None:
+    if not doc_ids:
+        return
+    now = utcnow()
+    db.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.document_id.in_(doc_ids),
+            IngestionJob.status.in_(("queued", "running")),
+        )
+        .values(
+            status="canceled",
+            stage="canceled",
+            finished_at=now,
+            error_log="Document deleted",
+        )
+    )
+
+
+def _prepare_delete_documents(db: Session, user_id: str, docs: list[Document]) -> None:
+    """Cancel active jobs and promote prior versions (keeping version chains intact) before deletion."""
+    if not docs:
+        return
+    deleting_ids = {d.id for d in docs}
+    _cancel_active_jobs(db, list(deleting_ids))
+
+    roots: set[str] = set()
+    for doc in docs:
+        roots.add(doc.parent_document_id or doc.id)
+
+    for root_id in roots:
+        survivors = list(
+            db.scalars(
+                select(Document)
+                .where(
+                    Document.user_id == user_id,
+                    Document.id.notin_(deleting_ids),
+                    or_(Document.id == root_id, Document.parent_document_id == root_id),
+                )
+                .order_by(Document.version.asc(), Document.created_at.asc(), Document.id.asc())
+            ).all()
+        )
+        if not survivors:
+            continue
+        if root_id in deleting_ids:
+            new_root = survivors[0]
+            new_root.parent_document_id = None
+            for sibling in survivors[1:]:
+                sibling.parent_document_id = new_root.id
+        if not any(s.is_latest for s in survivors):
+            preferred = [s for s in survivors if not s.requires_password]
+            pool = preferred if preferred else survivors
+            winner = max(pool, key=lambda s: (int(s.version or 1), s.created_at, s.id))
+            winner.is_latest = True
+            for other in survivors:
+                if other.id != winner.id and other.is_latest:
+                    other.is_latest = False
+    db.flush()
 
 
 def _safe_filename(raw: str | None) -> str:
@@ -163,8 +257,14 @@ def upload_documents(
             "error": None,
             "error_code": None,
         }
+        content_type = (upload.content_type or "").split(";")[0].strip().lower()
         try:
-            data = upload.file.read(max_bytes + 1)
+            data, read_err_code, read_err_msg = _read_upload_bounded(
+                upload,
+                max_bytes,
+                precheck_ext=ext,
+                precheck_content_type=content_type,
+            )
         finally:
             try:
                 upload.file.close()
@@ -176,21 +276,11 @@ def upload_documents(
             item["error_code"] = code
             items.append(item)
 
-        if not data:
-            fail("EMPTY_FILE", "This file is empty.")
-            continue
-        if len(data) > max_bytes:
+        if read_err_code == "FILE_TOO_LARGE":
             fail("FILE_TOO_LARGE", f"“{filename}” is larger than the {limit_mb} MB per-file limit.")
             continue
-        content_type = (upload.content_type or "").split(";")[0].strip().lower()
-        if ext not in SUPPORTED_EXTENSIONS:
-            fail(
-                "INVALID_TYPE",
-                "Unsupported file type. Upload PDF, DOCX, PPTX, TXT, MD, CSV, or XLSX files.",
-            )
-            continue
-        if content_type not in ALLOWED_CONTENT_TYPES:
-            fail("INVALID_TYPE", "Unsupported file type.")
+        if read_err_code is not None:
+            fail(read_err_code, read_err_msg or "Invalid file.")
             continue
         try:
             validate_magic(ext, data)
@@ -266,6 +356,8 @@ def upload_documents(
                 doc.progress_pct = 0
                 doc.stage_message = "Password required"
                 doc.error_message = "This PDF is password-protected. Enter the password to unlock it."
+                if parent_root_id:
+                    doc.is_latest = False
                 increment_usage(db, user.id, uploads=1)
                 db.commit()
                 db.refresh(doc)
@@ -283,6 +375,7 @@ def upload_documents(
                     )
                     .values(is_latest=False)
                 )
+            increment_usage(db, user.id, uploads=1)
             db.commit()
         except IntegrityError:
             db.rollback()
@@ -311,8 +404,6 @@ def upload_documents(
             fail("STORAGE_ERROR", "Could not save this file. Please try again.")
             continue
 
-        increment_usage(db, user.id, uploads=1)
-        db.commit()
         ingestion_manager.enqueue(doc.id)
         db.expire_all()
         fresh = db.get(Document, doc.id)
@@ -332,27 +423,38 @@ def _store_admin_or_user_document(
     filename: str,
     data: bytes,
     collection_id: str | None = None,
+    title: str | None = None,
+    page_count: int = 0,
+    requires_password: bool = False,
 ) -> Document:
-    """Create a document row + stored file and enqueue ingestion (caller handles validation)."""
+    """Create a document row + stored file and increment usage atomically."""
     storage = get_storage()
     ext = extension_of(filename) or ".pdf"
     sha = hashlib.sha256(data).hexdigest()
     doc = Document(
         user_id=user.id,
         collection_id=collection_id,
-        title=_title_from_filename(filename),
+        title=(title or _title_from_filename(filename))[:300],
         original_name=filename,
         storage_key="pending",
         sha256_hash=sha,
         size_bytes=len(data),
+        page_count=page_count or None,
         tags=[],
     )
+    if requires_password:
+        doc.requires_password = True
+        doc.status = "failed"
+        doc.progress_pct = 0
+        doc.stage_message = "Password required"
+        doc.error_message = "This PDF is password-protected. Enter the password to unlock it."
     db.add(doc)
     db.flush()
     key = f"{user.id}/{doc.id}{ext}"
     doc.storage_key = key
     try:
         storage.save(key, data)
+        increment_usage(db, user.id, uploads=1)
         db.commit()
     except Exception:
         db.rollback()
@@ -366,7 +468,6 @@ def _store_admin_or_user_document(
 
 
 @router.post("/import-url", status_code=status.HTTP_201_CREATED)
-@serialize_sqlite_uploads
 def import_document_from_url(
     payload: ImportUrlRequest,
     request: Request,
@@ -384,17 +485,22 @@ def import_document_from_url(
             raise HTTPException(status_code=404, detail="Collection not found.")
     current_url = payload.url.strip()
     max_bytes = min(settings.url_import_max_bytes, limits["max_file_mb"] * 1024 * 1024)
+    hop_timeout = float(settings.url_import_timeout_s)
+    deadline = time.monotonic() + max(5.0, hop_timeout * 2)
     data = b""
     final_url = current_url
     content_type = ""
     disposition_name: str | None = None
     for _hop in range(4):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise HTTPException(status_code=408, detail="Timed out while downloading the URL.")
         try:
             target_url, pin_headers, extensions = pin_public_url(current_url)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         try:
-            with httpx.Client(timeout=float(settings.url_import_timeout_s), follow_redirects=False) as client:
+            with httpx.Client(timeout=min(hop_timeout, remaining), follow_redirects=False) as client:
                 with client.stream(
                     "GET",
                     target_url,
@@ -420,6 +526,8 @@ def import_document_from_url(
                     parts: list[bytes] = []
                     total = 0
                     for chunk in response.iter_bytes():
+                        if time.monotonic() > deadline:
+                            raise HTTPException(status_code=408, detail="Timed out while downloading the URL.")
                         total += len(chunk)
                         if total > max_bytes:
                             raise HTTPException(
@@ -450,8 +558,10 @@ def import_document_from_url(
             ext = ".pdf"
             filename = f"{filename}.pdf"
         else:
-            ext = ".txt"
-            filename = f"{filename}.txt"
+            raise HTTPException(
+                status_code=400,
+                detail="Unsupported file type. Import PDF, DOCX, PPTX, TXT, MD, CSV, or XLSX files.",
+            )
     if not data:
         raise HTTPException(status_code=400, detail="The URL returned an empty file.")
     try:
@@ -469,64 +579,77 @@ def import_document_from_url(
     if page_count == 0 and not requires_password:
         raise HTTPException(status_code=400, detail="The remote document has no readable pages.")
     sha = hashlib.sha256(data).hexdigest()
-    existing = db.scalar(select(Document).where(Document.user_id == user.id, Document.sha256_hash == sha))
-    if existing is not None:
-        resp: dict[str, Any] = {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
-        if existing.requires_password:
-            resp["requires_password"] = True
-            resp["error_code"] = "PASSWORD_REQUIRED"
-        return resp
-    db.execute(select(User.id).where(User.id == user.id).with_for_update())
-    if storage_used_bytes(db, user.id) + len(data) > limits["storage_quota_bytes"]:
-        raise HTTPException(status_code=400, detail="Importing this file would exceed your storage quota.")
-    try:
-        doc = _store_admin_or_user_document(
-            db, user, filename=filename, data=data, collection_id=target_collection
-        )
-    except IntegrityError:
-        db.rollback()
+    meta_title = str(meta.get("title") or "").strip() or None
+
+    def _persist_imported() -> dict[str, Any]:
         existing = db.scalar(select(Document).where(Document.user_id == user.id, Document.sha256_hash == sha))
         if existing is not None:
-            resp = {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
+            resp: dict[str, Any] = {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
             if existing.requires_password:
                 resp["requires_password"] = True
                 resp["error_code"] = "PASSWORD_REQUIRED"
             return resp
-        raise HTTPException(status_code=500, detail="Could not save the imported document.")
-    if meta.get("title"):
-        doc.title = str(meta["title"])[:300]
-    if page_count:
-        doc.page_count = page_count
-    if requires_password:
-        doc.requires_password = True
-        doc.status = "failed"
-        doc.progress_pct = 0
-        doc.stage_message = "Password required"
-        doc.error_message = "This PDF is password-protected. Enter the password to unlock it."
-        increment_usage(db, user.id, uploads=1)
-        db.commit()
-        db.refresh(doc)
-        return {
-            "document": _serialize(db, doc),
-            "duplicate": False,
-            "source_url": final_url,
-            "requires_password": True,
-            "error_code": "PASSWORD_REQUIRED",
-        }
-    increment_usage(db, user.id, uploads=1)
-    db.commit()
-    ingestion_manager.enqueue(doc.id)
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        if storage_used_bytes(db, user.id) + len(data) > limits["storage_quota_bytes"]:
+            raise HTTPException(status_code=400, detail="Importing this file would exceed your storage quota.")
+        try:
+            doc = _store_admin_or_user_document(
+                db,
+                user,
+                filename=filename,
+                data=data,
+                collection_id=target_collection,
+                title=meta_title,
+                page_count=page_count,
+                requires_password=requires_password,
+            )
+        except IntegrityError:
+            db.rollback()
+            existing = db.scalar(select(Document).where(Document.user_id == user.id, Document.sha256_hash == sha))
+            if existing is not None:
+                resp = {"document": _serialize(db, existing), "duplicate": True, "source_url": final_url}
+                if existing.requires_password:
+                    resp["requires_password"] = True
+                    resp["error_code"] = "PASSWORD_REQUIRED"
+                return resp
+            raise HTTPException(status_code=500, detail="Could not save the imported document.")
+        if requires_password:
+            return {
+                "document": _serialize(db, doc),
+                "duplicate": False,
+                "source_url": final_url,
+                "requires_password": True,
+                "error_code": "PASSWORD_REQUIRED",
+            }
+        return {"doc_id": doc.id}
+
+    if db.get_bind().dialect.name == "sqlite":
+        with _sqlite_upload_lock:
+            outcome = _persist_imported()
+    else:
+        outcome = _persist_imported()
+    if "document" in outcome:
+        return outcome
+    doc_id = outcome["doc_id"]
+    ingestion_manager.enqueue(doc_id)
     db.expire_all()
-    fresh = db.get(Document, doc.id) or doc
+    fresh = db.get(Document, doc_id)
+    if fresh is None:
+        raise HTTPException(status_code=500, detail="Could not load the imported document.")
     return {"document": _serialize(db, fresh), "duplicate": False, "source_url": final_url}
 
 
 @router.post("/bulk")
 def bulk_documents(
     payload: DocumentBulkRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "docs:bulk", 60, 3600, suffix=user.id)
+    action = payload.action
+    if action == "reindex":
+        enforce_rate_limit(request, "docs:bulk-reindex", 10, 3600, suffix=user.id)
     ids = list(dict.fromkeys(payload.document_ids))
     docs = list(
         db.scalars(
@@ -535,7 +658,6 @@ def bulk_documents(
     )
     if not docs:
         raise HTTPException(status_code=404, detail="No matching documents found.")
-    action = payload.action
     if action == "move":
         collection_id = (payload.collection_id or "").strip() or None
         if collection_id:
@@ -575,12 +697,49 @@ def bulk_documents(
             if not exists:
                 skipped += 1
                 continue
-            ingestion_manager.enqueue(doc.id)
+            prev_status = doc.status
+            prev_stage = doc.stage_message
+            claimed = db.execute(
+                update(Document)
+                .where(
+                    Document.id == doc.id,
+                    Document.user_id == user.id,
+                    Document.status.notin_(INGEST_PROCESSING),
+                    Document.requires_password.is_(False),
+                )
+                .values(status="queued", progress_pct=0, stage_message="Queued for indexing", error_message=None)
+            )
+            if claimed.rowcount != 1:
+                db.rollback()
+                skipped += 1
+                continue
+            db.commit()
+            try:
+                job_id = ingestion_manager.enqueue(doc.id)
+            except Exception:
+                db.execute(
+                    update(Document)
+                    .where(Document.id == doc.id, Document.user_id == user.id)
+                    .values(status=prev_status, stage_message=prev_stage)
+                )
+                db.commit()
+                skipped += 1
+                continue
+            if job_id is None:
+                db.execute(
+                    update(Document)
+                    .where(Document.id == doc.id, Document.user_id == user.id)
+                    .values(status=prev_status, stage_message=prev_stage)
+                )
+                db.commit()
+                skipped += 1
+                continue
             queued += 1
         return {"ok": True, "action": action, "queued": queued, "skipped": skipped}
     # delete
     keys = [doc.storage_key for doc in docs]
     deleted = len(docs)
+    _prepare_delete_documents(db, user.id, docs)
     db.execute(
         sa_delete(Document).where(
             Document.user_id == user.id, Document.id.in_([doc.id for doc in docs])
@@ -599,36 +758,67 @@ def bulk_documents(
 @router.post("/bulk-zip")
 def bulk_download_zip(
     payload: DocumentZipRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
+    enforce_rate_limit(request, "docs:bulk-zip", 15, 3600, suffix=user.id)
     ids = list(dict.fromkeys(payload.document_ids))
     docs = list(
         db.scalars(select(Document).where(Document.user_id == user.id, Document.id.in_(ids))).all()
     )
     if not docs:
         raise HTTPException(status_code=404, detail="No matching documents found.")
+    estimated_total = sum(max(0, int(d.size_bytes or 0)) for d in docs)
+    if estimated_total > MAX_BULK_ZIP_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Selected documents exceed the {MAX_BULK_ZIP_BYTES // (1024 * 1024)} MB bulk download limit.",
+        )
     storage = get_storage()
     archive_file = tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024)
     used_names: set[str] = set()
     included = 0
-    with zipfile.ZipFile(archive_file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for doc in docs:
-            try:
-                raw = storage.read(doc.storage_key)
-            except Exception:
-                continue
-            name = doc.original_name or f"{doc.id}.pdf"
-            if name in used_names:
-                stem, dot, ext = name.rpartition(".")
-                name = f"{stem or name}-{doc.id[:8]}{dot}{ext}" if dot else f"{name}-{doc.id[:8]}"
-            used_names.add(name)
-            archive.writestr(name, raw)
-            included += 1
-    if included == 0:
+    total_written = 0
+    try:
+        with zipfile.ZipFile(archive_file, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for doc in docs:
+                try:
+                    handle = storage.open(doc.storage_key)
+                except Exception:
+                    continue
+                try:
+                    raw_name = _safe_filename(doc.original_name or f"{doc.id}.pdf")
+                    name = raw_name
+                    if name in used_names:
+                        stem, dot, ext = name.rpartition(".")
+                        name = f"{stem or name}-{doc.id[:8]}{dot}{ext}" if dot else f"{name}-{doc.id[:8]}"
+                    used_names.add(name)
+                    with archive.open(name, "w") as entry:
+                        while True:
+                            chunk = handle.read(_UPLOAD_READ_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            total_written += len(chunk)
+                            if total_written > MAX_BULK_ZIP_BYTES:
+                                raise HTTPException(
+                                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                                    detail=f"Selected documents exceed the {MAX_BULK_ZIP_BYTES // (1024 * 1024)} MB bulk download limit.",
+                                )
+                            entry.write(chunk)
+                    included += 1
+                finally:
+                    try:
+                        handle.close()
+                    except Exception:
+                        pass
+        if included == 0:
+            archive_file.close()
+            raise HTTPException(status_code=404, detail="The stored files could not be found.")
+        archive_file.seek(0)
+    except Exception:
         archive_file.close()
-        raise HTTPException(status_code=404, detail="The stored files could not be found.")
-    archive_file.seek(0)
+        raise
 
     def iter_archive() -> Iterator[bytes]:
         try:
@@ -750,41 +940,117 @@ def _document_event_payload(user_id: str, doc_id: str) -> dict[str, Any] | None:
         )
         if doc is None:
             return None
-        return document_out(doc)
+        collection_name: str | None = None
+        if doc.collection_id and doc.user_id == user_id:
+            col = db.get(Collection, doc.collection_id)
+            if col is not None and col.user_id == user_id:
+                collection_name = col.name
+        return document_out(doc, collection_name=collection_name)
+    finally:
+        db.close()
+
+
+def _stream_auth_valid(access_token: str | None, api_key_raw: str | None, user_id: str) -> bool:
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        user = db.get(User, user_id)
+        if user is None or (user.status or "active") != "active":
+            return False
+        if access_token:
+            payload = decode_access_token(access_token)
+            if not payload or payload.get("sub") != user_id:
+                return False
+            session = db.get(UserSession, payload["sid"])
+            if (
+                session is None
+                or session.user_id != user_id
+                or session.revoked_at is not None
+                or session.expires_at <= now
+            ):
+                return False
+            return True
+        if api_key_raw and api_key_raw.startswith("pfc_"):
+            parts = api_key_raw.split("_")
+            prefix = "_".join(parts[:2]) if len(parts) >= 3 else api_key_raw
+            key = db.scalar(select(ApiKey).where(ApiKey.prefix == prefix))
+            if (
+                key is None
+                or key.user_id != user_id
+                or key.revoked_at is not None
+                or (key.expires_at is not None and key.expires_at <= now)
+            ):
+                return False
+            return hmac.compare_digest(key.key_hash, hash_token(api_key_raw))
+        return False
     finally:
         db.close()
 
 
 @router.get("/events")
-async def document_events(user: User = Depends(get_current_user)) -> StreamingResponse:
+async def document_events(request: Request, user: User = Depends(get_current_user)) -> StreamingResponse:
     """Server-Sent Events stream of document status changes for the signed-in user."""
+    with _sse_lock:
+        current_streams = _sse_active_streams.get(user.id, 0)
+        if current_streams >= MAX_SSE_STREAMS_PER_USER:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many active event streams for this account.",
+            )
+        _sse_active_streams[user.id] = current_streams + 1
+
+    access_token = request.cookies.get(ACCESS_COOKIE)
+    auth_header = request.headers.get("authorization", "")
+    api_key_raw = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else None
 
     async def event_stream() -> Any:
-        started = time.monotonic()
-        last = await asyncio.to_thread(_events_snapshot, user.id)
-        yield sse_line("ready", {"ok": True})
-        last_beat = time.monotonic()
-        while time.monotonic() - started < 1800:
-            await asyncio.sleep(0.6)
-            current = await asyncio.to_thread(_events_snapshot, user.id)
-            now = time.monotonic()
-            changed = False
-            for doc_id, state in current.items():
-                if last.get(doc_id) == state:
-                    continue
-                changed = True
-                payload = await asyncio.to_thread(_document_event_payload, user.id, doc_id)
-                if payload is not None:
-                    yield sse_line("document", payload)
-            for doc_id in [k for k in last if k not in current]:
-                changed = True
-                yield sse_line("document_deleted", {"id": doc_id})
-            last = current
-            if changed:
-                last_beat = now
-            elif now - last_beat >= 12:
-                yield sse_comment("keepalive")
-                last_beat = now
+        try:
+            started = time.monotonic()
+            last = await asyncio.to_thread(_events_snapshot, user.id)
+            yield sse_line("ready", {"ok": True})
+            last_beat = time.monotonic()
+            last_auth_check = time.monotonic()
+            while time.monotonic() - started < 1800:
+                if await request.is_disconnected():
+                    break
+                has_active = any(state[0] in PROCESSING_STATUSES for state in last.values())
+                await asyncio.sleep(1.0 if has_active else 3.0)
+                if await request.is_disconnected():
+                    break
+                now = time.monotonic()
+                if now - last_auth_check >= 5.0:
+                    still_valid = await asyncio.to_thread(
+                        _stream_auth_valid, access_token, api_key_raw, user.id
+                    )
+                    if not still_valid:
+                        yield sse_line("auth_revoked", {"ok": False})
+                        break
+                    last_auth_check = now
+                current = await asyncio.to_thread(_events_snapshot, user.id)
+                changed = False
+                for doc_id, state in current.items():
+                    if last.get(doc_id) == state:
+                        continue
+                    changed = True
+                    payload = await asyncio.to_thread(_document_event_payload, user.id, doc_id)
+                    if payload is not None:
+                        yield sse_line("document", payload)
+                for doc_id in [k for k in last if k not in current]:
+                    changed = True
+                    yield sse_line("document_deleted", {"id": doc_id})
+                last = current
+                if changed:
+                    last_beat = now
+                elif now - last_beat >= 12:
+                    yield sse_comment("keepalive")
+                    last_beat = now
+        finally:
+            with _sse_lock:
+                remaining = _sse_active_streams.get(user.id, 1) - 1
+                if remaining <= 0:
+                    _sse_active_streams.pop(user.id, None)
+                else:
+                    _sse_active_streams[user.id] = remaining
 
     return StreamingResponse(
         event_stream(),
@@ -890,8 +1156,41 @@ def unlock_document(
         raise HTTPException(status_code=409, detail="This PDF is already being indexed.")
     if not doc.requires_password:
         raise HTTPException(status_code=400, detail="This PDF isn't locked and doesn't need a password.")
-    # Wait for the attempt so a wrong password is reported immediately (not via polling).
-    ingestion_manager.enqueue(doc.id, password=payload.password, wait=True)
+    prev_status = doc.status
+    prev_stage = doc.stage_message
+    claimed = db.execute(
+        update(Document)
+        .where(
+            Document.id == doc.id,
+            Document.user_id == user.id,
+            Document.status.notin_(PROCESSING_STATUSES),
+            Document.requires_password.is_(True),
+        )
+        .values(status="queued", progress_pct=0, stage_message="Queued for unlocking", error_message=None)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This PDF is already being unlocked or indexed.")
+    db.commit()
+    try:
+        # Wait for the attempt so a wrong password is reported immediately (not via polling).
+        job_id = ingestion_manager.enqueue(doc.id, password=payload.password, wait=True)
+    except Exception:
+        db.execute(
+            update(Document)
+            .where(Document.id == doc.id, Document.user_id == user.id)
+            .values(status=prev_status, stage_message=prev_stage, requires_password=True)
+        )
+        db.commit()
+        raise
+    if job_id is None:
+        db.execute(
+            update(Document)
+            .where(Document.id == doc.id, Document.user_id == user.id)
+            .values(status=prev_status, stage_message=prev_stage, requires_password=True)
+        )
+        db.commit()
+        raise HTTPException(status_code=404, detail="Document not found.")
     db.expire_all()
     fresh = db.get(Document, doc.id)
     if fresh is None:
@@ -900,6 +1199,20 @@ def unlock_document(
         message = fresh.error_message or "That password didn't unlock the PDF. Please try again."
         if "password" in message.lower():
             raise HTTPException(status_code=400, detail="That password didn't unlock the PDF. Please try again.")
+    elif not fresh.requires_password and fresh.status != "failed" and fresh.parent_document_id and not fresh.is_latest:
+        root_id = fresh.parent_document_id
+        db.execute(
+            update(Document)
+            .where(
+                Document.user_id == user.id,
+                Document.id != fresh.id,
+                or_(Document.id == root_id, Document.parent_document_id == root_id),
+            )
+            .values(is_latest=False)
+        )
+        fresh.is_latest = True
+        db.commit()
+        db.refresh(fresh)
     return {"document": _serialize(db, fresh)}
 
 
@@ -922,7 +1235,40 @@ def reindex_document(
         exists = False
     if not exists:
         raise HTTPException(status_code=409, detail="The stored PDF file is missing. Upload the PDF again.")
-    ingestion_manager.enqueue(doc.id)
+    prev_status = doc.status
+    prev_stage = doc.stage_message
+    claimed = db.execute(
+        update(Document)
+        .where(
+            Document.id == doc.id,
+            Document.user_id == user.id,
+            Document.status.notin_(PROCESSING_STATUSES),
+            Document.requires_password.is_(False),
+        )
+        .values(status="queued", progress_pct=0, stage_message="Queued for indexing", error_message=None)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This PDF is already being indexed.")
+    db.commit()
+    try:
+        job_id = ingestion_manager.enqueue(doc.id)
+    except Exception:
+        db.execute(
+            update(Document)
+            .where(Document.id == doc.id, Document.user_id == user.id)
+            .values(status=prev_status, stage_message=prev_stage)
+        )
+        db.commit()
+        raise
+    if job_id is None:
+        db.execute(
+            update(Document)
+            .where(Document.id == doc.id, Document.user_id == user.id)
+            .values(status=prev_status, stage_message=prev_stage)
+        )
+        db.commit()
+        raise HTTPException(status_code=404, detail="Document not found.")
     db.expire_all()
     fresh = db.get(Document, doc.id) or doc
     return {"document": _serialize(db, fresh)}
@@ -934,6 +1280,7 @@ def delete_document(
 ) -> dict[str, Any]:
     doc = _get_doc(db, user.id, document_id)
     storage_key = doc.storage_key
+    _prepare_delete_documents(db, user.id, [doc])
     db.delete(doc)
     db.commit()
     try:

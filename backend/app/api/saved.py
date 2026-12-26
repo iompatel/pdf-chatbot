@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import Text, cast, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -28,6 +30,25 @@ def _get_note(db: Session, user_id: str, note_id: str) -> SavedNote:
 
 def _available_docs(db: Session, user_id: str) -> set[str]:
     return set(db.scalars(select(Document.id).where(accessible_documents_clause(user_id))).all())
+
+
+_MAX_CITATIONS_BYTES = 262_144
+
+
+def _validate_citations(citations: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not citations:
+        return []
+    if len(citations) > 100:
+        raise HTTPException(status_code=422, detail="A saved note can contain at most 100 citations.")
+    if not all(isinstance(entry, dict) for entry in citations):
+        raise HTTPException(status_code=422, detail="Each citation must be an object.")
+    try:
+        encoded = json.dumps(citations, allow_nan=False)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid citations payload.")
+    if len(encoded.encode("utf-8")) > _MAX_CITATIONS_BYTES:
+        raise HTTPException(status_code=422, detail="Citations payload is too large.")
+    return citations
 
 
 def _note_tags(tags: list[str]) -> list[str]:
@@ -56,7 +77,7 @@ def list_saved(
 ) -> dict[str, Any]:
     all_tags: list[str] = []
     seen_tags: set[str] = set()
-    tag_rows = db.scalars(select(SavedNote.tags).where(SavedNote.user_id == user.id)).all()
+    tag_rows = db.scalars(select(SavedNote.tags).where(SavedNote.user_id == user.id).limit(1000)).all()
     for row_tags in tag_rows:
         for t in row_tags or []:
             if t.lower() not in seen_tags:
@@ -150,12 +171,22 @@ def create_saved(
             conversation_id=None,
             title=title[:240],
             content=content,
-            citations_json=payload.citations or [],
+            citations_json=_validate_citations(payload.citations),
             tags=_note_tags(payload.tags),
             folder=(payload.folder or "").strip() or None,
         )
     db.add(note)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        if payload.message_id:
+            existing = db.scalar(
+                select(SavedNote).where(SavedNote.user_id == user.id, SavedNote.message_id == payload.message_id)
+            )
+            if existing is not None:
+                return {"note": saved_out(existing, available_doc_ids=available), "duplicate": True}
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This answer is already saved.")
     db.refresh(note)
     return {"note": saved_out(note, available_doc_ids=available), "duplicate": False}
 
@@ -180,7 +211,7 @@ def update_saved(
             raise HTTPException(status_code=422, detail="Note content cannot be empty.")
         note.content = content
     if "citations" in fields and payload.citations is not None:
-        note.citations_json = payload.citations
+        note.citations_json = _validate_citations(payload.citations)
     if "folder" in fields:
         note.folder = (payload.folder or "").strip()[:120] or None
     note.updated_at = utcnow()
@@ -209,7 +240,28 @@ def export_saved_note(
     note = _get_note(db, user.id, note_id)
     safe = "".join(ch if ch.isalnum() or ch in "-_ " else "" for ch in (note.title or "note")).strip().replace(" ", "-").lower()[:48] or "note"
     if format == "pdf":
-        return Response(content=note_to_pdf(note), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{safe}.pdf"'})
+        return Response(
+            content=note_to_pdf(note),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe}.pdf"',
+                "Cache-Control": "no-store",
+            },
+        )
     if format == "anki":
-        return Response(content=note_to_anki_csv(note), media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{safe}-anki.csv"'})
-    return Response(content=note_to_markdown(note), media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{safe}.md"'})
+        return Response(
+            content=note_to_anki_csv(note),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe}-anki.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
+    return Response(
+        content=note_to_markdown(note),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe}.md"',
+            "Cache-Control": "no-store",
+        },
+    )
