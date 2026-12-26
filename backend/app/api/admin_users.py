@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import secrets
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -24,6 +25,9 @@ from app.api.deps import (
     ensure_can_manage_user,
     ensure_super_admin_for_role_change,
     get_current_user,
+    has_enabled_mfa,
+    is_mfa_enforced_for,
+    manageable_owner_clause,
     require_admin,
     require_moderator,
     require_super_admin,
@@ -40,6 +44,7 @@ from app.core.security import (
 from app.core.storage import get_storage
 from app.models import (
     ADMIN_ROLES,
+    ApiKey,
     AuditLog,
     Collection,
     Conversation,
@@ -63,10 +68,13 @@ from app.schemas import (
 )
 from app.serializers import admin_user_out, iso, storage_used_bytes, user_out
 from app.services.audit import audit_out, record_audit
+from app.services.email import send_password_reset_email
 from app.services.export import sanitize_csv_cell
 from app.services.limits import get_plan
+from app.services.runtime_config import get_setting
 from app.core.sql_utils import like_pattern
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 _RESET_TOKEN_TTL_MINUTES = 30
@@ -104,14 +112,32 @@ def _user_snapshot(user: User) -> dict[str, Any]:
     }
 
 
-def _revoke_user_sessions(db: Session, user_id: str, now: datetime, *, session_id: str | None = None) -> int:
+def _revoke_user_sessions(
+    db: Session,
+    user_id: str,
+    now: datetime,
+    *,
+    session_id: str | None = None,
+    exclude_session_id: str | None = None,
+) -> int:
     stmt = update(UserSession).where(
         UserSession.user_id == user_id,
         UserSession.revoked_at.is_(None),
     )
     if session_id is not None:
         stmt = stmt.where(UserSession.id == session_id)
+    if exclude_session_id is not None:
+        stmt = stmt.where(UserSession.id != exclude_session_id)
     result = db.execute(stmt.values(revoked_at=now))
+    return int(result.rowcount or 0)
+
+
+def _revoke_user_api_keys(db: Session, user_id: str, now: datetime) -> int:
+    result = db.execute(
+        update(ApiKey)
+        .where(ApiKey.user_id == user_id, ApiKey.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
     return int(result.rowcount or 0)
 
 
@@ -243,6 +269,9 @@ def list_admin_users(
         storage_min_pct=storage_min_pct,
         storage_max_pct=storage_max_pct,
     )
+    visibility = manageable_owner_clause(actor, User.id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
     rows = db.execute(
         stmt.order_by(*_order_for_users(sort, used_expr)).limit(limit).offset(offset)
@@ -253,6 +282,7 @@ def list_admin_users(
 
 @router.get("/users/export")
 def export_admin_users(
+    request: Request,
     format: Literal["csv", "json"] = Query(default="csv"),
     search: str | None = Query(default=None, max_length=200),
     role: str | None = Query(default=None),
@@ -266,6 +296,7 @@ def export_admin_users(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> Response:
+    enforce_rate_limit(request, "admin:users:export", 20, 3600, suffix=actor.id)
     stmt, used_expr = _users_stmt(
         search=search,
         role=role,
@@ -277,6 +308,9 @@ def export_admin_users(
         storage_min_pct=storage_min_pct,
         storage_max_pct=storage_max_pct,
     )
+    visibility = manageable_owner_clause(actor, User.id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     rows = db.execute(stmt.order_by(*_order_for_users("created_desc", used_expr)).limit(10000)).all()
     items: list[dict[str, Any]] = []
     for user, used, docs in rows:
@@ -302,7 +336,10 @@ def export_admin_users(
     if format == "json":
         return JSONResponse(
             content={"exported_at": iso(utcnow()), "items": items},
-            headers={"Content-Disposition": 'attachment; filename="pdfchat-users.json"'},
+            headers={
+                "Content-Disposition": 'attachment; filename="pdfchat-users.json"',
+                "Cache-Control": "no-store",
+            },
         )
     buffer = io.StringIO()
     fieldnames = list(items[0].keys()) if items else [
@@ -426,6 +463,7 @@ def get_admin_user(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     user = _get_user_or_404(db, user_id)
+    ensure_can_manage_user(actor, user)
     doc_row = db.execute(
         select(
             func.count(Document.id),
@@ -522,6 +560,10 @@ def update_admin_user(
     ensure_can_manage_user(actor, target)
     fields = payload.model_fields_set
     before = _user_snapshot(target)
+    now = utcnow()
+    email_changed = False
+    role_changed = False
+    mfa_enrollment_required = False
 
     if "full_name" in fields and payload.full_name is not None:
         target.full_name = payload.full_name
@@ -537,6 +579,7 @@ def update_admin_user(
                     detail="An account with this email already exists.",
                 )
             target.email = email
+            email_changed = True
             if "email_verified" not in fields:
                 target.email_verified = False
     if "role" in fields and payload.role is not None and payload.role != target.role:
@@ -545,6 +588,8 @@ def update_admin_user(
             enforce_not_self_lockout(actor, target.id, action="demote")
         enforce_last_super_admin(db, target, new_role=payload.role)
         target.role = payload.role
+        role_changed = True
+        mfa_enrollment_required = is_mfa_enforced_for(db, target) and not has_enabled_mfa(db, target.id)
     if "plan_tier" in fields and payload.plan_tier is not None:
         target.plan_tier = payload.plan_tier
         if "storage_quota_bytes" not in fields and not target.storage_quota_custom:
@@ -563,12 +608,24 @@ def update_admin_user(
     if "force_password_reset" in fields and payload.force_password_reset is not None:
         target.force_password_reset = payload.force_password_reset
 
-    target.updated_at = utcnow()
+    target.updated_at = now
     if target.suspended_reason is not None and target.status == "active":
         target.suspended_reason = None
         target.suspended_at = None
 
+    sessions_revoked = 0
+    api_keys_revoked = 0
+    if email_changed or role_changed:
+        exclude_sid = getattr(request.state, "session_id", None) if actor.id == target.id else None
+        sessions_revoked = _revoke_user_sessions(db, target.id, now, exclude_session_id=exclude_sid)
+        api_keys_revoked = _revoke_user_api_keys(db, target.id, now)
+
     after = _user_snapshot(target)
+    if sessions_revoked or api_keys_revoked:
+        after["sessions_revoked"] = sessions_revoked
+        after["api_keys_revoked"] = api_keys_revoked
+    if mfa_enrollment_required:
+        after["mfa_enrollment_required"] = True
     record_audit(
         db,
         actor=actor,
@@ -579,7 +636,14 @@ def update_admin_user(
         after=after,
         request=request,
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
     db.refresh(target)
     used = storage_used_bytes(db, target.id)
     docs_count = int(
@@ -615,6 +679,7 @@ def suspend_user(
     target.suspended_at = now
     target.updated_at = now
     revoked = _revoke_user_sessions(db, target.id, now)
+    api_keys_revoked = _revoke_user_api_keys(db, target.id, now)
     record_audit(
         db,
         actor=actor,
@@ -622,7 +687,7 @@ def suspend_user(
         target_type="user",
         target_id=target.id,
         before=before,
-        after={**_user_snapshot(target), "sessions_revoked": revoked},
+        after={**_user_snapshot(target), "sessions_revoked": revoked, "api_keys_revoked": api_keys_revoked},
         request=request,
     )
     db.commit()
@@ -630,6 +695,7 @@ def suspend_user(
     return {
         "user": admin_user_out(target, used_bytes=storage_used_bytes(db, target.id)),
         "sessions_revoked": revoked,
+        "api_keys_revoked": api_keys_revoked,
     }
 
 
@@ -672,6 +738,7 @@ def activate_user(
 def admin_reset_password(
     user_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     payload: AdminResetPasswordRequest | None = None,
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
@@ -679,7 +746,18 @@ def admin_reset_password(
     enforce_rate_limit(request, "admin:users:reset", 60, 3600, suffix=actor.id)
     target = _get_user_or_404(db, user_id)
     ensure_can_manage_user(actor, target)
+    if target.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Deleted accounts can't have their password reset.",
+        )
     settings = get_settings()
+    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    if not smtp_configured and settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Email delivery (SMTP) is not configured; cannot issue password reset links in production.",
+        )
     now = utcnow()
     force_reset = bool(payload.force_reset) if payload is not None else False
     previous = db.scalars(
@@ -699,10 +777,12 @@ def admin_reset_password(
         )
     )
     revoked = 0
+    api_keys_revoked = 0
     if force_reset:
         target.force_password_reset = True
         target.updated_at = now
         revoked = _revoke_user_sessions(db, target.id, now)
+        api_keys_revoked = _revoke_user_api_keys(db, target.id, now)
     record_audit(
         db,
         actor=actor,
@@ -712,17 +792,33 @@ def admin_reset_password(
         after={
             "force_reset": force_reset,
             "sessions_revoked": revoked,
+            "api_keys_revoked": api_keys_revoked,
+            "email_sent": smtp_configured,
             "expires_in_minutes": _RESET_TOKEN_TTL_MINUTES,
         },
         request=request,
     )
     db.commit()
+    reset_url = f"{settings.frontend_url}/reset-password?token={quote(raw_token)}"
+    if smtp_configured:
+        background_tasks.add_task(send_password_reset_email, target.email, reset_url)
+        return {
+            "message": f"Password reset email sent to {target.email}.",
+            "email_sent": True,
+            "expires_in_minutes": _RESET_TOKEN_TTL_MINUTES,
+            "force_reset": force_reset,
+            "sessions_revoked": revoked,
+            "api_keys_revoked": api_keys_revoked,
+        }
+    # Development/test local-first mode only (never reached in production).
     return {
         "reset_token": raw_token,
-        "reset_url": f"{settings.frontend_url}/reset-password?token={quote(raw_token)}",
+        "reset_url": reset_url,
+        "email_sent": False,
         "expires_in_minutes": _RESET_TOKEN_TTL_MINUTES,
         "force_reset": force_reset,
         "sessions_revoked": revoked,
+        "api_keys_revoked": api_keys_revoked,
     }
 
 
@@ -768,6 +864,7 @@ def impersonate_user(
     db: Session = Depends(get_db),
     actor: User = Depends(require_super_admin),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "admin:users:impersonate", 20, 3600, suffix=actor.id)
     target = _get_user_or_404(db, user_id)
     if actor.id == target.id:
         raise HTTPException(
@@ -862,7 +959,21 @@ def stop_impersonation(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=SESSION_EXPIRED_DETAIL)
     settings = get_settings()
     now = utcnow()
-    _revoke_user_sessions(db, user.id, now, session_id=current_sid)
+    # Atomic conditional revoke ensures concurrent /stop calls cannot mint multiple super_admin sessions.
+    revoked = db.execute(
+        update(UserSession)
+        .where(
+            UserSession.id == current_sid,
+            UserSession.user_id == user.id,
+            UserSession.impersonator_id == impersonator_id,
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > now,
+        )
+        .values(revoked_at=now, last_used_at=now)
+    )
+    if revoked.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=SESSION_EXPIRED_DETAIL)
     raw_refresh = generate_token(48)
     expires_at = now + timedelta(days=settings.refresh_token_expire_days)
     ua = request.headers.get("user-agent", "")
@@ -930,6 +1041,7 @@ def delete_admin_user(
         target.deleted_at = now
         target.updated_at = now
         revoked = _revoke_user_sessions(db, target.id, now)
+        api_keys_revoked = _revoke_user_api_keys(db, target.id, now)
         record_audit(
             db,
             actor=actor,
@@ -937,11 +1049,16 @@ def delete_admin_user(
             target_type="user",
             target_id=target.id,
             before=before,
-            after={**_user_snapshot(target), "mode": "soft", "sessions_revoked": revoked},
+            after={
+                **_user_snapshot(target),
+                "mode": "soft",
+                "sessions_revoked": revoked,
+                "api_keys_revoked": api_keys_revoked,
+            },
             request=request,
         )
         db.commit()
-        return {"ok": True, "mode": "soft", "sessions_revoked": revoked}
+        return {"ok": True, "mode": "soft", "sessions_revoked": revoked, "api_keys_revoked": api_keys_revoked}
 
     storage_keys = list(
         db.scalars(select(Document.storage_key).where(Document.user_id == target.id)).all()
@@ -970,7 +1087,7 @@ def delete_admin_user(
             storage.delete(key)
             deleted_files += 1
         except Exception:
-            pass
+            logger.warning("Failed to delete storage object %s during hard user delete", key, exc_info=True)
     return {"ok": True, "mode": "hard", "deleted_files": deleted_files}
 
 
@@ -997,12 +1114,17 @@ def bulk_admin_users(
     now = utcnow()
     updated: list[str] = []
     skipped: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for user_id in payload.user_ids:
-        if user_id in seen:
-            continue
-        seen.add(user_id)
-        target = db.get(User, user_id)
+    unique_ids = list(dict.fromkeys(payload.user_ids))
+    users_by_id = {
+        row.id: row for row in db.scalars(select(User).where(User.id.in_(unique_ids))).all()
+    }
+    plan_quota = (
+        int(get_plan(db, payload.plan_tier)["storage_quota_bytes"])
+        if payload.action == "change_plan" and payload.plan_tier is not None
+        else None
+    )
+    for user_id in unique_ids:
+        target = users_by_id.get(user_id)
         if target is None:
             skipped.append({"id": user_id, "reason": "not_found"})
             continue
@@ -1024,6 +1146,7 @@ def bulk_admin_users(
                 target.suspended_at = now
                 target.updated_at = now
                 _revoke_user_sessions(db, target.id, now)
+                _revoke_user_api_keys(db, target.id, now)
                 action_name = "user.suspend"
             elif payload.action == "activate":
                 if target.status == "deleted":
@@ -1034,10 +1157,10 @@ def bulk_admin_users(
                 target.updated_at = now
                 action_name = "user.activate"
             elif payload.action == "change_plan":
-                assert payload.plan_tier is not None
+                assert payload.plan_tier is not None and plan_quota is not None
                 target.plan_tier = payload.plan_tier
                 if not target.storage_quota_custom:
-                    target.storage_quota_b = int(get_plan(db, payload.plan_tier)["storage_quota_bytes"])
+                    target.storage_quota_b = plan_quota
                 target.updated_at = now
                 action_name = "user.update_plan"
             elif payload.action == "adjust_quota":
@@ -1052,6 +1175,7 @@ def bulk_admin_users(
                 target.deleted_at = now
                 target.updated_at = now
                 _revoke_user_sessions(db, target.id, now)
+                _revoke_user_api_keys(db, target.id, now)
                 action_name = "user.delete"
         except HTTPException as exc:
             skipped.append({"id": user_id, "reason": str(exc.detail)})

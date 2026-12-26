@@ -78,7 +78,7 @@ def test_mfa_totp_replay_is_rejected(client):
 
     user = new_client()
     data = register(user, "mfareplay")
-    setup = user.post("/api/v1/mfa/setup", headers=headers(user))
+    setup = user.post("/api/v1/mfa/setup", json={"password": data["password"]}, headers=headers(user))
     assert setup.status_code == 200
     secret = setup.json()["secret"]
     code = totp_code(secret)
