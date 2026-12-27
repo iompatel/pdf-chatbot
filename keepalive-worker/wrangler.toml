@@ -1,0 +1,10 @@
+name = "pdf-chatbot-keepalive"
+main = "src/index.ts"
+compatibility_date = "2026-12-26"
+workers_dev = false
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+KEEPALIVE_URL = "https://pdf-chatbot-api-2qym.onrender.com/health"
