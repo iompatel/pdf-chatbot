@@ -24,14 +24,6 @@ function GoogleLogo() {
   );
 }
 
-function AppleLogo() {
-  return (
-    <svg className="h-[16px] w-[16px] fill-current" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M16.36 12.69c.02 2.41 2.11 3.21 2.13 3.22-.02.06-.33 1.14-1.1 2.26-.66.96-1.35 1.92-2.43 1.94-1.06.02-1.4-.63-2.61-.63s-1.59.61-2.6.65c-1.04.04-1.83-1.04-2.5-2-1.36-1.97-2.4-5.56-1-7.98.69-1.2 1.93-1.96 3.28-1.98 1.02-.02 1.99.69 2.61.69.62 0 1.79-.85 3.02-.72.51.02 1.96.21 2.89 1.56-.07.05-1.72 1-1.69 2.99Zm-2.1-6.06c.55-.67.92-1.6.82-2.53-.79.03-1.75.53-2.32 1.2-.51.59-.95 1.53-.83 2.44.88.07 1.78-.45 2.33-1.11Z" />
-    </svg>
-  );
-}
-
 function LoginFormInner() {
   const router = useRouter();
   const params = useSearchParams();
@@ -188,7 +180,44 @@ function LoginFormInner() {
     }
   };
 
-  const handleGoogleClick = async () => {    if (!googleInfo?.configured) {
+  const handleFirebaseGoogle = async () => {
+    if (firebaseBusy) return;
+    setFirebaseBusy(true);
+    setError(null);
+    try {
+      const { signInWithFirebaseGoogle } = await import("@/lib/firebase");
+      const idToken = await signInWithFirebaseGoogle();
+      const inviteToken = params.get("invite");
+      const result = await firebaseLogin(idToken, inviteToken, remember);
+      if (result.mfa_required) {
+        setMfaChallengeToken(result.mfa_token);
+        return;
+      }
+      await finishSignedIn(result.user, "Signed in with Google", Boolean(inviteToken));
+    } catch (err) {
+      setError((err as Error).message || "Google sign-in failed.");
+    } finally {
+      setFirebaseBusy(false);
+    }
+  };
+
+  const handleGoogleClick = async () => {
+    if (firebaseBusy || submitting) return;
+    let useFirebase = firebaseConfigured;
+    if (!useFirebase) {
+      try {
+        const mod = await import("@/lib/firebase");
+        useFirebase = mod.isFirebaseConfigured();
+        if (useFirebase) setFirebaseConfigured(true);
+      } catch {
+        useFirebase = false;
+      }
+    }
+    if (useFirebase) {
+      await handleFirebaseGoogle();
+      return;
+    }
+    if (!googleInfo?.configured) {
       setGoogleSheet(true);
       return;
     }
@@ -210,27 +239,6 @@ function LoginFormInner() {
     }
   };
 
-  const handleFirebaseGoogle = async () => {
-    if (firebaseBusy) return;
-    setFirebaseBusy(true);
-    setError(null);
-    try {
-      const { signInWithFirebaseGoogle } = await import("@/lib/firebase");
-      const idToken = await signInWithFirebaseGoogle();
-      const inviteToken = params.get("invite");
-      const result = await firebaseLogin(idToken, inviteToken, remember);
-      if (result.mfa_required) {
-        setMfaChallengeToken(result.mfa_token);
-        return;
-      }
-      await finishSignedIn(result.user, "Signed in with Firebase", Boolean(inviteToken));
-    } catch (err) {
-      setError((err as Error).message || "Firebase sign-in failed.");
-    } finally {
-      setFirebaseBusy(false);
-    }
-  };
-
   const handleCopy = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -248,7 +256,7 @@ function LoginFormInner() {
         {mfaChallengeToken ? (
           <MfaChallengeForm
             mfaToken={mfaChallengeToken}
-            onSuccess={(signedIn) => finishSignedIn(signedIn, "Signed in with Firebase", Boolean(params.get("invite")))}
+            onSuccess={(signedIn) => finishSignedIn(signedIn, "Signed in with Google", Boolean(params.get("invite")))}
             onCancel={() => {
               setMfaChallengeToken(null);
               setError(null);
@@ -260,32 +268,12 @@ function LoginFormInner() {
         <div className="space-y-2.5">
           <button
             type="button"
+            disabled={submitting || firebaseBusy}
             onClick={handleGoogleClick}
-            className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/80 px-4 py-3 text-[14px] font-medium text-[var(--text-primary)] backdrop-blur-xl transition hover:bg-[var(--bg-surface)] active:scale-[0.985]"
+            className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/80 px-4 py-3 text-[14px] font-medium text-[var(--text-primary)] backdrop-blur-xl transition hover:bg-[var(--bg-surface)] active:scale-[0.985] disabled:opacity-60"
           >
-            <GoogleLogo />
-            <span>Continue with Google</span>
-          </button>
-
-          {firebaseConfigured && (
-            <button
-              type="button"
-              disabled={submitting || firebaseBusy}
-              onClick={handleFirebaseGoogle}
-              className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-3 text-[14px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]/80 active:scale-[0.985] disabled:opacity-60"
-            >
-              <GoogleLogo />
-              <span>{firebaseBusy ? "Signing in…" : "Continue with Google (Firebase)"}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => toast("Apple Sign-In requires an Apple Developer Service ID in .env", "info")}
-            className="flex w-full items-center justify-center gap-2.5 rounded-2xl bg-[var(--text-primary)] px-4 py-3 text-[14px] font-medium text-[var(--bg-surface)] transition hover:opacity-90 active:scale-[0.985]"
-          >
-            <AppleLogo />
-            <span>Continue with Apple</span>
+            {firebaseBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <GoogleLogo />}
+            <span>{firebaseBusy ? "Signing in…" : "Continue with Google"}</span>
           </button>
         </div>
 

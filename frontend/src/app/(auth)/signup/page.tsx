@@ -50,7 +50,7 @@ export default function SignupPage() {
       "";
     setUser(signedIn);
     const refreshed = await refreshUser();
-    toast("Signed in with Firebase", "success");
+    toast("Signed in with Google", "success");
     if (refreshed?.force_password_reset) {
       router.replace("/settings");
       return;
@@ -76,7 +76,7 @@ export default function SignupPage() {
       }
       await finishFirebaseAuth(result.user);
     } catch (err) {
-      setError((err as Error).message || "Firebase sign-in failed.");
+      setError((err as Error).message || "Google sign-in failed.");
     } finally {
       setFirebaseBusy(false);
     }
@@ -153,7 +153,7 @@ export default function SignupPage() {
             className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-3 text-[14px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]/80 active:scale-[0.985] disabled:opacity-60"
           >
             <GoogleLogo />
-            <span>{firebaseBusy ? "Signing in…" : "Continue with Google (Firebase)"}</span>
+            <span>{firebaseBusy ? "Signing in…" : "Continue with Google"}</span>
           </button>
           <div className="my-5 flex items-center gap-3 text-[11px] font-medium uppercase tracking-[0.1em] text-[var(--text-tertiary)]">
             <span className="h-px flex-1 bg-[var(--separator)]" />
