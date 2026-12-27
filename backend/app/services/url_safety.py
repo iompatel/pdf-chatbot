@@ -7,11 +7,24 @@ from urllib.parse import urlparse, urlunparse
 
 _BLOCKED_HOST_SUFFIXES = (".local", ".internal", ".localhost", ".home.arpa")
 _BLOCKED_HOSTS = {"localhost", "metadata.google.internal", "metadata", "instance-data"}
+_BLOCKED_IPV6_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 well-known prefix
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # NAT64 local-use prefix
+    ipaddress.IPv6Network("::/96"),  # deprecated IPv4-compatible prefix
+    ipaddress.IPv6Network("::ffff:0:0:0/96"),  # IPv4-translated prefix (RFC 2765)
+)
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return bool(ip.ipv4_mapped.is_global)
+        if any(ip in net for net in _BLOCKED_IPV6_NETWORKS):
+            return False
+        if ip.sixtofour is not None and not ip.sixtofour.is_global:
+            return False
+        if ip.teredo is not None and (not ip.teredo[0].is_global or not ip.teredo[1].is_global):
+            return False
     return bool(ip.is_global)
 
 
@@ -71,7 +84,10 @@ def pin_public_url(url: str, *, allow_http: bool = True) -> tuple[str, dict[str,
         pass
     https = parsed.scheme.lower() == "https"
     port = parsed.port or (443 if https else 80)
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("The hostname could not be resolved.") from exc
     addresses = []
     for info in infos:
         try:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from typing import Any
@@ -17,7 +18,18 @@ DEFAULT_PROVIDER_RERANKER = "nvidia/llama-3.2-nv-rerankqa-1b-v2"
 
 _model: Any = None
 _model_name: str | None = None
+_http_client: httpx.Client | None = None
 _lock = threading.Lock()
+
+
+def _get_http_client() -> httpx.Client:
+    global _http_client
+    with _lock:
+        if _http_client is None:
+            _http_client = httpx.Client(
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
+            )
+        return _http_client
 
 
 def _get_cross_encoder(model_name: str) -> Any | None:
@@ -48,9 +60,11 @@ def provider_ranking_url(base_url: str) -> str:
 
 def _local_rerank(query: str, chunks: list[Any], *, top_n: int | None) -> list[Any]:
     settings = get_settings()
+    started = time.perf_counter()
     model_name = settings.reranker_model or DEFAULT_LOCAL_RERANKER
     model = _get_cross_encoder(model_name)
     if model is None:
+        observe_operation("rerank.local", time.perf_counter() - started, "skipped")
         return chunks
     try:
         pairs = [(query, getattr(chunk, "content", "")[:1800]) for chunk in chunks]
@@ -60,9 +74,11 @@ def _local_rerank(query: str, chunks: list[Any], *, top_n: int | None) -> list[A
         for chunk, score in ranked:
             chunk.rerank_score = round(score, 5)
             ordered.append(chunk)
+        observe_operation("rerank.local", time.perf_counter() - started, "ok")
         return ordered[:top_n] if top_n else ordered
     except Exception:
         logger.exception("Reranker failed; falling back to fused order")
+        observe_operation("rerank.local", time.perf_counter() - started, "error")
         return chunks
 
 
@@ -73,6 +89,7 @@ def _provider_rerank(query: str, chunks: list[Any], *, top_n: int | None) -> lis
     key = settings.reranker_api_key or settings.embedding_api_key or settings.llm_api_key
     if not base or not key:
         logger.warning("Provider reranker selected but no base URL/API key is configured; keeping fused order.")
+        observe_operation("rerank.provider", time.perf_counter() - started, "skipped")
         return chunks
     model = settings.reranker_model or DEFAULT_PROVIDER_RERANKER
     payload = {
@@ -82,27 +99,36 @@ def _provider_rerank(query: str, chunks: list[Any], *, top_n: int | None) -> lis
         "truncate": "END",
     }
     try:
-        response = httpx.post(
-            provider_ranking_url(base),
-            json=payload,
-            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
-            timeout=float(getattr(settings, "reranker_timeout_s", 15.0) or 15.0),
-        )
+        url = provider_ranking_url(base)
+        req_headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+        timeout = float(getattr(settings, "reranker_timeout_s", 15.0) or 15.0)
+        # Prefer pooled client unless a caller/test monkeypatched httpx.post directly.
+        if httpx.post is not _ORIGINAL_HTTPX_POST:
+            response = httpx.post(url, json=payload, headers=req_headers, timeout=timeout)
+        else:
+            response = _get_http_client().post(url, json=payload, headers=req_headers, timeout=timeout)
         response.raise_for_status()
         data = response.json()
         rankings = data.get("rankings") if isinstance(data, dict) else None
         if not isinstance(rankings, list) or not rankings:
             raise ValueError("Reranker response did not include rankings.")
-        scored: list[tuple[int, float]] = []
+        best_by_index: dict[int, float] = {}
         for item in rankings:
             if not isinstance(item, dict):
                 continue
-            index = int(item.get("index", -1))
-            if 0 <= index < len(chunks):
-                scored.append((index, float(item.get("logit", 0.0) or 0.0)))
-        if not scored:
+            try:
+                index = int(item.get("index", -1))
+                score = float(item.get("logit", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= index < len(chunks)) or not math.isfinite(score):
+                continue
+            prev = best_by_index.get(index)
+            if prev is None or score > prev:
+                best_by_index[index] = score
+        if not best_by_index:
             raise ValueError("Reranker returned no usable rankings.")
-        scored.sort(key=lambda pair: pair[1], reverse=True)
+        scored = sorted(best_by_index.items(), key=lambda pair: pair[1], reverse=True)
         ordered: list[Any] = []
         for index, score in scored:
             chunk = chunks[index]
@@ -114,6 +140,9 @@ def _provider_rerank(query: str, chunks: list[Any], *, top_n: int | None) -> lis
         logger.warning("Provider reranker failed; keeping fused order.", exc_info=True)
         observe_operation("rerank.provider", time.perf_counter() - started, "error")
         return chunks
+
+
+_ORIGINAL_HTTPX_POST = httpx.post
 
 
 def rerank_chunks(query: str, chunks: list[Any], *, top_n: int | None = None) -> list[Any]:
@@ -129,7 +158,5 @@ def rerank_chunks(query: str, chunks: list[Any], *, top_n: int | None = None) ->
     if getattr(settings, "reranker_backend", "local") == "provider":
         result = _provider_rerank(query, chunks, top_n=top_n)
     else:
-        started = time.perf_counter()
         result = _local_rerank(query, chunks, top_n=top_n)
-        observe_operation("rerank.local", time.perf_counter() - started, "ok")
     return result[:top_n] if top_n else result

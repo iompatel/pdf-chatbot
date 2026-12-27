@@ -179,6 +179,18 @@ const CHANNELS = [
   { name: "blue", matrix: "0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0" },
 ];
 
+const piecesCache = new Map<string, Record<Piece, string> | null>();
+
+function getCachedPieces(radius: number, bezel: number) {
+  const key = `${radius}:${bezel}`;
+  if (piecesCache.has(key)) {
+    return piecesCache.get(key) ?? null;
+  }
+  const drawn = drawPieces(radius, bezel);
+  piecesCache.set(key, drawn);
+  return drawn;
+}
+
 /** An SVG filter that bends whatever it is given like the edge of a pane. */
 function useBend(
   target: RefObject<HTMLElement | null>,
@@ -200,7 +212,7 @@ function useBend(
 
   useEffect(() => {
     if (supported) {
-      setPieces(drawPieces(radius, Math.min(bezel, radius)));
+      setPieces(getCachedPieces(radius, Math.min(bezel, radius)));
     }
   }, [supported, radius, bezel]);
 
@@ -366,8 +378,8 @@ export interface LiquidGlassButtonProps
   label?: string;
   icon?: LucideIcon;
   actions?: LiquidGlassAction[];
-  /** Runs when a row is picked, with that row's id. */
-  onSelect?: (id: string) => void;
+  /** Runs when a row is picked, with that row's id. Return false or reject to suppress the done label. */
+  onSelect?: (id: string) => void | boolean | Promise<void | boolean>;
   /** Which way the button grows. */
   side?: "top" | "bottom";
   /** Which edge stays put while it grows. */
@@ -419,9 +431,17 @@ export default function LiquidGlassButton({
   const rows = useRef<(HTMLButtonElement | null)[]>([]);
   const byKeyboard = useRef(false);
   const returnFocus = useRef(false);
+  const mountedRef = useRef(true);
   const menuId = useId();
   const reduce = useReducedMotion();
   const angle = useSpring(150, { stiffness: 160, damping: 24 });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useIsomorphicLayoutEffect(() => {
     const element = sizer.current;
@@ -478,9 +498,25 @@ export default function LiquidGlassButton({
   };
 
   const pick = (action: LiquidGlassAction) => {
-    setDone(action.done ?? null);
     close();
-    onSelect?.(action.id);
+    const outcome = onSelect?.(action.id);
+    if (outcome === false) {
+      return;
+    }
+    if (outcome && typeof (outcome as Promise<unknown>).then === "function") {
+      void (outcome as Promise<void | boolean>).then(
+        (res) => {
+          if (mountedRef.current && res !== false) {
+            setDone(action.done ?? null);
+          }
+        },
+        () => {
+          // Do not show done confirmation when async action fails.
+        },
+      );
+      return;
+    }
+    setDone(action.done ?? null);
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -505,6 +541,7 @@ export default function LiquidGlassButton({
       event.stopPropagation();
       close();
     } else if (event.key === "Tab") {
+      trigger.current?.focus({ preventScroll: true });
       setOpen(false);
     } else if (Object.hasOwn(moves, event.key)) {
       event.preventDefault();

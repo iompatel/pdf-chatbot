@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, FileText, FolderKanban, Plus, Trash2, UserPlus, X } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { EmptyState } from "@/components/ui/primitives";
@@ -56,12 +56,19 @@ export default function WorkspacesPage() {
   const [memberRole, setMemberRole] = useState<"viewer" | "editor">("viewer");
   const [docs, setDocs] = useState<PdfDocument[]>([]);
   const [attachDocId, setAttachDocId] = useState("");
+  const [creatingWs, setCreatingWs] = useState(false);
+  const [inviting, setInviting] = useState(false);
+  const [addingMember, setAddingMember] = useState(false);
+  const [attaching, setAttaching] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const detailReqIdRef = useRef(0);
+  const canDirectAddMembers = user?.role === "admin" || user?.role === "super_admin";
 
   const load = useCallback(async () => {
     try {
       const [wsRes, invRes] = await Promise.all([
         listWorkspaces(),
-        listWorkspaceInvites().catch(() => ({ items: [] })),
+        listWorkspaceInvites(),
       ]);
       const nextItems = wsRes.items || [];
       setItems(nextItems);
@@ -77,13 +84,17 @@ export default function WorkspacesPage() {
 
   const loadDetail = useCallback(
     async (id: string) => {
+      const reqId = ++detailReqIdRef.current;
       if (!id) {
         setDetail(null);
         return;
       }
       try {
-        setDetail(await getWorkspace(id));
+        const res = await getWorkspace(id);
+        if (reqId !== detailReqIdRef.current) return;
+        setDetail(res);
       } catch (err) {
+        if (reqId !== detailReqIdRef.current) return;
         toast((err as Error).message, "error");
       }
     },
@@ -97,25 +108,34 @@ export default function WorkspacesPage() {
   useEffect(() => {
     setInviteToken("");
     setCopiedLink(null);
+    setInviteEmail("");
+    setMemberEmail("");
+    setDetail(null);
     if (selectedId) {
       void loadDetail(selectedId);
-    } else {
-      setDetail(null);
     }
   }, [selectedId, loadDetail]);
 
   useEffect(() => {
+    let cancelled = false;
     listDocuments()
       .then((res) => {
+        if (cancelled) return;
         setDocs(res.documents);
         if (res.documents[0]) setAttachDocId(res.documents[0].id);
       })
-      .catch(() => {});
-  }, []);
+      .catch((err) => {
+        if (!cancelled) toast((err as Error).message || "Failed to load documents", "error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [toast]);
 
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || creatingWs) return;
+    setCreatingWs(true);
     try {
       const res = await createWorkspace(name.trim());
       setName("");
@@ -124,12 +144,15 @@ export default function WorkspacesPage() {
       toast("Workspace created", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setCreatingWs(false);
     }
   };
 
   const invite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedId || !inviteEmail.trim()) return;
+    if (!selectedId || !inviteEmail.trim() || inviting) return;
+    setInviting(true);
     try {
       const res = await createWorkspaceInvite(selectedId, inviteEmail.trim(), inviteRole);
       const token = String(res.token || "");
@@ -140,11 +163,14 @@ export default function WorkspacesPage() {
       toast("Invite created", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setInviting(false);
     }
   };
 
   const remove = async () => {
-    if (!selectedId || !window.confirm("Delete this workspace?")) return;
+    if (!selectedId || busyActionId || !window.confirm("Delete this workspace?")) return;
+    setBusyActionId(selectedId);
     try {
       await removeWorkspace(selectedId);
       setSelectedId("");
@@ -153,6 +179,8 @@ export default function WorkspacesPage() {
       toast("Workspace deleted", "info");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyActionId(null);
     }
   };
 
@@ -418,16 +446,21 @@ export default function WorkspacesPage() {
                             </div>
                             <button
                               type="button"
+                              disabled={busyActionId === invId}
                               onClick={async () => {
+                                if (!window.confirm(`Revoke invite for ${String(inv.email || "")}?`)) return;
+                                setBusyActionId(invId);
                                 try {
                                   await revokeWorkspaceInvite(selectedId, invId);
                                   await loadDetail(selectedId);
                                   toast("Invite revoked", "info");
                                 } catch (err) {
                                   toast((err as Error).message, "error");
+                                } finally {
+                                  setBusyActionId(null);
                                 }
                               }}
-                              className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-soft)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--danger)]"
+                              className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-soft)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--danger)] disabled:opacity-50"
                             >
                               <X className="h-3 w-3" />
                               Revoke
@@ -438,42 +471,50 @@ export default function WorkspacesPage() {
                     )}
                   </div>
 
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      if (!selectedId || !memberEmail.trim()) return;
-                      try {
-                        await addWorkspaceMember(selectedId, memberEmail.trim(), memberRole);
-                        setMemberEmail("");
-                        await loadDetail(selectedId);
-                        await load();
-                        toast("Member added", "success");
-                      } catch (err) {
-                        toast((err as Error).message, "error");
-                      }
-                    }}
-                    className="ios-card flex flex-wrap items-center gap-2 p-4"
-                  >
-                    <input
-                      type="email"
-                      required
-                      value={memberEmail}
-                      onChange={(e) => setMemberEmail(e.target.value)}
-                      placeholder="Add existing user by email"
-                      className="ios-input flex-1 min-w-[180px] px-3 py-2 text-[13px]"
-                    />
-                    <select
-                      value={memberRole}
-                      onChange={(e) => setMemberRole(e.target.value as "viewer" | "editor")}
-                      className="rounded-full bg-[var(--bg-secondary)] px-3 py-2 text-[12.5px] font-semibold"
+                  {canDirectAddMembers ? (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        if (!selectedId || !memberEmail.trim() || addingMember) return;
+                        setAddingMember(true);
+                        try {
+                          await addWorkspaceMember(selectedId, memberEmail.trim(), memberRole);
+                          setMemberEmail("");
+                          await Promise.all([loadDetail(selectedId), load()]);
+                          toast("Member added", "success");
+                        } catch (err) {
+                          toast((err as Error).message, "error");
+                        } finally {
+                          setAddingMember(false);
+                        }
+                      }}
+                      className="ios-card flex flex-wrap items-center gap-2 p-4"
                     >
-                      <option value="viewer">Viewer</option>
-                      <option value="editor">Editor</option>
-                    </select>
-                    <button type="submit" className="ios-btn-primary rounded-full px-4 py-2 text-[12.5px] font-semibold">
-                      Add member
-                    </button>
-                  </form>
+                      <input
+                        type="email"
+                        required
+                        value={memberEmail}
+                        onChange={(e) => setMemberEmail(e.target.value)}
+                        placeholder="Add existing user by email (admin)"
+                        className="ios-input flex-1 min-w-[180px] px-3 py-2 text-[13px]"
+                      />
+                      <select
+                        value={memberRole}
+                        onChange={(e) => setMemberRole(e.target.value as "viewer" | "editor")}
+                        className="rounded-full bg-[var(--bg-secondary)] px-3 py-2 text-[12.5px] font-semibold"
+                      >
+                        <option value="viewer">Viewer</option>
+                        <option value="editor">Editor</option>
+                      </select>
+                      <button type="submit" disabled={addingMember} className="ios-btn-primary rounded-full px-4 py-2 text-[12.5px] font-semibold disabled:opacity-50">
+                        {addingMember ? "Adding…" : "Add member"}
+                      </button>
+                    </form>
+                  ) : (
+                    <p className="px-1 text-[12px] text-[var(--text-tertiary)]">
+                      Use Invite above to add collaborators — recipients must accept their invite before joining.
+                    </p>
+                  )}
                 </>
               ) : null}
 
@@ -496,20 +537,23 @@ export default function WorkspacesPage() {
                     )}
                   </select>
                   <button
-                    disabled={!attachDocId}
+                    disabled={!attachDocId || attaching}
                     onClick={async () => {
-                      if (!selectedId || !attachDocId) return;
+                      if (!selectedId || !attachDocId || attaching) return;
+                      setAttaching(true);
                       try {
                         await attachWorkspaceDocument(selectedId, attachDocId);
                         await Promise.all([loadDetail(selectedId), load()]);
                         toast("Document attached", "success");
                       } catch (err) {
                         toast((err as Error).message, "error");
+                      } finally {
+                        setAttaching(false);
                       }
                     }}
                     className="ios-btn-secondary rounded-full px-4 py-2 text-[12.5px] font-semibold disabled:opacity-50"
                   >
-                    Attach document
+                    {attaching ? "Attaching…" : "Attach document"}
                   </button>
                 </div>
               ) : null}
@@ -539,16 +583,21 @@ export default function WorkspacesPage() {
                         {canDetach ? (
                           <button
                             type="button"
+                            disabled={busyActionId === docId}
                             onClick={async () => {
+                              if (!window.confirm(`Detach “${String(doc.title || "this document")}” from this workspace?`)) return;
+                              setBusyActionId(docId);
                               try {
                                 await detachWorkspaceDocument(selectedId, docId);
                                 await Promise.all([loadDetail(selectedId), load()]);
                                 toast("Document detached", "info");
                               } catch (err) {
                                 toast((err as Error).message, "error");
+                              } finally {
+                                setBusyActionId(null);
                               }
                             }}
-                            className="shrink-0 rounded-full bg-[var(--danger-soft)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--danger)]"
+                            className="shrink-0 rounded-full bg-[var(--danger-soft)] px-2.5 py-1 text-[11.5px] font-semibold text-[var(--danger)] disabled:opacity-50"
                           >
                             Detach
                           </button>
@@ -579,7 +628,14 @@ export default function WorkspacesPage() {
                         </span>
                         {canRemove ? (
                           <button
+                            disabled={busyActionId === memberId}
                             onClick={async () => {
+                              const promptMsg =
+                                memberId === user?.id
+                                  ? "Leave this workspace?"
+                                  : `Remove ${String(member.email || member.full_name || "this member")} from the workspace?`;
+                              if (!window.confirm(promptMsg)) return;
+                              setBusyActionId(memberId);
                               try {
                                 await removeWorkspaceMember(selectedId, memberId);
                                 if (memberId === user?.id) {
@@ -593,9 +649,11 @@ export default function WorkspacesPage() {
                                 }
                               } catch (err) {
                                 toast((err as Error).message, "error");
+                              } finally {
+                                setBusyActionId(null);
                               }
                             }}
-                            className="text-[11.5px] font-semibold text-[var(--danger)]"
+                            className="text-[11.5px] font-semibold text-[var(--danger)] disabled:opacity-50"
                           >
                             {memberId === user?.id ? "Leave" : "Remove"}
                           </button>

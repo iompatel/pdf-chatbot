@@ -5,10 +5,12 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
+    confirm_admin_credentials,
+    enforce_rate_limit,
     ensure_can_manage_user,
     manageable_owner_clause,
     require_admin,
@@ -114,22 +116,16 @@ def admin_retry_failed_jobs(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    docs = list(
-        db.scalars(
-            select(Document).where(Document.status == "failed", Document.requires_password.is_(False))
-        ).all()
-    )
+    enforce_rate_limit(request, "admin:jobs:retry", 10, 3600, suffix=actor.id)
+    stmt = select(Document).where(Document.status == "failed", Document.requires_password.is_(False))
+    visibility = manageable_owner_clause(actor, Document.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    docs = list(db.scalars(stmt).all())
     storage = get_storage()
-    queued: list[str] = []
+    to_enqueue: list[str] = []
     skipped = 0
     for doc in docs:
-        owner = db.get(User, doc.user_id)
-        if owner is not None:
-            try:
-                ensure_can_manage_user(actor, owner)
-            except HTTPException:
-                skipped += 1
-                continue
         try:
             if not storage.exists(doc.storage_key):
                 skipped += 1
@@ -137,18 +133,23 @@ def admin_retry_failed_jobs(
         except Exception:
             skipped += 1
             continue
-        ingestion_manager.enqueue(doc.id)
-        queued.append(doc.id)
+        to_enqueue.append(doc.id)
     record_audit(
         db,
         actor=actor,
         action="job.retry_failed",
         target_type="job",
         target_id="bulk",
-        after={"queued": len(queued), "skipped": skipped},
+        after={"queued": len(to_enqueue), "skipped": skipped},
         request=request,
     )
     db.commit()
+    queued: list[str] = []
+    for doc_id in to_enqueue:
+        if ingestion_manager.enqueue(doc_id):
+            queued.append(doc_id)
+        else:
+            skipped += 1
     return {"ok": True, "queued": len(queued), "skipped": skipped, "document_ids": queued}
 
 
@@ -162,7 +163,7 @@ def admin_cleanup_jobs(
     cutoff = utcnow() - timedelta(days=older_than_days)
     job_stmt = select(IngestionJob).where(
         IngestionJob.status == "succeeded",
-        or_(IngestionJob.finished_at < cutoff, IngestionJob.created_at < cutoff),
+        func.coalesce(IngestionJob.finished_at, IngestionJob.created_at) < cutoff,
     )
     visibility = manageable_owner_clause(actor, IngestionJob.user_id)
     if visibility is not None:
@@ -194,7 +195,7 @@ def admin_retry_job(
     job = db.get(IngestionJob, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
-    doc = db.get(Document, job.document_id)
+    doc = db.get(Document, job.document_id, with_for_update=True)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found.")
     owner = db.get(User, doc.user_id)
@@ -210,17 +211,17 @@ def admin_retry_job(
         file_exists = False
     if not file_exists:
         raise HTTPException(status_code=404, detail="Stored file not found.")
-    new_job_id = ingestion_manager.enqueue(doc.id)
     record_audit(
         db,
         actor=actor,
         action="job.retry",
         target_type="job",
         target_id=job.id,
-        after={"new_job_id": new_job_id, "document_id": doc.id},
+        after={"document_id": doc.id},
         request=request,
     )
     db.commit()
+    new_job_id = ingestion_manager.enqueue(doc.id)
     return {"ok": True, "job_id": new_job_id, "document_id": doc.id}
 
 
@@ -240,10 +241,26 @@ def admin_cancel_job(
     if job.status in {"succeeded", "failed", "canceled"}:
         raise HTTPException(status_code=409, detail=f"Job is already {job.status}.")
     now = utcnow()
-    job.status = "canceled"
-    job.stage = "canceled"
-    job.finished_at = now
-    job.error_log = "Canceled by administrator"
+    canceled = db.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == job.id,
+            IngestionJob.status.notin_(("succeeded", "failed", "canceled")),
+        )
+        .values(
+            status="canceled",
+            stage="canceled",
+            finished_at=now,
+            error_log="Canceled by administrator",
+        )
+    )
+    if canceled.rowcount != 1:
+        db.rollback()
+        fresh = db.get(IngestionJob, job_id)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job is already {fresh.status if fresh else 'finished'}.",
+        )
     other_active = db.scalar(
         select(func.count(IngestionJob.id)).where(
             IngestionJob.document_id == job.document_id,
@@ -332,12 +349,15 @@ def admin_storage_cleanup(
     actor: User = Depends(require_super_admin),
 ) -> dict[str, Any]:
     confirm_admin_credentials(actor, payload.password)
-    referenced = set(db.scalars(select(Document.storage_key)).all())
     storage = get_storage()
     deleted: list[str] = []
     skipped: list[str] = []
     for key in dict.fromkeys(payload.keys):
-        if key in referenced:
+        if not key or key.startswith("/") or "\\" in key or ".." in key.split("/"):
+            skipped.append(key)
+            continue
+        # Re-check DB reference right before deleting to minimize TOCTOU window.
+        if db.scalar(select(Document.id).where(Document.storage_key == key).limit(1)) is not None:
             skipped.append(key)
             continue
         try:

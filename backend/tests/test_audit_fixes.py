@@ -461,15 +461,23 @@ def test_collection_parent_cycle_is_rejected(client):
 
 def test_mfa_disable_rejects_replayed_code(client):
     user = new_client()
-    register(user, "mfareplaydisable")
-    setup = user.post("/api/v1/mfa/setup", headers=headers(user)).json()
+    data = register(user, "mfareplaydisable")
+    setup = user.post("/api/v1/mfa/setup", json={"password": data["password"]}, headers=headers(user)).json()
     secret = setup["secret"]
     code = totp_code(secret)
     assert user.post("/api/v1/mfa/enable", json={"code": code}, headers=headers(user)).status_code == 200
-    replay = user.post("/api/v1/mfa/disable", json={"code": code}, headers=headers(user))
+    replay = user.post(
+        "/api/v1/mfa/disable",
+        json={"password": data["password"], "code": code},
+        headers=headers(user),
+    )
     assert replay.status_code == 401
     fresh = totp_code(secret, for_time=time.time() + 30)
-    disabled = user.post("/api/v1/mfa/disable", json={"code": fresh}, headers=headers(user))
+    disabled = user.post(
+        "/api/v1/mfa/disable",
+        json={"password": data["password"], "code": fresh},
+        headers=headers(user),
+    )
     assert disabled.status_code == 200, disabled.text
 
 

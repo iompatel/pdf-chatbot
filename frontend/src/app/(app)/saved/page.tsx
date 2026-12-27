@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Bookmark, Copy, Link2, Search, Share2, Trash2 } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { MessageMarkdown } from "@/components/chat/MessageMarkdown";
@@ -18,30 +18,39 @@ export default function SavedPage() {
   const [loading, setLoading] = useState(true);
   const [shareNoteId, setShareNoteId] = useState<string | null>(null);
   const [shareLinkDialog, setShareLinkDialog] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
       const res = await listSavedNotes(query.trim());
+      if (reqId !== reqIdRef.current) return;
       setNotes(res.notes);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       toast((err as Error).message, "error");
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
   }, [query, toast]);
 
   useEffect(() => {
-    const t = setTimeout(load, 120);
+    const t = setTimeout(() => void load(), 120);
     return () => clearTimeout(t);
   }, [load]);
 
   const handleDelete = async (id: string) => {
+    if (busyId === id) return;
+    setBusyId(id);
     try {
       await deleteSavedNote(id);
       toast("Bookmark removed", "info");
-      load();
+      await load();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -51,13 +60,22 @@ export default function SavedPage() {
 
   const createNoteShare = async (password: string) => {
     if (!shareNoteId) return;
+    const trimmedPw = password.trim();
+    if (trimmedPw.length > 0 && trimmedPw.length < 8) {
+      toast("Share password must be at least 8 characters.", "error");
+      return;
+    }
     try {
       const res = await createShareLink({
         resource_type: "saved_note",
         resource_id: shareNoteId,
-        password: password.trim() || null,
+        password: trimmedPw || null,
       });
-      const token = String(res.share.token || "");
+      const token = String(res.share.token || "").trim();
+      if (!token) {
+        toast("Share link could not be generated.", "error");
+        return;
+      }
       const url = `${window.location.origin}/share/${encodeURIComponent(token)}`;
       setShareNoteId(null);
       try {
@@ -68,6 +86,16 @@ export default function SavedPage() {
       }
     } catch (err) {
       toast((err as Error).message, "error");
+    }
+  };
+
+  const safeCopyContent = async (text: string) => {
+    try {
+      if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(text);
+      toast("Copied answer", "success");
+    } catch {
+      toast("Could not copy answer", "error");
     }
   };
 
@@ -116,17 +144,14 @@ export default function SavedPage() {
                     align="end"
                     menuWidth={210}
                     actions={[
-                      { id: "link", label: "Create share link", icon: Link2, done: "Copied" },
+                      { id: "link", label: "Create share link", icon: Link2, done: "Opened" },
                       { id: "copy", label: "Copy answer", icon: Copy, done: "Copied" },
                     ]}
                     onSelect={(id) => {
                       if (id === "link") {
-                        void handleShare(n.id);
+                        handleShare(n.id);
                       } else {
-                        void navigator.clipboard
-                          .writeText(n.content)
-                          .then(() => toast("Copied answer", "success"))
-                          .catch(() => toast("Could not copy answer", "error"));
+                        void safeCopyContent(n.content);
                       }
                     }}
                   />
@@ -173,9 +198,9 @@ export default function SavedPage() {
         open={!!shareNoteId}
         onClose={() => setShareNoteId(null)}
         title="Share saved note"
-        description="Optionally protect the link with a password (leave empty for no password)."
+        description="Optionally protect the link with a password (min 8 characters if set)."
         inputType="password"
-        placeholder="Optional share password"
+        placeholder="Optional share password (8+ chars)"
         confirmLabel="Create link"
         onSubmit={(value) => createNoteShare(value)}
       />

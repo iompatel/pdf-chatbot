@@ -100,7 +100,7 @@ export default function HomePage() {
     }
   }, [user, loading, router]);
 
-  if (loading || user) {
+  if (user) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)]">
         <Loader size="md" title="PDF Chatbot" subtitle="" />

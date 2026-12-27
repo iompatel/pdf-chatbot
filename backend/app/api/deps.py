@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import math
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import func, select
@@ -18,22 +20,117 @@ from app.core.security import (
     hash_token,
     verify_password,
 )
-from app.models import ADMIN_ROLES, User, UserSession, utcnow
+from app.models import ADMIN_ROLES, User, UserMfa, UserSession, utcnow
 
 SESSION_EXPIRED_DETAIL = "Your session has expired. Please sign in again."
 
 
+def _parse_ip(raw: str | None) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return None
+
+
+def _trusted_proxy_networks(settings: Any) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = str(getattr(settings, "trusted_proxy_cidrs", "") or "").strip()
+    if not raw:
+        return []
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
 def client_ip(request: Request) -> str:
-    candidate = ""
-    if get_settings().trust_proxy_headers:
-        forwarded = request.headers.get("x-forwarded-for")
-        if forwarded:
-            candidate = forwarded.split(",")[0].strip()
-        if not candidate:
-            candidate = request.headers.get("x-real-ip", "").strip()
-    if not candidate:
-        candidate = request.client.host if request.client else "unknown"
-    return candidate[:64] or "unknown"
+    settings = get_settings()
+    peer_raw = request.client.host if request.client else ""
+    peer_ip = _parse_ip(peer_raw)
+    if settings.trust_proxy_headers:
+        trusted_nets = _trusted_proxy_networks(settings)
+        peer_trusted = True
+        if trusted_nets:
+            if peer_ip is None:
+                peer_trusted = False
+            else:
+                peer_obj = ipaddress.ip_address(peer_ip)
+                peer_trusted = any(peer_obj in net for net in trusted_nets)
+        if peer_trusted:
+            forwarded = request.headers.get("x-forwarded-for", "")
+            if forwarded:
+                valid_hops = [
+                    parsed
+                    for part in forwarded.split(",")
+                    if (parsed := _parse_ip(part)) is not None
+                ]
+                if valid_hops:
+                    if trusted_nets:
+                        for hop in reversed(valid_hops):
+                            hop_obj = ipaddress.ip_address(hop)
+                            if not any(hop_obj in net for net in trusted_nets):
+                                return hop[:64]
+                        return valid_hops[0][:64]
+                    try:
+                        hops = max(1, int(getattr(settings, "trusted_proxy_hops", 1) or 1))
+                    except (TypeError, ValueError):
+                        hops = 1
+                    idx = max(0, len(valid_hops) - hops)
+                    return valid_hops[idx][:64]
+            real_ip = _parse_ip(request.headers.get("x-real-ip"))
+            if real_ip is not None:
+                return real_ip[:64]
+    if peer_ip is not None:
+        return peer_ip[:64]
+    return (peer_raw.strip()[:64] if peer_raw else "") or "unknown"
+
+
+def validate_avatar_url(raw: str | None) -> str | None:
+    """Validate an avatar URL to safe http(s) syntax without CSS/HTML breakout chars."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if len(text) > 500:
+        return None
+    if any(ch in text for ch in (" ", "\t", "\r", "\n", '"', "'", "\\", "<", ">", "(", ")")):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return None
+    return text
+
+
+def _normalized_path(path: str) -> str:
+    cleaned = "/" + "/".join(part for part in (path or "/").split("/") if part)
+    return cleaned
+
+
+def is_mfa_enforced_for(db: Session, user: User) -> bool:
+    from app.services.runtime_config import get_setting
+
+    raw = str(get_setting(db, "enforce_mfa_roles", get_settings().enforce_mfa_roles) or "")
+    roles = {r.strip() for r in raw.split(",") if r.strip()}
+    if not roles:
+        return False
+    return (user.role or "user") in roles or "*" in roles
+
+
+def has_enabled_mfa(db: Session, user_id: str) -> bool:
+    row = db.get(UserMfa, user_id)
+    return bool(row is not None and row.enabled)
 
 
 def device_label(user_agent: str | None) -> str:
@@ -108,18 +205,23 @@ def account_status_detail(status_value: str | None) -> str:
 def _password_reset_gate(request: Request, user: User) -> None:
     if not user.force_password_reset:
         return
-    prefix = get_settings().api_prefix
-    path = request.url.path
+    prefix = _normalized_path(get_settings().api_prefix)
+    path = _normalized_path(request.url.path)
+    method = request.method.upper()
     allowed = (
-        path
+        (method, path)
         in {
-            f"{prefix}/me/change-password",
-            f"{prefix}/auth/logout",
-            f"{prefix}/auth/refresh",
-            f"{prefix}/me/sessions",
-            f"{prefix}/config/public",
+            ("POST", f"{prefix}/me/change-password"),
+            ("POST", f"{prefix}/auth/logout"),
+            ("POST", f"{prefix}/auth/refresh"),
+            ("POST", f"{prefix}/admin/impersonation/stop"),
+            ("GET", f"{prefix}/me"),
+            ("GET", f"{prefix}/me/sessions"),
+            ("GET", f"{prefix}/mfa/status"),
+            ("GET", f"{prefix}/auth/providers"),
+            ("GET", f"{prefix}/config/public"),
         }
-        or (request.method.upper() == "GET" and path in {f"{prefix}/me", f"{prefix}/auth/providers"})
+        or (path.startswith(f"{prefix}/me/sessions/") and method == "DELETE")
     )
     if not allowed:
         raise HTTPException(
@@ -131,14 +233,13 @@ def _password_reset_gate(request: Request, user: User) -> None:
 def _email_verification_gate(request: Request, db: Session, user: User) -> None:
     if user.email_verified:
         return
-    from app.core.config import get_settings
     from app.services.runtime_config import get_setting
 
     settings = get_settings()
     if not bool(get_setting(db, "smtp_host", settings.smtp_host)):
         return
-    prefix = settings.api_prefix
-    path = request.url.path
+    prefix = _normalized_path(settings.api_prefix)
+    path = _normalized_path(request.url.path)
     method = request.method.upper()
     allowed = (
         (method, path)
@@ -152,14 +253,42 @@ def _email_verification_gate(request: Request, db: Session, user: User) -> None:
             ("POST", f"{prefix}/me/change-password"),
             ("POST", f"{prefix}/auth/logout"),
             ("POST", f"{prefix}/auth/refresh"),
+            ("POST", f"{prefix}/admin/impersonation/stop"),
         }
-        or (path.startswith(f"{prefix}/me/sessions") and method in {"GET", "DELETE"})
+        or (path.startswith(f"{prefix}/me/sessions/") and method == "DELETE")
     )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Please verify your email address before continuing. Check your inbox or request a new verification email.",
         )
+
+
+def _mfa_policy_gate(request: Request, db: Session, user: User, *, is_api_key: bool = False) -> None:
+    if not is_mfa_enforced_for(db, user):
+        return
+    if has_enabled_mfa(db, user.id):
+        return
+    if not is_api_key:
+        prefix = _normalized_path(get_settings().api_prefix)
+        path = _normalized_path(request.url.path)
+        method = request.method.upper()
+        allowed = (method, path) in {
+            ("GET", f"{prefix}/me"),
+            ("GET", f"{prefix}/mfa/status"),
+            ("POST", f"{prefix}/mfa/setup"),
+            ("POST", f"{prefix}/mfa/enable"),
+            ("POST", f"{prefix}/auth/logout"),
+            ("GET", f"{prefix}/auth/providers"),
+            ("GET", f"{prefix}/config/public"),
+            ("POST", f"{prefix}/admin/impersonation/stop"),
+        }
+        if allowed:
+            return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Two-factor authentication must be enabled for your role before continuing.",
+    )
 
 
 def _maintenance_blocked(db: Session, user: User) -> bool:
@@ -181,20 +310,21 @@ _API_SCOPE_DOMAINS: dict[str, tuple[str, ...]] = {
 
 def _check_api_key_scopes(request: Request, scopes: list[str]) -> None:
     allowed = {str(scope).strip().lower() for scope in scopes or [] if str(scope).strip()}
-    path = request.url.path
-    prefix = get_settings().api_prefix
+    path = _normalized_path(request.url.path)
+    prefix = _normalized_path(get_settings().api_prefix)
     if path.startswith(prefix):
-        path = path[len(prefix):] or "/"
+        path = _normalized_path(path[len(prefix):] or "/")
+    path_lower = path.lower()
     if (
-        path.startswith(("/mfa", "/auth", "/admin", "/developer"))
-        or (path.startswith("/me") and request.method.upper() not in _SAFE_METHODS)
+        path_lower.startswith(("/mfa", "/auth", "/admin", "/developer", "/me/export", "/me/sessions"))
+        or (path_lower.startswith("/me") and request.method.upper() not in _SAFE_METHODS)
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This action requires a signed-in browser session, not an API key.",
         )
     domain = next(
-        (scope for scope, prefixes in _API_SCOPE_DOMAINS.items() if any(path.startswith(p) for p in prefixes)),
+        (scope for scope, prefixes in _API_SCOPE_DOMAINS.items() if any(path_lower.startswith(p) for p in prefixes)),
         None,
     )
     if request.method.upper() in _SAFE_METHODS:
@@ -258,6 +388,7 @@ def _api_key_user(request: Request) -> User:
             db.commit()
         _password_reset_gate(request, user)
         _email_verification_gate(request, db, user)
+        _mfa_policy_gate(request, db, user, is_api_key=True)
         request.state.api_key_id = key.id
         request.state.api_key_scopes = scopes
         request.state.user_id = user.id
@@ -326,20 +457,42 @@ def get_current_user(request: Request) -> User:
                 detail=SESSION_EXPIRED_DETAIL,
                 headers={"WWW-Authenticate": "Cookie"},
             )
-        # Track activity without writing on every single request.
-        if user.last_active_at is None or (now - user.last_active_at).total_seconds() >= 60:
+        claimed_impersonator = payload.get("impersonator_id")
+        if session.impersonator_id:
+            if claimed_impersonator != session.impersonator_id:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=SESSION_EXPIRED_DETAIL,
+                    headers={"WWW-Authenticate": "Cookie"},
+                )
+            impersonator = db.get(User, session.impersonator_id)
+            if (
+                impersonator is None
+                or (impersonator.status or "active") != "active"
+                or impersonator.role != "super_admin"
+            ):
+                session.revoked_at = now
+                db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=SESSION_EXPIRED_DETAIL,
+                    headers={"WWW-Authenticate": "Cookie"},
+                )
+            effective_impersonator: str | None = session.impersonator_id
+        else:
+            effective_impersonator = None
+        # Track activity without writing on every single request (skip for impersonated sessions).
+        if not effective_impersonator and (
+            user.last_active_at is None or (now - user.last_active_at).total_seconds() >= 60
+        ):
             user.last_active_at = now
             db.commit()
         _password_reset_gate(request, user)
         _email_verification_gate(request, db, user)
+        _mfa_policy_gate(request, db, user, is_api_key=False)
         request.state.session_id = session.id
         request.state.user_id = user.id
-        claimed_impersonator = payload.get("impersonator_id")
-        request.state.impersonator_id = (
-            claimed_impersonator
-            if claimed_impersonator and session.impersonator_id == claimed_impersonator
-            else None
-        )
+        request.state.impersonator_id = effective_impersonator
         # Detach so attribute access keeps working after the session closes.
         db.expunge(user)
         return user
@@ -427,6 +580,7 @@ def enforce_last_super_admin(
                 User.status == "active",
                 User.id != target.id,
             )
+            .order_by(User.id.asc())
             .with_for_update()
         ).all()
     ]

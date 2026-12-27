@@ -541,7 +541,7 @@ def test_mfa_setup_login_challenge_recovery_and_disable(client):
 
     user = new_client()
     data = register(user, "mfa")
-    setup = user.post("/api/v1/mfa/setup", headers=headers(user))
+    setup = user.post("/api/v1/mfa/setup", json={"password": data["password"]}, headers=headers(user))
     assert setup.status_code == 200, setup.text
     secret = setup.json()["secret"]
     recovery = setup.json()["recovery_codes"]
@@ -580,7 +580,7 @@ def test_mfa_setup_login_challenge_recovery_and_disable(client):
 
     disabled = other.post(
         "/api/v1/mfa/disable",
-        json={"code": totp_code(secret, for_time=time.time() + 30)},
+        json={"password": data["password"], "code": totp_code(secret, for_time=time.time() + 30)},
         headers=headers(other),
     )
     assert disabled.status_code == 200, disabled.text

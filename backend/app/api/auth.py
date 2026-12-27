@@ -8,8 +8,9 @@ from typing import Any
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from sqlalchemy import select, update
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -21,10 +22,14 @@ from app.api.deps import (
     enforce_rate_limit,
     find_active_refresh_session,
     get_current_user,
+    has_enabled_mfa,
+    is_mfa_enforced_for,
+    validate_avatar_url,
 )
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.security import (
+    ACCESS_COOKIE,
     OAUTH_STATE_COOKIE,
     OAUTH_STATE_TTL_SECONDS,
     REFRESH_COOKIE,
@@ -49,6 +54,7 @@ from app.models import (
     User,
     UserMfa,
     UserSession,
+    Workspace,
     WorkspaceInvite,
     WorkspaceMember,
     utcnow,
@@ -89,6 +95,79 @@ _GOOGLE_NOT_CONFIGURED_DETAIL = (
 
 def _normalize_email(email: str) -> str:
     return (email or "").strip().lower()
+
+
+def _validate_and_load_invite(db: Session, token: str, email: str) -> WorkspaceInvite:
+    invite = db.scalar(
+        select(WorkspaceInvite).where(WorkspaceInvite.token_hash == hash_token(token))
+    )
+    now = utcnow()
+    if (
+        invite is None
+        or invite.accepted_at is not None
+        or (invite.expires_at is not None and invite.expires_at <= now)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invite link is invalid or has expired.",
+        )
+    if invite.email.lower() != email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invite was sent to a different email address.",
+        )
+    ws = db.get(Workspace, invite.workspace_id)
+    if ws is None or ws.is_suspended:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This workspace is unavailable or suspended.",
+        )
+    return invite
+
+
+def _consume_invite_atomically(db: Session, invite: WorkspaceInvite, user_id: str) -> None:
+    now = utcnow()
+    ws = db.get(Workspace, invite.workspace_id)
+    if ws is None or ws.is_suspended:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This workspace is unavailable or suspended.",
+        )
+    consumed = db.execute(
+        update(WorkspaceInvite)
+        .where(
+            WorkspaceInvite.id == invite.id,
+            WorkspaceInvite.accepted_at.is_(None),
+            or_(WorkspaceInvite.expires_at.is_(None), WorkspaceInvite.expires_at > now),
+        )
+        .values(accepted_at=now)
+    )
+    if consumed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This invite link is invalid or has expired.",
+        )
+    exists = db.get(WorkspaceMember, {"workspace_id": invite.workspace_id, "user_id": user_id})
+    if exists is None:
+        db.add(WorkspaceMember(workspace_id=invite.workspace_id, user_id=user_id, role=invite.role))
+
+
+def _clear_oauth_state_cookie(response: Response, settings: Any) -> None:
+    response.delete_cookie(
+        OAUTH_STATE_COOKIE, path="/", samesite="lax", secure=settings.cookie_secure
+    )
+
+
+def _oauth_error_response(exc: HTTPException, settings: Any) -> JSONResponse:
+    err_resp = JSONResponse(
+        content={"detail": exc.detail},
+        status_code=exc.status_code,
+        headers=dict(exc.headers or {}),
+    )
+    _clear_oauth_state_cookie(err_resp, settings)
+    return err_resp
 
 
 def _open_session(
@@ -201,6 +280,7 @@ def register(
     payload: RegisterRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     enforce_rate_limit(request, "auth:register", 20, 900)
@@ -219,24 +299,7 @@ def register(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Registration is invite-only. Ask an administrator for an invite link.",
             )
-        invite = db.scalar(
-            select(WorkspaceInvite).where(WorkspaceInvite.token_hash == hash_token(payload.invite_token))
-        )
-        now = utcnow()
-        if (
-            invite is None
-            or invite.accepted_at is not None
-            or (invite.expires_at is not None and invite.expires_at <= now)
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This invite link is invalid or has expired.",
-            )
-        if invite.email.lower() != email:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="This invite was sent to a different email address.",
-            )
+        invite = _validate_and_load_invite(db, payload.invite_token, email)
     existing = db.scalar(select(User.id).where(User.email == email))
     if existing is not None:
         raise HTTPException(
@@ -262,10 +325,7 @@ def register(
             detail="An account with this email already exists. Try signing in instead.",
         )
     if invite is not None:
-        invite.accepted_at = utcnow()
-        exists = db.get(WorkspaceMember, {"workspace_id": invite.workspace_id, "user_id": user.id})
-        if exists is None:
-            db.add(WorkspaceMember(workspace_id=invite.workspace_id, user_id=user.id, role=invite.role))
+        _consume_invite_atomically(db, invite, user.id)
     verify_token = None
     if smtp_configured:
         verify_token = generate_token(32)
@@ -281,7 +341,7 @@ def register(
     )
     if verify_token:
         verify_url = f"{settings.frontend_url}/verify-email?token={quote(verify_token)}"
-        send_verification_email(email, verify_url)
+        background_tasks.add_task(send_verification_email, email, verify_url)
         if not settings.is_production:
             result["verify_token"] = verify_token
             result["verify_url"] = verify_url
@@ -298,6 +358,7 @@ def login(
     enforce_rate_limit(request, "auth:login", 40, 900)
     email = _normalize_email(payload.email)
     enforce_rate_limit(request, "auth:login:account", 20, 900, suffix=f"{email}:{client_ip(request)}")
+    enforce_rate_limit(request, "auth:login:acct_only", 25, 900, suffix=email)
     user = db.scalar(select(User).where(User.email == email))
     if user is None or not verify_password(payload.password, user.password_hash):
         raise HTTPException(
@@ -309,7 +370,6 @@ def login(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=account_status_detail(user.status),
         )
-    settings = get_settings()
     mfa = db.get(UserMfa, user.id, with_for_update=True)
     if mfa is not None and mfa.enabled:
         if not (payload.mfa_code or "").strip() and not (payload.recovery_code or "").strip():
@@ -318,18 +378,14 @@ def login(
                 detail="mfa_required",
                 headers={"X-MFA-Required": "1"},
             )
+        enforce_rate_limit(request, "auth:mfa:account", 10, 900, suffix=user.id)
         if not _verify_mfa_code(mfa, payload.mfa_code, payload.recovery_code):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="That authenticator code isn't valid. Try again or use a recovery code.",
             )
     else:
-        enforced = {
-            r.strip()
-            for r in str(get_setting(db, "enforce_mfa_roles", settings.enforce_mfa_roles) or "").split(",")
-            if r.strip()
-        }
-        if enforced and ((user.role or "user") in enforced or "*" in enforced):
+        if is_mfa_enforced_for(db, user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Two-factor authentication must be enabled for your role before signing in.",
@@ -379,6 +435,7 @@ def refresh(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Rotate the refresh token and issue fresh auth cookies."""
+    enforce_rate_limit(request, "auth:refresh", 60, 900)
     raw_refresh = request.cookies.get(REFRESH_COOKIE)
     session = find_active_refresh_session(db, raw_refresh)
     if session is None:
@@ -400,13 +457,21 @@ def refresh(
             detail=account_status_detail(user.status),
         )
 
-    # Rotate atomically: only the request that revokes the old session may issue a new one.
-    now = utcnow()
     impersonator_id = session.impersonator_id
     if impersonator_id:
         actor = db.get(User, impersonator_id)
         if actor is None or (actor.status or "active") != "active" or actor.role != "super_admin":
+            session.revoked_at = now
+            session.last_used_at = now
+            db.commit()
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=SESSION_EXPIRED_DETAIL)
+    elif is_mfa_enforced_for(db, user) and not has_enabled_mfa(db, user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Two-factor authentication must be enabled for your role before continuing.",
+        )
+
+    # Rotate atomically: only the request that revokes the old session may issue a new one.
     rotated = db.execute(
         update(UserSession)
         .where(
@@ -440,8 +505,8 @@ def refresh(
     )
     db.add(new_session)
     db.flush()
-    user.last_login_at = now
-    user.last_active_at = now
+    if not impersonator_id:
+        user.last_active_at = now
     access_token = create_access_token(
         user.id,
         new_session.id,
@@ -483,7 +548,7 @@ def logout(
             revoked_any = True
 
     # Also revoke the session tied to the access cookie, if present.
-    access = request.cookies.get("pdfchat_access")
+    access = request.cookies.get(ACCESS_COOKIE)
     if access:
         payload = decode_access_token(access)
         if payload:
@@ -502,14 +567,16 @@ def logout(
 def forgot_password(
     payload: ForgotPasswordRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     enforce_rate_limit(request, "auth:forgot", 10, 900)
     settings = get_settings()
     email = _normalize_email(payload.email)
+    enforce_rate_limit(request, "auth:forgot:email", 5, 900, suffix=email)
     generic = "If an account exists for that email, we've sent a password reset link."
     user = db.scalar(select(User).where(User.email == email))
-    if user is None:
+    if user is None or (user.status or "active") in {"suspended", "deleted"}:
         return {"message": generic}
 
     now = utcnow()
@@ -537,7 +604,7 @@ def forgot_password(
     smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
     reset_url = f"{settings.frontend_url}/reset-password?token={quote(token)}"
     if smtp_configured:
-        send_password_reset_email(email, reset_url)
+        background_tasks.add_task(send_password_reset_email, email, reset_url)
     elif not settings.is_production:
         # Local-first mode has no email delivery configured; surface the link directly.
         data["reset_token"] = token
@@ -573,7 +640,7 @@ def reset_password(
         db.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESET_INVALID_DETAIL)
     user = db.get(User, reset.user_id)
-    if user is None:
+    if user is None or (user.status or "active") in {"suspended", "deleted"}:
         db.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_RESET_INVALID_DETAIL)
 
@@ -581,14 +648,11 @@ def reset_password(
     user.force_password_reset = False
     user.updated_at = now
     # Sign out every existing session and revoke API keys after a password reset.
-    sessions = db.scalars(
-        select(UserSession).where(
-            UserSession.user_id == user.id,
-            UserSession.revoked_at.is_(None),
-        )
-    ).all()
-    for session in sessions:
-        session.revoked_at = now
+    db.execute(
+        update(UserSession)
+        .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
     db.execute(
         update(ApiKey)
         .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
@@ -600,8 +664,12 @@ def reset_password(
 
 @router.post("/verify-email/request")
 def request_email_verification(
-    db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "auth:verify:request", 5, 900, suffix=user.id)
     settings = get_settings()
     if user.email_verified:
         return {"message": "Your email address is already verified.", "email_verified": True}
@@ -625,7 +693,9 @@ def request_email_verification(
     db.commit()
     verify_url = f"{settings.frontend_url}/verify-email?token={quote(token)}"
     data: dict[str, Any] = {"message": "Verification email sent. Check your inbox.", "email_verified": False}
-    if send_verification_email(user.email, verify_url):
+    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    if smtp_configured:
+        background_tasks.add_task(send_verification_email, user.email, verify_url)
         return data
     if not settings.is_production:
         data["verify_token"] = token
@@ -634,7 +704,12 @@ def request_email_verification(
 
 
 @router.post("/verify-email")
-def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+def verify_email(
+    payload: VerifyEmailRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    enforce_rate_limit(request, "auth:verify", 20, 900)
     now = utcnow()
     row = db.scalar(
         select(EmailVerificationToken).where(
@@ -651,6 +726,7 @@ def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)) -> 
         .where(
             EmailVerificationToken.id == row.id,
             EmailVerificationToken.used_at.is_(None),
+            EmailVerificationToken.expires_at > now,
         )
         .values(used_at=now)
     )
@@ -661,9 +737,12 @@ def verify_email(payload: VerifyEmailRequest, db: Session = Depends(get_db)) -> 
             detail="This verification link is invalid or has expired. Request a new one.",
         )
     user = db.get(User, row.user_id)
-    if user is None:
+    if user is None or (user.status or "active") in {"suspended", "deleted"}:
         db.rollback()
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Account not found.")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This verification link is invalid or has expired. Request a new one.",
+        )
     user.email_verified = True
     if user.status == "pending_verification":
         user.status = "active"
@@ -733,6 +812,7 @@ def mfa_challenge(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Enter an authenticator code or recovery code to continue.",
         )
+    enforce_rate_limit(request, "auth:mfa:account", 10, 900, suffix=user.id)
     if not _verify_mfa_code(mfa, payload.mfa_code, payload.recovery_code):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -755,8 +835,9 @@ def mfa_challenge(
 @router.get("/callback/google")
 def google_callback(
     request: Request, response: Response, db: Session = Depends(get_db)
-) -> dict[str, Any]:
+) -> Any:
     """Handle the Google OAuth callback after the user authorizes."""
+    enforce_rate_limit(request, "auth:oauth:callback", 30, 900)
     settings = get_settings()
     if not _google_configured(settings):
         raise HTTPException(
@@ -772,30 +853,38 @@ def google_callback(
     state = request.query_params.get("state")
     stored = decode_oauth_state_token(request.cookies.get(OAUTH_STATE_COOKIE), settings)
     if stored is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Your Google sign-in session is missing or has expired. Please try again.",
+        return _oauth_error_response(
+            HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Your Google sign-in session is missing or has expired. Please try again.",
+            ),
+            settings,
         )
     if not state or not secrets.compare_digest(str(stored.get("state", "")), str(state)):
+        # Do not clear the cookie on state mismatch so a forged callback cannot abort a legitimate flow.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Google sign-in could not be verified. Please try again.",
         )
     if stored.get("provider") != "google":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Google sign-in could not be verified. Please try again.",
+        return _oauth_error_response(
+            HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Google sign-in could not be verified. Please try again.",
+            ),
+            settings,
         )
-    response.delete_cookie(
-        OAUTH_STATE_COOKIE, path="/", samesite="lax", secure=settings.cookie_secure
-    )
-    return _google_exchange_code(
-        db,
-        code,
-        request,
-        response,
-        code_verifier=str(stored["code_verifier"]),
-    )
+    _clear_oauth_state_cookie(response, settings)
+    try:
+        return _google_exchange_code(
+            db,
+            code,
+            request,
+            response,
+            code_verifier=str(stored["code_verifier"]),
+        )
+    except HTTPException as exc:
+        return _oauth_error_response(exc, settings)
 
 
 @router.get("/callback/apple")
@@ -854,6 +943,8 @@ def firebase_login(
     if claims.get("email_verified") is not True:
         raise HTTPException(status_code=400, detail="Firebase did not confirm this email address.")
 
+    firebase_uid = str(claims.get("sub") or claims.get("uid") or "").strip() or None
+    safe_picture = validate_avatar_url(claims.get("picture"))
     user = db.scalar(select(User).where(User.email == email))
     invite: WorkspaceInvite | None = None
     if user is None:
@@ -864,18 +955,7 @@ def firebase_login(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Registration is invite-only. Ask an administrator for an invite link.",
                 )
-            invite = db.scalar(
-                select(WorkspaceInvite).where(WorkspaceInvite.token_hash == hash_token(payload.invite_token))
-            )
-            now = utcnow()
-            if (
-                invite is None
-                or invite.accepted_at is not None
-                or (invite.expires_at is not None and invite.expires_at <= now)
-            ):
-                raise HTTPException(status_code=400, detail="This invite link is invalid or has expired.")
-            if invite.email.lower() != email:
-                raise HTTPException(status_code=400, detail="This invite was sent to a different email address.")
+            invite = _validate_and_load_invite(db, payload.invite_token, email)
         if not bool(get_setting(db, "signup_open", settings.signup_open)):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -887,32 +967,46 @@ def firebase_login(
                 detail="The service is temporarily under maintenance. Please try again shortly.",
             )
         full_name = str(claims.get("name") or email).strip()[:160] or email
+        prefs = {**Preferences().model_dump(), "oauth_provider": "firebase"}
+        if firebase_uid:
+            prefs["firebase_uid"] = firebase_uid
         user = User(
             email=email,
             password_hash=None,
             full_name=full_name,
-            avatar_url=claims.get("picture"),
+            avatar_url=safe_picture,
             email_verified=True,
-            preferences={**Preferences().model_dump(), "oauth_provider": "firebase"},
+            preferences=prefs,
             storage_quota_b=settings.default_storage_quota_bytes,
         )
         db.add(user)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists. Please try signing in again.",
+            )
         if invite is not None:
-            invite.accepted_at = utcnow()
-            exists = db.get(WorkspaceMember, {"workspace_id": invite.workspace_id, "user_id": user.id})
-            if exists is None:
-                db.add(WorkspaceMember(workspace_id=invite.workspace_id, user_id=user.id, role=invite.role))
+            _consume_invite_atomically(db, invite, user.id)
     else:
         if (getattr(user, "status", "active") or "active") != "active":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=account_status_detail(user.status),
             )
-        if user.password_hash and not user.email_verified:
+        if not user.email_verified:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists. Verify your email or sign in with your password.",
+            )
+        prefs = dict(user.preferences or {})
+        existing_uid = prefs.get("firebase_uid")
+        if existing_uid and firebase_uid and existing_uid != firebase_uid:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email is already linked to a different sign-in identity.",
             )
         mfa = db.get(UserMfa, user.id, with_for_update=True)
         if mfa is not None and mfa.enabled:
@@ -923,28 +1017,25 @@ def firebase_login(
                     label="Firebase",
                     settings=settings,
                 )
+            enforce_rate_limit(request, "auth:mfa:account", 10, 900, suffix=user.id)
             if not _verify_mfa_code(mfa, payload.mfa_code, payload.recovery_code):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="That authenticator code isn't valid. Try again or use a recovery code.",
                 )
         else:
-            enforced = {
-                r.strip()
-                for r in str(get_setting(db, "enforce_mfa_roles", settings.enforce_mfa_roles) or "").split(",")
-                if r.strip()
-            }
-            if enforced and ((user.role or "user") in enforced or "*" in enforced):
+            if is_mfa_enforced_for(db, user):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Two-factor authentication must be enabled for your role before signing in.",
                 )
-        if claims.get("name"):
+        if claims.get("name") and not user.full_name:
             user.full_name = str(claims.get("name"))[:160]
-        if claims.get("picture"):
-            user.avatar_url = str(claims.get("picture"))
-        prefs = dict(user.preferences or {})
-        prefs["oauth_provider"] = "firebase"
+        if safe_picture:
+            user.avatar_url = safe_picture
+        if firebase_uid:
+            prefs["firebase_uid"] = firebase_uid
+        prefs.setdefault("oauth_provider", "firebase")
         user.preferences = prefs
         user.updated_at = utcnow()
 
@@ -1078,6 +1169,8 @@ def _google_exchange_code(
             detail="Google did not confirm this email address. Verify it with Google and try again.",
         )
 
+    google_sub = str(userinfo.get("sub") or "").strip() or None
+    safe_picture = validate_avatar_url(userinfo.get("picture"))
     user = db.scalar(select(User).where(User.email == email))
     if user is None:
         if not bool(get_setting(db, "signup_open", settings.signup_open)) or bool(
@@ -1092,27 +1185,44 @@ def _google_exchange_code(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="The service is temporarily under maintenance. Please try again shortly.",
             )
+        prefs = {**Preferences().model_dump(), "oauth_provider": "google"}
+        if google_sub:
+            prefs["google_sub"] = google_sub
         user = User(
             email=email,
             password_hash=None,  # OAuth-only account; use forgot-password to set one
             full_name=(f"{given_name} {family_name}".strip() or email)[:160],
-            avatar_url=userinfo.get("picture"),
+            avatar_url=safe_picture,
             email_verified=True,
-            preferences={**Preferences().model_dump(), "oauth_provider": "google"},
+            preferences=prefs,
             storage_quota_b=settings.default_storage_quota_bytes,
         )
         db.add(user)
-        db.flush()
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists. Please try signing in again.",
+            )
     else:
         if (getattr(user, "status", "active") or "active") != "active":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=account_status_detail(user.status),
             )
-        if user.password_hash and not user.email_verified:
+        if not user.email_verified:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists. Verify your email or sign in with your password.",
+            )
+        prefs = dict(user.preferences or {})
+        existing_sub = prefs.get("google_sub")
+        if existing_sub and google_sub and existing_sub != google_sub:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This email is already linked to a different Google account.",
             )
         mfa = db.get(UserMfa, user.id)
         if mfa is not None and mfa.enabled:
@@ -1122,22 +1232,18 @@ def _google_exchange_code(
                 label="Google OAuth",
                 settings=settings,
             )
-        enforced = {
-            r.strip()
-            for r in str(get_setting(db, "enforce_mfa_roles", settings.enforce_mfa_roles) or "").split(",")
-            if r.strip()
-        }
-        if enforced and ((user.role or "user") in enforced or "*" in enforced):
+        if is_mfa_enforced_for(db, user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Two-factor authentication must be enabled for your role before signing in.",
             )
-        if given_name or family_name:
+        if (given_name or family_name) and not user.full_name:
             user.full_name = (f"{given_name} {family_name}".strip() or user.full_name)[:160]
-        if userinfo.get("picture"):
-            user.avatar_url = userinfo.get("picture")
-        prefs = dict(user.preferences or {})
-        prefs["oauth_provider"] = "google"
+        if safe_picture:
+            user.avatar_url = safe_picture
+        if google_sub:
+            prefs["google_sub"] = google_sub
+        prefs.setdefault("oauth_provider", "google")
         user.preferences = prefs
         user.updated_at = utcnow()
 

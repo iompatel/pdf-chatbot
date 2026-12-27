@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { CheckCircle2, Clock, ListChecks, Loader2, Plus, RotateCcw } from "lucide-react";
 import { useToast } from "@/components/providers";
@@ -62,25 +62,31 @@ function QuizInner() {
   const [answers, setAnswers] = useState<Record<string, string | number>>({});
   const [checked, setChecked] = useState<boolean>(false);
   const [secondsLeft, setSecondsLeft] = useState(600);
-  const [startTs, setStartTs] = useState<number>(Date.now());
 
   const [selectedDocId, setSelectedDocId] = useState("all");
   const [difficulty, setDifficulty] = useState<"easy" | "medium" | "hard" | "mixed">("mixed");
   const [quizType, setQuizType] = useState<"mcq" | "tf" | "mixed">("mcq");
   const [count, setCount] = useState(6);
   const [creating, setCreating] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [retaking, setRetaking] = useState(false);
+  const [savingMistakes, setSavingMistakes] = useState(false);
+  const [deletingQuizId, setDeletingQuizId] = useState<string | null>(null);
+  const quizReqIdRef = useRef(0);
 
   const loadQuiz = useCallback(async (quizId: string) => {
+    const reqId = ++quizReqIdRef.current;
     try {
       const res = await getQuizAttempt(quizId);
+      if (reqId !== quizReqIdRef.current) return;
       setActiveQuiz(res.quiz);
-      if (res.attempt) setLatestAttempt(res.attempt);
+      setLatestAttempt(res.attempt ?? null);
       setQIdx(0);
       setAnswers({});
       setChecked(false);
-      setSecondsLeft(res.quiz.time_limit_sec || 600);
-      setStartTs(Date.now());
+      setSecondsLeft(res.quiz.time_limit_sec || 0);
     } catch (err) {
+      if (reqId !== quizReqIdRef.current) return;
       toast((err as Error).message, "error");
     }
   }, [toast]);
@@ -94,13 +100,14 @@ function QuizInner() {
       ]);
       setDocs(dRes.documents);
       setQuizzes(qRes);
-      if (aRes.attempts[0]) setLatestAttempt(aRes.attempts[0]);
 
       const reqQuiz = params.get("quizId");
       if (reqQuiz) {
         await loadQuiz(reqQuiz);
       } else if (qRes[0]) {
         await loadQuiz(qRes[0].id);
+      } else if (aRes.attempts[0]) {
+        setLatestAttempt(aRes.attempts[0]);
       }
     } catch (err) {
       toast((err as Error).message, "error");
@@ -108,18 +115,26 @@ function QuizInner() {
   }, [params, loadQuiz, toast]);
 
   useEffect(() => {
-    loadInitial();
+    void loadInitial();
   }, [loadInitial]);
 
+  const isQuizTimed = Boolean(
+    activeQuiz &&
+      activeQuiz.status === "in_progress" &&
+      (activeQuiz as QuizSummary & { include_timer?: boolean }).include_timer &&
+      activeQuiz.time_limit_sec > 0,
+  );
+
   useEffect(() => {
-    if (!activeQuiz) return;
+    if (!isQuizTimed) return;
     const t = setInterval(() => {
       setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
     }, 1000);
     return () => clearInterval(t);
-  }, [activeQuiz]);
+  }, [isQuizTimed]);
 
   const handleGenerate = async () => {
+    if (creating) return;
     setCreating(true);
     try {
       const docIds = selectedDocId === "all" ? docs.map((d) => d.id) : [selectedDocId];
@@ -135,11 +150,11 @@ function QuizInner() {
       });
       setQuizzes((p) => [res.quiz, ...p.filter((q) => q.id !== res.quiz.id)]);
       setActiveQuiz(res.quiz);
+      setLatestAttempt(null);
       setQIdx(0);
       setAnswers({});
       setChecked(false);
-      setSecondsLeft(res.quiz.time_limit_sec || 600);
-      setStartTs(Date.now());
+      setSecondsLeft(res.quiz.time_limit_sec || 0);
       toast(`Quiz ready (${res.quiz.question_count} questions)`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -149,12 +164,13 @@ function QuizInner() {
   };
 
   const handleSubmit = async () => {
-    if (!activeQuiz) return;
+    if (!activeQuiz || submitting) return;
+    setSubmitting(true);
     try {
       const res = await submitQuiz(activeQuiz.id, answers, activeQuiz);
       setLatestAttempt(res.attempt);
       setActiveQuiz((prev) =>
-        prev
+        prev && prev.id === activeQuiz.id
           ? {
               ...prev,
               status: "completed",
@@ -180,23 +196,63 @@ function QuizInner() {
       toast(`Scored ${res.attempt.score_pct}%!`, res.attempt.passed ? "success" : "info");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleRetakeWrong = async () => {
-    if (!latestAttempt) return;
+    if (!latestAttempt || retaking || latestAttempt.score_pct >= 100 || latestAttempt.correct_count >= latestAttempt.total_count) return;
+    setRetaking(true);
     try {
       const res = await generateWeakAreasQuiz();
       setActiveQuiz(res.quiz);
+      setLatestAttempt(null);
       setQuizzes((p) => [res.quiz, ...p.filter((q) => q.id !== res.quiz.id)]);
       setQIdx(0);
       setAnswers({});
       setChecked(false);
-      setSecondsLeft(res.quiz.time_limit_sec || 600);
-      setStartTs(Date.now());
+      setSecondsLeft(res.quiz.time_limit_sec || 0);
       toast("Loaded a practice quiz for your weak areas!", "success");
     } catch (err) {
       toast((err as Error).message, "info");
+    } finally {
+      setRetaking(false);
+    }
+  };
+
+  const handleSaveMistakes = async () => {
+    if (!latestAttempt || savingMistakes) return;
+    const mistakes = (latestAttempt.review_details || []).filter((item) => !item.is_correct);
+    const lines = [
+      `Scored **${latestAttempt.score_pct}%** (${latestAttempt.correct_count}/${latestAttempt.total_count} correct).`,
+    ];
+    if (mistakes.length > 0) {
+      lines.push("", "### Questions to Review");
+      mistakes.forEach((item, idx) => {
+        lines.push(
+          `\n**${idx + 1}. ${item.question}**`,
+          `- Your answer: ${item.selected_answer || "No answer submitted"}`,
+          `- Correct answer: ${item.correct_answer || "—"}`,
+        );
+        if (item.explanation) lines.push(`- Explanation: ${item.explanation}`);
+        if (item.source_page) lines.push(`- Source: ${item.source_document || "Document"}, p.${item.source_page}`);
+      });
+    } else {
+      lines.push("", "No mistakes recorded — every graded question was answered correctly.");
+    }
+    setSavingMistakes(true);
+    try {
+      await createSavedNote({
+        title: `Quiz ${mistakes.length > 0 ? "Mistakes" : "Summary"} — ${latestAttempt.quiz_title}`,
+        content: lines.join("\n"),
+        tags: ["Quiz", ...(mistakes.length > 0 ? ["Mistakes"] : [])],
+      });
+      toast(mistakes.length > 0 ? `Saved ${mistakes.length} mistake(s) to Bookmarks` : "Saved quiz summary to Bookmarks", "success");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setSavingMistakes(false);
     }
   };
 
@@ -277,7 +333,7 @@ function QuizInner() {
                   </div>
                   <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-secondary)] px-3 py-1 text-[12.5px] font-semibold tabular-nums">
                     <Clock className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                    {mm}:{ss}
+                    {isQuizTimed ? `${mm}:${ss}` : "Untimed"}
                   </span>
                 </div>
 
@@ -375,11 +431,12 @@ function QuizInner() {
                   </span>
                 ) : (
                   <button
-                    onClick={handleSubmit}
-                    className="ios-btn-primary inline-flex items-center gap-1.5 rounded-full px-6 py-2 text-[13px]"
+                    disabled={submitting}
+                    onClick={() => void handleSubmit()}
+                    className="ios-btn-primary inline-flex items-center gap-1.5 rounded-full px-6 py-2 text-[13px] disabled:opacity-50"
                   >
-                    <CheckCircle2 className="h-4 w-4" />
-                    Submit Quiz
+                    {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                    {submitting ? "Submitting…" : "Submit Quiz"}
                   </button>
                 )}
               </div>
@@ -460,28 +517,19 @@ function QuizInner() {
 
               <div className="flex flex-wrap gap-2.5 pt-2">
                 <button
-                  onClick={handleRetakeWrong}
-                  className="ios-btn-primary inline-flex flex-1 items-center justify-center gap-1.5 rounded-full px-4 py-2.5 text-[13px]"
+                  disabled={retaking || latestAttempt.score_pct >= 100 || latestAttempt.correct_count >= latestAttempt.total_count}
+                  onClick={() => void handleRetakeWrong()}
+                  className="ios-btn-primary inline-flex flex-1 items-center justify-center gap-1.5 rounded-full px-4 py-2.5 text-[13px] disabled:opacity-40"
                 >
                   <RotateCcw className="h-3.5 w-3.5" />
-                  Retake Wrong Questions
+                  {retaking ? "Loading…" : "Retake Wrong Questions"}
                 </button>
                 <button
-                  onClick={async () => {
-                    try {
-                      await createSavedNote({
-                        title: `Quiz Summary — ${latestAttempt.quiz_title}`,
-                        content: `Scored **${latestAttempt.score_pct}%** (${latestAttempt.correct_count}/${latestAttempt.total_count} correct).`,
-                        tags: ["Quiz"],
-                      });
-                      toast("Saved quiz summary to Bookmarks", "success");
-                    } catch (err) {
-                      toast((err as Error).message, "error");
-                    }
-                  }}
-                  className="ios-btn-secondary rounded-full px-4 py-2.5 text-[13px] font-semibold"
+                  disabled={savingMistakes}
+                  onClick={() => void handleSaveMistakes()}
+                  className="ios-btn-secondary rounded-full px-4 py-2.5 text-[13px] font-semibold disabled:opacity-50"
                 >
-                  Save Mistakes
+                  {savingMistakes ? "Saving…" : "Save Mistakes"}
                 </button>
               </div>
             </>
@@ -490,12 +538,12 @@ function QuizInner() {
       </div>
 
       {/* Saved Quizzes Quick Selector */}
-      {quizzes.length > 1 && (
+      {quizzes.length > 0 && (
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
           {quizzes.map((q) => (
             <div key={q.id} className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--separator)] bg-[var(--bg-surface)] pr-1">
               <button
-                onClick={() => loadQuiz(q.id)}
+                onClick={() => void loadQuiz(q.id)}
                 className={cn(
                   "rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition",
                   activeQuiz?.id === q.id ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]",
@@ -504,11 +552,14 @@ function QuizInner() {
                 {q.title} {q.latest_score != null ? `· ${q.latest_score}%` : ""}
               </button>
               <button
+                disabled={deletingQuizId === q.id}
                 onClick={async () => {
                   if (!window.confirm(`Delete quiz “${q.title}”?`)) return;
+                  setDeletingQuizId(q.id);
                   try {
                     await deleteQuiz(q.id);
-                    setQuizzes((prev) => prev.filter((item) => item.id !== q.id));
+                    const remaining = quizzes.filter((item) => item.id !== q.id);
+                    setQuizzes(remaining);
                     if (activeQuiz?.id === q.id) {
                       setActiveQuiz(null);
                       setLatestAttempt(null);
@@ -516,10 +567,13 @@ function QuizInner() {
                     toast("Quiz deleted", "info");
                   } catch (err) {
                     toast((err as Error).message, "error");
+                  } finally {
+                    setDeletingQuizId(null);
                   }
                 }}
-                className="rounded-full px-1.5 py-1 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--danger)]"
+                className="rounded-full px-1.5 py-1 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--danger)] disabled:opacity-40"
                 title="Delete quiz"
+                aria-label={`Delete quiz ${q.title}`}
               >
                 ×
               </button>

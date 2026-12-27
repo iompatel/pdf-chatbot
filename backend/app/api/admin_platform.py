@@ -218,10 +218,15 @@ def admin_list_workspaces(
             .group_by(Document.workspace_id)
         ).all()
     ) if ids else {}
+    now = utcnow()
     pending_invites = dict(
         db.execute(
             select(WorkspaceInvite.workspace_id, func.count(WorkspaceInvite.id))
-            .where(WorkspaceInvite.workspace_id.in_(ids), WorkspaceInvite.accepted_at.is_(None))
+            .where(
+                WorkspaceInvite.workspace_id.in_(ids),
+                WorkspaceInvite.accepted_at.is_(None),
+                or_(WorkspaceInvite.expires_at.is_(None), WorkspaceInvite.expires_at > now),
+            )
             .group_by(WorkspaceInvite.workspace_id)
         ).all()
     ) if ids else {}
@@ -263,8 +268,11 @@ def admin_update_workspace(
         ensure_can_manage_user(actor, ws_owner)
     before = {"name": ws.name, "is_suspended": ws.is_suspended}
     fields = payload.model_fields_set
-    if "name" in fields and payload.name:
-        ws.name = " ".join(payload.name.split())[:160]
+    if "name" in fields and payload.name is not None:
+        cleaned_name = " ".join(payload.name.split())[:160]
+        if not cleaned_name:
+            raise HTTPException(status_code=422, detail="Workspace name cannot be empty.")
+        ws.name = cleaned_name
     if "is_suspended" in fields and payload.is_suspended is not None:
         ws.is_suspended = payload.is_suspended
     ws.updated_at = utcnow()

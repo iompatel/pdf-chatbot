@@ -117,7 +117,7 @@ export default function Loader({
       >
         {RINGS.map((ring) => (
           <div
-            className="absolute inset-0 rounded-full motion-safe:animate-spin motion-reduce:animate-pulse"
+            className="absolute inset-0 rounded-full motion-safe:animate-spin motion-reduce:animate-none"
             key={ring.id}
             style={ring.style}
           />

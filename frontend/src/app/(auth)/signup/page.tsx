@@ -8,7 +8,7 @@ import { useAuth, useToast } from "@/components/providers";
 import { AuthShell } from "@/components/auth/AuthShell";
 import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import { apiFetch } from "@/lib/api";
-import { acceptWorkspaceInvite, firebaseLogin, normalizeUser } from "@/lib/backend";
+import { firebaseLogin, normalizeUser } from "@/lib/backend";
 import type { User } from "@/lib/types";
 
 function GoogleLogo() {
@@ -50,13 +50,6 @@ export default function SignupPage() {
       "";
     setUser(signedIn);
     const refreshed = await refreshUser();
-    if (token) {
-      try {
-        await acceptWorkspaceInvite(token);
-      } catch {
-        // new accounts already accepted the invite server-side
-      }
-    }
     toast("Signed in with Firebase", "success");
     if (refreshed?.force_password_reset) {
       router.replace("/settings");

@@ -28,11 +28,14 @@ export function MultiPdfDropzone({
 
   const handleUpload = async (file: File, helpers: UploadHelpers) => {
     helpers.onProgress(12);
-    const res = await uploadDocuments([file], selectedColl || null);
+    const res = await uploadDocuments([file], selectedColl || null, helpers.signal);
     if (helpers.signal.aborted) return;
     const result = res.results[0];
     if (!result) throw new Error("Upload returned no result.");
-    if (result.status === "error") {
+    if (result.status === "error" || result.status === "failed") {
+      if (result.document_id) {
+        resultsRef.current.push(result);
+      }
       throw new Error(
         result.error_code === "PASSWORD_REQUIRED"
           ? "Password-protected — unlock it from the Library."
@@ -47,16 +50,19 @@ export function MultiPdfDropzone({
     toast(error.message, "error");
   };
 
-  const handleComplete = (files: File[]) => {
+  const handleComplete = (_files: File[]) => {
     const results = resultsRef.current;
     resultsRef.current = [];
     if (!results.length) return;
     const okCount = results.filter((r) => r.status === "ready" || r.status === "processing").length;
     const dupCount = results.filter((r) => r.status === "duplicate").length;
-    if (okCount > 0) {
-      toast(`Indexed ${okCount} document${okCount > 1 ? "s" : ""} for RAG chat`, "success");
-    } else if (dupCount > 0) {
-      toast(`${dupCount} duplicate document${dupCount > 1 ? "s" : ""} already in your library`, "info");
+    const lockedCount = results.filter((r) => r.error_code === "PASSWORD_REQUIRED").length;
+    const parts: string[] = [];
+    if (okCount > 0) parts.push(`Indexed ${okCount} document${okCount > 1 ? "s" : ""}`);
+    if (dupCount > 0) parts.push(`${dupCount} duplicate${dupCount > 1 ? "s" : ""} skipped`);
+    if (lockedCount > 0) parts.push(`${lockedCount} locked — unlock in Library`);
+    if (parts.length > 0) {
+      toast(parts.join(" · "), okCount > 0 ? "success" : "info");
     }
     onUploaded?.(results);
   };

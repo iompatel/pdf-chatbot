@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import SessionLocal, get_db
@@ -153,6 +153,17 @@ def _conversation_cards(db: Session, user_id: str, convs: list[Conversation]) ->
     ready_docs = list(
         db.scalars(
             select(Document)
+            .options(
+                load_only(
+                    Document.id,
+                    Document.title,
+                    Document.original_name,
+                    Document.status,
+                    Document.page_count,
+                    Document.collection_id,
+                    Document.created_at,
+                )
+            )
             .where(accessible_documents_clause(user_id), Document.status == "ready")
             .order_by(Document.created_at.asc())
         ).all()
@@ -274,8 +285,10 @@ def list_conversations(
         )
 
     if document_id and document_id != "all":
-        doc = db.get(Document, document_id)
-        if doc is None or doc.user_id != user.id:
+        doc = db.scalar(
+            select(Document).where(Document.id == document_id, accessible_documents_clause(user.id))
+        )
+        if doc is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
         linked_to_doc = select(ConversationDocument.conversation_id).where(
             ConversationDocument.document_id == doc.id
@@ -546,6 +559,11 @@ def rate_message(
     message = db.get(Message, message_id)
     if message is None or message.user_id != user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found.")
+    if message.role != "assistant":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Only assistant messages can be rated.",
+        )
     message.feedback = payload.feedback
     db.commit()
     return {"ok": True, "message_id": message.id, "feedback": message.feedback}

@@ -55,21 +55,40 @@ function DualLineTrendChart({ data }: { data: { day: string; queries: number; qu
 export default function AdminOverviewPage() {
   const { user } = useAuth();
   const { toast } = useToast();
+  const userId = user?.id;
+  const userRole = user?.role;
+  const isStaff = userRole === "admin" || userRole === "super_admin" || userRole === "moderator";
   const [data, setData] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user?.role !== "admin" && user?.role !== "super_admin" && user?.role !== "moderator") {
+    if (!isStaff) {
       setLoading(false);
       return;
     }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
     getAdminOverview()
-      .then(setData)
-      .catch((err) => toast((err as Error).message, "error"))
-      .finally(() => setLoading(false));
-  }, [user, toast]);
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = (err as Error).message || "Failed to load admin overview";
+        setError(msg);
+        toast(msg, "error");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, userRole, isStaff, toast]);
 
-  if (!loading && user?.role !== "admin" && user?.role !== "super_admin" && user?.role !== "moderator") {
+  if (!loading && !isStaff) {
     return (
       <div className="mx-auto max-w-md px-4 py-20 text-center space-y-3">
         <ShieldAlert className="mx-auto h-10 w-10 text-[var(--warning)]" />
@@ -88,7 +107,15 @@ export default function AdminOverviewPage() {
             Admin Console
           </h1>
           <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">
-            Updated just now, all systems normal.
+            {error
+              ? "Unable to load live system status."
+              : !data
+                ? "Loading system overview…"
+                : data.kpis.uptime_pct === "Healthy" && data.queue.failed === 0
+                  ? "Updated just now, all systems normal."
+                  : data.kpis.uptime_pct !== "Healthy"
+                    ? "System degraded — check storage, API, and ingestion queue."
+                    : `${data.queue.failed} failed ingestion job${data.queue.failed === 1 ? "" : "s"} require attention.`}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -117,9 +144,13 @@ export default function AdminOverviewPage() {
         </div>
       </div>
 
-      {loading || !data ? (
+      {loading ? (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((i) => <div key={i} className="ios-card h-28 animate-pulse" />)}
+        </div>
+      ) : error || !data ? (
+        <div className="ios-card p-6 text-center space-y-2">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{error || "Overview unavailable."}</p>
         </div>
       ) : (
         <>
@@ -136,8 +167,8 @@ export default function AdminOverviewPage() {
             </div>
             <div className="ios-card p-5">
               <p className="text-[12px] font-medium text-[var(--text-secondary)]">System health</p>
-              <p className="mt-2 text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.uptime_pct}</p>
-              <p className="mt-2.5 text-[12px] font-semibold text-[var(--success)]">API, database and storage</p>
+              <p className={cn("mt-2 text-[32px] font-bold tracking-tight tabular-nums leading-none", data.kpis.uptime_pct !== "Healthy" && "text-[var(--warning)]")}>{data.kpis.uptime_pct}</p>
+              <p className={cn("mt-2.5 text-[12px] font-semibold", data.kpis.uptime_pct === "Healthy" ? "text-[var(--success)]" : "text-[var(--warning)]")}>API, database and storage</p>
             </div>
             <div className="ios-card p-5">
               <p className="text-[12px] font-medium text-[var(--text-secondary)]">Avg response latency</p>

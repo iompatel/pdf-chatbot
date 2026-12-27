@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Bookmark, Download, FileText, Loader2, Minus, Plus } from "lucide-react";
 import { useToast } from "@/components/providers";
@@ -29,18 +29,27 @@ function QAPageInner() {
   const [selectedDocId, setSelectedDocId] = useState<string>("all");
   const [style, setStyle] = useState<"detailed" | "short" | "flashcards">("detailed");
   const [generating, setGenerating] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [creatingQuiz, setCreatingQuiz] = useState(false);
+  const [bookmarkingId, setBookmarkingId] = useState<string | null>(null);
 
   const [revealMode, setRevealMode] = useState<"reveal" | "hide">("reveal");
   const [openIds, setOpenIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
+  const bankReqIdRef = useRef(0);
 
   const loadBankDetail = useCallback(async (bankId: string) => {
+    const reqId = ++bankReqIdRef.current;
     try {
       const res = await getQABank(bankId);
+      if (reqId !== bankReqIdRef.current) return;
       setActiveBank(res.bank);
       const firstId = res.bank.items?.[0]?.id;
-      if (firstId) setOpenIds({ [firstId]: true });
+      setOpenIds(firstId ? { [firstId]: true } : {});
+      setRevealMode("hide");
     } catch (err) {
+      if (reqId !== bankReqIdRef.current) return;
       toast((err as Error).message, "error");
     }
   }, [toast]);
@@ -61,19 +70,25 @@ function QAPageInner() {
   }, [params, loadBankDetail, toast]);
 
   useEffect(() => {
-    loadInitial();
+    void loadInitial();
   }, [loadInitial]);
 
   const handleGenerate = async () => {
+    if (generating) return;
+    const docIds = selectedDocId === "all" ? docs.map((d) => d.id) : [selectedDocId];
+    if (docIds.length === 0) {
+      toast("Upload and index a PDF before extracting Q&As.", "info");
+      return;
+    }
     setGenerating(true);
     try {
-      const docIds = selectedDocId === "all" ? docs.map((d) => d.id) : [selectedDocId];
       const res = await generateQABank(docIds, style, 40);
       setBanks((prev) => [res.bank, ...prev]);
       setActiveBank(res.bank);
       setRevealMode("reveal");
-      const firstId = res.bank.items?.[0]?.id;
-      if (firstId) setOpenIds({ [firstId]: true });
+      const nextOpen: Record<string, boolean> = {};
+      (res.bank.items || []).forEach((it) => { nextOpen[it.id] = true; });
+      setOpenIds(nextOpen);
       toast(`Extracted ${res.bank.total_items} Q&As across ${res.bank.total_pages} pages!`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -97,7 +112,9 @@ function QAPageInner() {
   };
 
   const handleBookmark = async (item: QAItem) => {
+    if (bookmarkingId) return;
     const next = !item.bookmarked;
+    setBookmarkingId(item.id);
     try {
       await bookmarkQAItem(item.id, next);
       setActiveBank((prev) =>
@@ -108,27 +125,54 @@ function QAPageInner() {
       toast(next ? "Bookmarked Q&A" : "Removed bookmark", "info");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBookmarkingId(null);
     }
   };
 
   const handleExport = async (fmt: "pdf" | "md") => {
-    if (!activeBank) return;
+    if (!activeBank || exporting) return;
+    setExporting(true);
     try {
       await downloadQABankExport(activeBank.id, fmt, activeBank.title);
       toast(`Exported Q&A bank as .${fmt}`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setExporting(false);
     }
   };
 
   const handleCreateQuiz = async () => {
-    if (!activeBank) return;
+    if (!activeBank || creatingQuiz) return;
+    setCreatingQuiz(true);
     try {
       const res = await generateQuizFromQABank(activeBank.id);
       toast("Created quiz from this Q&A bank!", "success");
       router.push(`/quiz?quizId=${res.quiz.id}`);
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setCreatingQuiz(false);
+    }
+  };
+
+  const handleDeleteBank = async () => {
+    if (!activeBank || deleting) return;
+    if (!window.confirm(`Delete Q&A bank “${activeBank.title}”?`)) return;
+    setDeleting(true);
+    const deleteId = activeBank.id;
+    try {
+      await deleteQABank(deleteId);
+      const remaining = banks.filter((b) => b.id !== deleteId);
+      setBanks(remaining);
+      setActiveBank(null);
+      if (remaining[0]) await loadBankDetail(remaining[0].id);
+      toast("Q&A bank deleted", "info");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -149,6 +193,7 @@ function QAPageInner() {
           <select
             value={selectedDocId}
             onChange={(e) => setSelectedDocId(e.target.value)}
+            aria-label="Select source PDF"
             className="rounded-full bg-[var(--bg-secondary)] px-3 py-1.5 text-[12.5px] font-semibold outline-none"
           >
             <option value="all">Source: All PDFs</option>
@@ -159,6 +204,7 @@ function QAPageInner() {
           <select
             value={style}
             onChange={(e) => setStyle(e.target.value as typeof style)}
+            aria-label="Select Q&A style"
             className="rounded-full bg-[var(--bg-secondary)] px-3 py-1.5 text-[12.5px] font-semibold outline-none"
           >
             <option value="detailed">Detailed</option>
@@ -167,8 +213,8 @@ function QAPageInner() {
           </select>
           <button
             disabled={generating || docs.length === 0}
-            onClick={handleGenerate}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition"
+            onClick={() => void handleGenerate()}
+            className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-3.5 py-1.5 text-[12.5px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white transition disabled:opacity-40"
           >
             {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
             Extract All
@@ -185,34 +231,22 @@ function QAPageInner() {
               { value: "hide", label: "Hide all" },
             ]}
           />
-          <button onClick={() => handleExport("pdf")} disabled={!activeBank} className="ios-btn-secondary inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12.5px] font-semibold">
+          <button onClick={() => void handleExport("pdf")} disabled={!activeBank || exporting} className="ios-btn-secondary inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-[12.5px] font-semibold disabled:opacity-40">
             <Download className="h-3.5 w-3.5" />
             PDF
           </button>
-          <button onClick={() => handleExport("md")} disabled={!activeBank} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[12.5px] font-semibold">
+          <button onClick={() => void handleExport("md")} disabled={!activeBank || exporting} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[12.5px] font-semibold disabled:opacity-40">
             MD
           </button>
           <button
-            onClick={async () => {
-              if (!activeBank) return;
-              try {
-                await deleteQABank(activeBank.id);
-                const remaining = banks.filter((b) => b.id !== activeBank.id);
-                setBanks(remaining);
-                setActiveBank(null);
-                if (remaining[0]) await loadBankDetail(remaining[0].id);
-                toast("Q&A bank deleted", "info");
-              } catch (err) {
-                toast((err as Error).message, "error");
-              }
-            }}
-            disabled={!activeBank}
-            className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--danger)]"
+            onClick={() => void handleDeleteBank()}
+            disabled={!activeBank || deleting}
+            className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--danger)] disabled:opacity-40"
           >
-            Delete
+            {deleting ? "Deleting…" : "Delete"}
           </button>
-          <button onClick={handleCreateQuiz} disabled={!activeBank} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px]">
-            Create Quiz
+          <button onClick={() => void handleCreateQuiz()} disabled={!activeBank || creatingQuiz} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px] disabled:opacity-40">
+            {creatingQuiz ? "Creating…" : "Create Quiz"}
           </button>
         </div>
       </div>
@@ -223,7 +257,7 @@ function QAPageInner() {
           {banks.map((b) => (
             <button
               key={b.id}
-              onClick={() => loadBankDetail(b.id)}
+              onClick={() => void loadBankDetail(b.id)}
               className={cn(
                 "shrink-0 rounded-full px-3.5 py-1.5 text-[12px] font-semibold border transition",
                 activeBank?.id === b.id
@@ -294,9 +328,10 @@ function QAPageInner() {
                         Source · {item.document_name}, p. {item.page_number}: &ldquo;{item.quote}&rdquo;
                       </p>
                       <button
-                        onClick={() => handleBookmark(item)}
+                        disabled={bookmarkingId === item.id}
+                        onClick={() => void handleBookmark(item)}
                         className={cn(
-                          "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-semibold",
+                          "inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-semibold disabled:opacity-50",
                           item.bookmarked ? "bg-[var(--warning-soft)] text-[var(--warning)]" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)]",
                         )}
                       >

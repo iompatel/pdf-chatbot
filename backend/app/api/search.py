@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.orm import Session, load_only
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import get_db
 from app.core.sql_utils import like_pattern
 from app.models import (
@@ -40,14 +40,21 @@ def _snippet(text: str, query: str, radius: int = 140) -> str:
 
 @router.get("")
 def global_search(
+    request: Request,
     q: str = Query(min_length=1, max_length=200),
     scope: Literal["all", "docs", "chats", "notes", "quizzes"] = Query(default="all"),
     limit: int = Query(default=10, ge=1, le=50),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    needle = like_pattern(q.strip())
+    enforce_rate_limit(request, "search:global", 60, 60, suffix=user.id)
     query_text = q.strip()
+    if not query_text:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Search query cannot be blank.",
+        )
+    needle = like_pattern(query_text)
     items: list[dict[str, Any]] = []
 
     if scope in {"all", "docs"}:

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { Search } from "lucide-react";
 import { useToast } from "@/components/providers";
@@ -31,18 +31,35 @@ export default function HistoryPage() {
   const [attempts, setAttempts] = useState<QuizAttempt[]>([]);
   const [docs, setDocs] = useState<PdfDocument[]>([]);
   const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    listDocuments()
+      .then((res) => {
+        if (!cancelled) setDocs(res.documents);
+      })
+      .catch((err) => {
+        if (!cancelled) toast((err as Error).message, "error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [toast]);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     try {
-      const [cRes, bRes, aRes, dRes] = await Promise.all([
+      const [cRes, bRes, aRes] = await Promise.all([
         listConversations({
           search: query.trim(),
           document_id: docFilter !== "all" ? docFilter : undefined,
         }),
         listQABanks(query.trim()),
         listQuizAttempts(),
-        listDocuments(),
       ]);
+      if (reqId !== reqIdRef.current) return;
       setChats(cRes.conversations);
       setBanks(bRes.banks);
       setAttempts(
@@ -50,16 +67,16 @@ export default function HistoryPage() {
           ? aRes.attempts.filter((a) => a.quiz_title.toLowerCase().includes(query.trim().toLowerCase()))
           : aRes.attempts,
       );
-      setDocs(dRes.documents);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       toast((err as Error).message, "error");
     } finally {
-      setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
   }, [query, docFilter, toast]);
 
   useEffect(() => {
-    const t = setTimeout(load, 120);
+    const t = setTimeout(() => void load(), 120);
     return () => clearTimeout(t);
   }, [load]);
 
@@ -75,43 +92,57 @@ export default function HistoryPage() {
   }, [chats]);
 
   const handlePinChat = async (cv: ConversationSummary) => {
+    if (busyId) return;
+    setBusyId(cv.id);
     try {
       await updateConversation(cv.id, { is_pinned: !cv.is_pinned });
       toast(cv.is_pinned ? "Unpinned" : "Pinned", "info");
-      load();
+      await load();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleDeleteChat = async (id: string) => {
-    if (!confirm("Delete this conversation?")) return;
+    if (busyId || !window.confirm("Delete this conversation?")) return;
+    setBusyId(id);
     try {
       await deleteConversation(id);
       toast("Deleted", "info");
-      load();
+      await load();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleDeleteBank = async (id: string) => {
-    if (!confirm("Delete this Q&A bank?")) return;
+    if (busyId || !window.confirm("Delete this Q&A bank?")) return;
+    setBusyId(id);
     try {
       await deleteQABank(id);
       toast("Deleted Q&A bank", "info");
-      load();
+      await load();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleExportChat = async (cv: ConversationSummary) => {
+    if (busyId) return;
+    setBusyId(cv.id);
     try {
       await downloadConversationExport(cv.id, "md", cv.title);
       toast("Exported .md", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -151,14 +182,17 @@ export default function HistoryPage() {
             className="ios-input rounded-full w-full py-2.5 pl-10 pr-4 text-[14px]"
           />
         </div>
-        <select
-          value={docFilter}
-          onChange={(e) => setDocFilter(e.target.value)}
-          className="rounded-full bg-[var(--bg-surface)] border border-[var(--separator)] px-4 py-2.5 text-[13px] font-semibold outline-none"
-        >
-          <option value="all">PDF: All PDFs</option>
-          {docs.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
-        </select>
+        {tab === "chats" ? (
+          <select
+            value={docFilter}
+            onChange={(e) => setDocFilter(e.target.value)}
+            aria-label="Filter chats by PDF"
+            className="rounded-full bg-[var(--bg-surface)] border border-[var(--separator)] px-4 py-2.5 text-[13px] font-semibold outline-none"
+          >
+            <option value="all">PDF: All PDFs</option>
+            {docs.map((d) => <option key={d.id} value={d.id}>{d.title}</option>)}
+          </select>
+        ) : null}
       </div>
 
       {loading ? (
@@ -177,19 +211,26 @@ export default function HistoryPage() {
                   {grp.items.map((cv) => (
                     <div key={cv.id} className="flex items-center justify-between gap-2 px-4 py-3">
                       <Link href={`/chat/${cv.id}`} className="min-w-0 flex-1">
-                        <p className="truncate text-[14px] font-semibold hover:text-[var(--accent)] transition">{cv.title}</p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="truncate text-[14px] font-semibold hover:text-[var(--accent)] transition">{cv.title}</p>
+                          {cv.is_archived ? (
+                            <span className="shrink-0 rounded-full bg-[var(--bg-secondary)] px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+                              Archived
+                            </span>
+                          ) : null}
+                        </div>
                         <p className="truncate text-[11.5px] text-[var(--text-tertiary)]">
                           {cv.doc_names.slice(0, 2).join(", ") || "All PDFs"} · {formatRelativeTime(cv.last_msg_at)}
                         </p>
                       </Link>
                       <div className="flex shrink-0 items-center gap-2 text-[11.5px] font-semibold">
-                        <button onClick={() => handlePinChat(cv)} className="text-[var(--accent)] hover:underline">
+                        <button disabled={busyId === cv.id} onClick={() => void handlePinChat(cv)} className="text-[var(--accent)] hover:underline disabled:opacity-40">
                           {cv.is_pinned ? "Unpin" : "Pin"}
                         </button>
-                        <button onClick={() => handleExportChat(cv)} className="text-[var(--accent)] hover:underline">
+                        <button disabled={busyId === cv.id} onClick={() => void handleExportChat(cv)} className="text-[var(--accent)] hover:underline disabled:opacity-40">
                           Export
                         </button>
-                        <button onClick={() => handleDeleteChat(cv.id)} className="text-[var(--danger)] hover:underline">
+                        <button disabled={busyId === cv.id} onClick={() => void handleDeleteChat(cv.id)} className="text-[var(--danger)] hover:underline disabled:opacity-40">
                           Delete
                         </button>
                       </div>
@@ -215,7 +256,7 @@ export default function HistoryPage() {
                 </Link>
                 <div className="flex shrink-0 items-center gap-3 text-[12px] font-semibold">
                   <Link href={`/qa?bank=${b.id}`} className="text-[var(--accent)] hover:underline">Open</Link>
-                  <button onClick={() => handleDeleteBank(b.id)} className="text-[var(--danger)] hover:underline">Delete</button>
+                  <button disabled={busyId === b.id} onClick={() => void handleDeleteBank(b.id)} className="text-[var(--danger)] hover:underline disabled:opacity-40">Delete</button>
                 </div>
               </div>
             ))}
@@ -240,7 +281,7 @@ export default function HistoryPage() {
                 {a.score_pct}%
               </span>
               <Link href={`/quiz?quizId=${a.quiz_id}`} className="text-[12.5px] font-semibold text-[var(--accent)] hover:underline">
-                Retake
+                View Results
               </Link>
             </div>
           ))}

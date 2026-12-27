@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Loader2 } from "lucide-react";
@@ -17,6 +17,7 @@ function CallbackInner() {
   const { toast } = useToast();
   const [error, setError] = useState<string | null>(null);
   const [mfaToken, setMfaToken] = useState<string | null>(null);
+  const startedRef = useRef(false);
 
   const finishSignIn = useCallback(
     async (user: User) => {
@@ -29,16 +30,16 @@ function CallbackInner() {
   );
 
   useEffect(() => {
+    if (startedRef.current) return;
+    startedRef.current = true;
     const code = params.get("code");
     const state = params.get("state");
     if (!code || !state) {
       setError("Google did not return a sign-in code. Please try again.");
       return;
     }
-    let cancelled = false;
     completeGoogleOAuth(code, state)
       .then(async (result) => {
-        if (cancelled) return;
         if (result.mfa_required) {
           setMfaToken(result.mfa_token);
           return;
@@ -46,14 +47,10 @@ function CallbackInner() {
         await finishSignIn(result.user);
       })
       .catch((err) => {
-        if (cancelled) return;
         const message = err instanceof Error ? err.message : "Google sign-in failed.";
         setError(message);
         toast(message, "error");
       });
-    return () => {
-      cancelled = true;
-    };
   }, [finishSignIn, params, toast]);
 
   return (

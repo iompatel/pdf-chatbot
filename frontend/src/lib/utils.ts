@@ -1,6 +1,6 @@
 export function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
   let idx = 0;
   let val = bytes;
   while (val >= 1024 && idx < units.length - 1) {
@@ -12,7 +12,10 @@ export function formatBytes(bytes: number): string {
 
 export function formatRelativeTime(iso: string): string {
   const date = new Date(iso);
-  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000);
+  const ts = date.getTime();
+  if (!Number.isFinite(ts)) return "—";
+  const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < -60) return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
   if (diffSec < 45) return "Just now";
   const diffMin = Math.floor(diffSec / 60);
   if (diffMin < 60) return `${diffMin}m ago`;
@@ -27,6 +30,7 @@ export function formatRelativeTime(iso: string): string {
 export function groupLabelForDate(iso: string): string {
   const now = new Date();
   const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "Older";
   const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startItem = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   const diffDays = Math.round((startToday - startItem) / 86400000);
@@ -54,4 +58,19 @@ export function getInitials(name: string): string {
 
 export function cn(...classes: (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(" ");
+}
+
+export function safeHttpUrl(url: string | null | undefined): string | null {
+  if (!url || typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }

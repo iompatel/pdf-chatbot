@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
@@ -7,9 +8,17 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Text, cast, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import ensure_can_manage_user, manageable_owner_clause, require_moderator
+from app.api.deps import (
+    enforce_rate_limit,
+    ensure_can_manage_user,
+    manageable_owner_clause,
+    require_moderator,
+)
+
+logger = logging.getLogger(__name__)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.sql_utils import json_array_contains
@@ -85,9 +94,15 @@ class AdminIdsRequest(BaseModel):
 
 
 class AdminReindexBulkRequest(BaseModel):
-    document_ids: list[str] | None = None
+    document_ids: list[str] | None = Field(default=None, max_length=500)
     failed: bool = False
     stale: bool = False
+
+
+class AdminDocumentUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    collection_id: str | None = Field(default=None, max_length=64)
 
 
 class AdminSavedCreate(BaseModel):
@@ -400,38 +415,72 @@ def admin_reindex_bulk(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = select(Document).where(Document.id.in_(payload.document_ids or [])) if payload.document_ids else select(Document)
+    enforce_rate_limit(request, "admin:documents:reindex", 20, 3600, suffix=actor.id)
+    visibility = manageable_owner_clause(actor, Document.user_id)
     if payload.document_ids is not None and not payload.failed and not payload.stale:
-        docs = list(db.scalars(stmt).all())
+        docs = list(db.scalars(select(Document).where(Document.id.in_(payload.document_ids))).all())
+        _assert_many_manageable(db, actor, {doc.user_id for doc in docs})
     else:
         ids: set[str] = set()
         if payload.document_ids:
-            ids.update(db.scalars(select(Document.id).where(Document.id.in_(payload.document_ids))).all())
+            explicit_docs = list(
+                db.scalars(select(Document).where(Document.id.in_(payload.document_ids))).all()
+            )
+            _assert_many_manageable(db, actor, {doc.user_id for doc in explicit_docs})
+            ids.update(doc.id for doc in explicit_docs)
         if payload.failed:
-            ids.update(db.scalars(select(Document.id).where(Document.status == "failed")).all())
+            failed_stmt = select(Document.id).where(Document.status == "failed")
+            if visibility is not None:
+                failed_stmt = failed_stmt.where(visibility)
+            ids.update(db.scalars(failed_stmt).all())
         if payload.stale:
             active_model = get_embedder().model_id
-            ids.update(
-                db.scalars(
-                    select(Document.id).where(
-                        Document.status == "ready",
-                        or_(Document.embedding_model.is_(None), Document.embedding_model != active_model),
-                    )
-                ).all()
+            stale_chunk_docs = select(DocumentChunk.document_id).where(
+                or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
             )
+            stale_stmt = select(Document.id).where(
+                Document.status == "ready",
+                or_(
+                    Document.embedding_model.is_(None),
+                    Document.embedding_model != active_model,
+                    Document.id.in_(stale_chunk_docs),
+                ),
+            )
+            if visibility is not None:
+                stale_stmt = stale_stmt.where(visibility)
+            ids.update(db.scalars(stale_stmt).all())
         docs = list(db.scalars(select(Document).where(Document.id.in_(ids))).all()) if ids else []
-    _assert_many_manageable(db, actor, {doc.user_id for doc in docs})
     storage = get_storage()
-    queued = 0
+    to_enqueue: list[str] = []
     skipped = 0
     for doc in docs:
-        if doc.status in PROCESSING_STATUSES or doc.requires_password or not storage.exists(doc.storage_key):
+        if doc.status in PROCESSING_STATUSES or doc.requires_password:
             skipped += 1
             continue
-        ingestion_manager.enqueue(doc.id)
-        queued += 1
-    _audit(db, actor, "document.reindex_bulk", "document", "bulk", request, after={"queued": queued, "skipped": skipped})
+        try:
+            if not storage.exists(doc.storage_key):
+                skipped += 1
+                continue
+        except Exception:
+            skipped += 1
+            continue
+        to_enqueue.append(doc.id)
+    _audit(
+        db,
+        actor,
+        "document.reindex_bulk",
+        "document",
+        "bulk",
+        request,
+        after={"queued": len(to_enqueue), "skipped": skipped},
+    )
     db.commit()
+    queued = 0
+    for doc_id in to_enqueue:
+        if ingestion_manager.enqueue(doc_id):
+            queued += 1
+        else:
+            skipped += 1
     return {"ok": True, "queued": queued, "skipped": skipped}
 
 
@@ -455,7 +504,7 @@ def admin_bulk_delete_documents(
         try:
             storage.delete(key)
         except Exception:
-            pass
+            logger.warning("Failed to delete storage object %s during bulk delete", key, exc_info=True)
     return {"ok": True, "deleted": len(docs)}
 
 
@@ -557,7 +606,7 @@ def admin_download_document(
 @router.patch("/documents/{document_id}")
 def admin_update_document(
     document_id: str,
-    payload: dict[str, Any],
+    payload: AdminDocumentUpdate,
     request: Request,
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
@@ -569,21 +618,21 @@ def admin_update_document(
     if owner is not None:
         ensure_can_manage_user(actor, owner)
     before = {"title": doc.title, "tags": list(doc.tags or []), "collection_id": doc.collection_id}
-    if "title" in payload and payload["title"] is not None:
-        title = " ".join(str(payload["title"]).split())
-        if title:
-            doc.title = title[:300]
-    if "tags" in payload and payload["tags"] is not None:
-        if not isinstance(payload["tags"], list):
-            raise HTTPException(status_code=422, detail="tags must be a list of strings.")
+    fields = payload.model_fields_set
+    if "title" in fields and payload.title is not None:
+        title = " ".join(payload.title.split())
+        if not title:
+            raise HTTPException(status_code=422, detail="Title cannot be empty.")
+        doc.title = title[:300]
+    if "tags" in fields and payload.tags is not None:
         cleaned: list[str] = []
-        for raw in payload["tags"]:
+        for raw in payload.tags:
             tag = " ".join(str(raw).replace(",", " ").split())[:32]
             if tag and tag.lower() not in {t.lower() for t in cleaned}:
                 cleaned.append(tag)
         doc.tags = cleaned[:20]
-    if "collection_id" in payload:
-        cid = (payload["collection_id"] or "").strip() or None
+    if "collection_id" in fields:
+        cid = (payload.collection_id or "").strip() or None
         if cid:
             col = db.get(Collection, cid)
             if col is None or col.user_id != doc.user_id:
@@ -605,7 +654,7 @@ def admin_reindex_document(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    doc = db.get(Document, document_id)
+    doc = db.get(Document, document_id, with_for_update=True)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found.")
     _assert_can_manage_owner(db, actor, doc.user_id)
@@ -613,9 +662,9 @@ def admin_reindex_document(
         raise HTTPException(status_code=409, detail="Document is already being indexed.")
     if doc.requires_password:
         raise HTTPException(status_code=409, detail="Unlock the document before re-indexing.")
-    ingestion_manager.enqueue(doc.id)
     _audit(db, actor, "document.reindex", "document", doc.id, request)
     db.commit()
+    ingestion_manager.enqueue(doc.id)
     db.expire_all()
     fresh = db.get(Document, doc.id) or doc
     return {"document": _admin_doc(fresh, db.get(User, fresh.user_id))}
@@ -649,7 +698,7 @@ def admin_delete_document(
     try:
         get_storage().delete(key)
     except Exception:
-        pass
+        logger.warning("Failed to delete storage object %s for deleted document %s", key, document_id, exc_info=True)
     return {"ok": True}
 
 
@@ -738,9 +787,17 @@ def admin_create_collection(
         smart_rules_json=payload.smart_rules_json,
     )
     db.add(col)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Collection name already exists for this owner.")
     _audit(db, actor, "collection.create", "collection", col.id, request, after={"name": col.name, "owner_id": target.id})
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Collection name already exists for this owner.")
     db.refresh(col)
     return {"collection": collection_out(col) | {"owner": _owner(target)}}
 
@@ -799,7 +856,11 @@ def admin_update_collection(
         before=before,
         after={"name": col.name, "color": col.color, "icon": col.icon, "parent_id": col.parent_id, "is_smart": col.is_smart},
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Collection name already exists for this owner.")
     db.refresh(col)
     count = int(db.scalar(select(func.count(Document.id)).where(Document.collection_id == col.id)) or 0)
     return {"collection": collection_out(col, document_count=count) | {"owner": _owner(owner)}}
@@ -819,10 +880,11 @@ def admin_delete_collection(
     if owner is not None:
         ensure_can_manage_user(actor, owner)
     db.execute(update(Document).where(Document.collection_id == col.id).values(collection_id=None))
+    # Never widen a collection-scoped chat to scope_mode="all" on collection delete.
     db.execute(
         update(Conversation)
         .where(Conversation.collection_id == col.id)
-        .values(collection_id=None, scope_mode="all")
+        .values(collection_id=None)
     )
     _audit(db, actor, "collection.delete", "collection", col.id, request, before={"name": col.name, "owner_id": col.user_id})
     db.delete(col)

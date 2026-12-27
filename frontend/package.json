@@ -14,6 +14,7 @@
     "copy-pdf-worker": "node scripts/copy-worker.mjs",
     "typecheck": "tsc --noEmit --incremental false",
     "dev:vinext": "vite dev --port 3001",
+    "prebuild:vinext": "node scripts/copy-worker.mjs",
     "build:vinext": "vite build",
     "start:vinext": "vite preview",
     "deploy:vinext": "vinext-cloudflare deploy"

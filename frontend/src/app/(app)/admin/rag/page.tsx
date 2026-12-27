@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { useToast } from "@/components/providers";
 import {
@@ -41,19 +41,30 @@ export default function AdminRagPlaygroundPage() {
   const [result, setResult] = useState<RagPlaygroundResult | null>(null);
   const [tuning, setTuning] = useState<Record<string, string | boolean>>({});
   const [saving, setSaving] = useState(false);
+  const docsReqIdRef = useRef(0);
+  const tuningReqIdRef = useRef(0);
 
   useEffect(() => {
     const t = setTimeout(() => {
+      const reqId = ++docsReqIdRef.current;
       listAdminDocuments(docSearch)
-        .then((res) => setDocs(res.items || []))
-        .catch((err) => toast((err as Error).message, "error"));
+        .then((res) => {
+          if (reqId === docsReqIdRef.current) setDocs(res.items || []);
+        })
+        .catch((err) => {
+          if (reqId === docsReqIdRef.current) toast((err as Error).message, "error");
+        });
     }, 150);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+    };
   }, [docSearch, toast]);
 
   const loadTuning = useCallback(async () => {
+    const reqId = ++tuningReqIdRef.current;
     try {
       const res = await listAdminSettings();
+      if (reqId !== tuningReqIdRef.current) return;
       const map: Record<string, string | boolean> = {};
       for (const item of res.items || []) {
         const key = String(item.key);
@@ -63,7 +74,7 @@ export default function AdminRagPlaygroundPage() {
       }
       setTuning(map);
     } catch (err) {
-      toast((err as Error).message, "error");
+      if (reqId === tuningReqIdRef.current) toast((err as Error).message, "error");
     }
   }, [toast]);
 
@@ -98,20 +109,37 @@ export default function AdminRagPlaygroundPage() {
   };
 
   const saveTuning = async () => {
+    if (saving) return;
+    const values: Record<string, unknown> = {};
+    for (const field of TUNING_FIELDS) {
+      const raw = tuning[field.key];
+      if (raw === undefined) continue;
+      if (field.type === "bool") {
+        values[field.key] = Boolean(raw);
+      } else {
+        const trimmed = String(raw).trim();
+        if (!trimmed) {
+          toast(`${field.label} cannot be empty.`, "error");
+          return;
+        }
+        const num = Number(trimmed);
+        if (!Number.isFinite(num)) {
+          toast(`${field.label} must be a valid number.`, "error");
+          return;
+        }
+        if (field.min !== undefined && num < field.min) {
+          toast(`${field.label} must be at least ${field.min}.`, "error");
+          return;
+        }
+        if (field.max !== undefined && num > field.max) {
+          toast(`${field.label} must be at most ${field.max}.`, "error");
+          return;
+        }
+        values[field.key] = num;
+      }
+    }
     setSaving(true);
     try {
-      const values: Record<string, unknown> = {};
-      for (const field of TUNING_FIELDS) {
-        const raw = tuning[field.key];
-        if (raw === undefined) continue;
-        if (field.type === "bool") {
-          values[field.key] = Boolean(raw);
-        } else {
-          const num = Number(raw);
-          if (!Number.isFinite(num)) continue;
-          values[field.key] = num;
-        }
-      }
       await updateAdminSettings(values);
       toast("Retrieval settings saved", "success");
       await loadTuning();

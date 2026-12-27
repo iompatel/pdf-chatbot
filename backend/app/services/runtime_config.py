@@ -13,7 +13,7 @@ from typing import Any
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -87,8 +87,10 @@ SETTING_CATEGORIES: dict[str, str] = {
 DEFAULT_KEYS = list(SETTING_CATEGORIES.keys())
 
 _cache_lock = threading.Lock()
+_apply_lock = threading.Lock()
 _cache: dict[str, Any] | None = None
 _cache_at = 0.0
+_cache_generation = 0
 _CACHE_TTL_SECONDS = 5.0
 _original_defaults: dict[str, Any] | None = None
 
@@ -96,10 +98,11 @@ _original_defaults: dict[str, Any] | None = None
 def _original_default(key: str) -> Any:
     """Environment-level default captured before any runtime overrides mutate Settings."""
     global _original_defaults
-    if _original_defaults is None:
-        settings = get_settings()
-        _original_defaults = {k: getattr(settings, k, None) for k in DEFAULT_KEYS}
-    return _original_defaults.get(key)
+    with _cache_lock:
+        if _original_defaults is None:
+            settings = get_settings()
+            _original_defaults = {k: getattr(settings, k, None) for k in DEFAULT_KEYS}
+        return _original_defaults.get(key)
 
 
 # --------------------------------------------------------------------------- secret encryption
@@ -138,47 +141,78 @@ def encrypt_secret(value: str) -> str:
     return "enc:v2:" + base64.urlsafe_b64encode(nonce + cipher).decode("ascii")
 
 
-def decrypt_secret(stored: str | None) -> str:
+def _decrypt_secret_strict(stored: str | None) -> tuple[str, bool]:
+    """Decrypt a secret, returning (plaintext, ok). ok is False on decryption/tamper failure."""
     if not stored:
-        return ""
+        return "", True
     if stored.startswith("enc:v2:"):
         try:
             blob = base64.urlsafe_b64decode(stored[len("enc:v2:") :].encode("ascii"))
+            if len(blob) < 28:
+                raise ValueError("Ciphertext too short")
             nonce, cipher = blob[:12], blob[12:]
-            return AESGCM(_aead_key()).decrypt(nonce, cipher, b"pdfchat-secret-v2").decode("utf-8")
+            return AESGCM(_aead_key()).decrypt(nonce, cipher, b"pdfchat-secret-v2").decode("utf-8"), True
         except Exception:
-            return ""
+            logger.warning("Failed to decrypt enc:v2 secret value")
+            return "", False
     if not stored.startswith("enc:v1:"):
-        return stored
+        return stored, True
     try:
         blob = base64.urlsafe_b64decode(stored[len("enc:v1:") :].encode("ascii"))
+        if len(blob) < 48:
+            raise ValueError("Legacy ciphertext too short")
         nonce, mac, cipher = blob[:16], blob[16:48], blob[48:]
         expected = hmac.new(_derive_key(), nonce + cipher, hashlib.sha256).digest()
         if not hmac.compare_digest(mac, expected):
-            return ""
+            logger.warning("Failed to verify enc:v1 secret MAC")
+            return "", False
         plain = bytes(b ^ k for b, k in zip(cipher, _keystream(nonce, len(cipher))))
-        return plain.decode("utf-8")
+        return plain.decode("utf-8"), True
     except Exception:
-        return ""
+        logger.warning("Failed to decrypt enc:v1 secret value")
+        return "", False
+
+
+def decrypt_secret(stored: str | None) -> str:
+    value, _ok = _decrypt_secret_strict(stored)
+    return value
 
 
 def mask_secret(value: Any) -> str:
     text = str(value or "")
     if not text:
         return ""
-    if len(text) <= 8:
+    if len(text) <= 12:
         return "••••••••"
-    return f"{text[:3]}...{text[-4:]}"
+    return f"••••{text[-4:]}"
 
 
 # --------------------------------------------------------------------------- settings access
 
 
 def invalidate_cache() -> None:
-    global _cache, _cache_at
+    global _cache, _cache_at, _cache_generation
     with _cache_lock:
         _cache = None
         _cache_at = 0.0
+        _cache_generation += 1
+
+
+def _schedule_post_commit_invalidation(db: Session) -> None:
+    if db.info.get("_runtime_cfg_invalidation_hooked"):
+        return
+    db.info["_runtime_cfg_invalidation_hooked"] = True
+
+    def _on_after_commit(session: Session) -> None:
+        session.info["_runtime_cfg_invalidation_hooked"] = False
+        invalidate_cache()
+
+    def _on_after_rollback(session: Session) -> None:
+        session.info["_runtime_cfg_invalidation_hooked"] = False
+        invalidate_cache()
+
+    event.listen(db, "after_commit", _on_after_commit, once=True)
+    event.listen(db, "after_rollback", _on_after_rollback, once=True)
 
 
 def _default_value(key: str) -> Any:
@@ -190,7 +224,16 @@ def _load_overrides(db: Session) -> dict[str, Any]:
     for row in db.scalars(select(SystemSetting)).all():
         if row.key not in DEFAULT_KEYS:
             continue
-        value = decrypt_secret(row.value_json) if row.is_secret and isinstance(row.value_json, str) else row.value_json
+        if row.is_secret and isinstance(row.value_json, str):
+            value, ok = _decrypt_secret_strict(row.value_json)
+            if not ok:
+                logger.warning(
+                    "Skipping unreadable secret override for '%s' to avoid wiping environment default",
+                    row.key,
+                )
+                continue
+        else:
+            value = row.value_json
         out[row.key] = value
     return out
 
@@ -202,14 +245,20 @@ def get_effective_settings(db: Session) -> dict[str, Any]:
     with _cache_lock:
         if _cache is not None and now - _cache_at < _CACHE_TTL_SECONDS:
             return dict(_cache)
+        gen = _cache_generation
+        previous = dict(_cache) if _cache is not None else None
     merged: dict[str, Any] = {key: _default_value(key) for key in DEFAULT_KEYS}
     try:
-        merged.update(_load_overrides(db))
+        overrides = _load_overrides(db)
     except Exception:
-        logger.exception("Could not load runtime settings overrides; falling back to environment defaults")
+        logger.exception("Could not load runtime settings overrides; refusing to cache fallback defaults")
+        # Preserve the last known-good snapshot (if any) without refreshing TTL so next request retries DB.
+        return previous if previous is not None else dict(merged)
+    merged.update(overrides)
     with _cache_lock:
-        _cache = merged
-        _cache_at = now
+        if _cache_generation == gen:
+            _cache = merged
+            _cache_at = time.monotonic()
     return dict(merged)
 
 
@@ -251,6 +300,7 @@ def set_setting(
         row.updated_at = utcnow()
     db.flush()
     invalidate_cache()
+    _schedule_post_commit_invalidation(db)
     return row
 
 
@@ -336,7 +386,7 @@ def apply_runtime_overrides(db: Session | None = None) -> bool:
         if own:
             db.close()
     settings = get_settings()
-    changed = False
+    updates: dict[str, Any] = {}
     for key, value in merged.items():
         if key not in DEFAULT_KEYS or value is None:
             continue
@@ -358,12 +408,17 @@ def apply_runtime_overrides(db: Session | None = None) -> bool:
         except (TypeError, ValueError):
             logger.warning("Ignoring invalid runtime override for %s", key)
             continue
-        if current != value:
-            try:
-                setattr(settings, key, value)
-                changed = True
-            except Exception:
-                logger.exception("Could not apply runtime override for %s", key)
+        updates[key] = value
+    changed = False
+    with _apply_lock:
+        for key, value in updates.items():
+            current = getattr(settings, key)
+            if current != value:
+                try:
+                    setattr(settings, key, value)
+                    changed = True
+                except Exception:
+                    logger.exception("Could not apply runtime override for %s", key)
     if changed:
         try:
             from app.services.embeddings import reset_embedder

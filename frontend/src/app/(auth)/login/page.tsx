@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Check, Copy, Loader2 } from "lucide-react";
@@ -9,7 +9,7 @@ import { ModalSheet } from "@/components/ui/primitives";
 import { AuthShell } from "@/components/auth/AuthShell";
 import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import Loader from "@/components/kokonutui/loader";
-import { apiFetch } from "@/lib/api";
+import { ApiError, apiFetch } from "@/lib/api";
 import { acceptWorkspaceInvite, demoLogin, firebaseLogin, getGoogleAuthInfo, normalizeUser, startGoogleOAuth } from "@/lib/backend";
 import type { User } from "@/lib/types";
 
@@ -61,6 +61,7 @@ function LoginFormInner() {
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
+  const inviteAcceptedRef = useRef<string | null>(null);
 
   useEffect(() => {
     import("@/lib/firebase").then((mod) => setFirebaseConfigured(mod.isFirebaseConfigured())).catch(() => {});
@@ -73,24 +74,23 @@ function LoginFormInner() {
       router.replace(user.force_password_reset ? "/settings" : "/dashboard");
       return;
     }
-    let cancelled = false;
+    if (inviteAcceptedRef.current === inviteToken) return;
+    inviteAcceptedRef.current = inviteToken;
     acceptWorkspaceInvite(inviteToken)
       .then(() => {
-        if (cancelled) return;
         toast("Workspace invite accepted", "success");
-        router.replace("/workspaces");
+        router.replace(user.force_password_reset ? "/settings" : "/workspaces");
       })
       .catch((err) => {
-        if (cancelled) return;
         const msg = (err as Error).message || "";
-        if (!msg.toLowerCase().includes("already")) {
+        const already = msg.toLowerCase().includes("already");
+        if (!already) {
           toast(msg || "Could not accept workspace invite.", "error");
         }
-        router.replace(msg.toLowerCase().includes("already") ? "/workspaces" : user.force_password_reset ? "/settings" : "/dashboard");
+        router.replace(
+          user.force_password_reset ? "/settings" : already ? "/workspaces" : "/dashboard",
+        );
       });
-    return () => {
-      cancelled = true;
-    };
   }, [user, loading, params, router, toast]);
 
   useEffect(() => {
@@ -105,32 +105,36 @@ function LoginFormInner() {
     else if (gStatus === "unverified_email") toast("Google email must be verified.", "error");
   }, [params, toast]);
 
-  const finishSignedIn = async (signedIn: User, welcomeLabel: string) => {
+  const finishSignedIn = async (signedIn: User, welcomeLabel: string, inviteAlreadyHandled = false) => {
     setUser(signedIn);
     const refreshed = await refreshUser();
     const inviteToken = params.get("invite");
-    if (inviteToken) {
+    let acceptedInvite = inviteAlreadyHandled && Boolean(inviteToken);
+    if (inviteToken && !inviteAlreadyHandled && inviteAcceptedRef.current !== inviteToken) {
+      inviteAcceptedRef.current = inviteToken;
       try {
         await acceptWorkspaceInvite(inviteToken);
-        toast(welcomeLabel, "success");
-        router.replace("/workspaces");
-        return;
+        acceptedInvite = true;
       } catch (inviteErr) {
         const msg = (inviteErr as Error).message || "";
         if (msg.toLowerCase().includes("already")) {
-          toast(welcomeLabel, "success");
-          router.replace("/workspaces");
-          return;
+          acceptedInvite = true;
+        } else {
+          toast(msg || "Could not accept workspace invite.", "error");
         }
-        toast(msg || "Could not accept workspace invite.", "error");
       }
     }
     toast(welcomeLabel, "success");
-    if (refreshed?.force_password_reset) router.replace("/settings");
-    else if (refreshed && refreshed.email_verified === false) {
+    if (refreshed?.force_password_reset) {
+      router.replace("/settings");
+      return;
+    }
+    if (refreshed && refreshed.email_verified === false) {
       toast("Check your email and verify your address before continuing.", "info");
       router.replace("/settings");
-    } else router.replace("/dashboard");
+      return;
+    }
+    router.replace(acceptedInvite ? "/workspaces" : "/dashboard");
   };
 
   const submitCredentials = async (em: string, pw: string) => {
@@ -151,10 +155,13 @@ function LoginFormInner() {
         }),
       });
       const signedIn = normalizeUser(res.user as unknown as Record<string, unknown>);
+      setMfaRequired(false);
+      setMfaCode("");
+      setUseRecovery(false);
       const firstName = (signedIn.full_name || "there").split(" ")[0];
       await finishSignedIn(signedIn, `Welcome back, ${firstName}!`);
     } catch (err) {
-      if (err instanceof Error && err.message.toLowerCase().includes("mfa")) {
+      if (err instanceof ApiError && err.status === 401 && err.message.trim().toLowerCase() === "mfa_required") {
         setMfaRequired(true);
         setError(null);
         return;
@@ -171,9 +178,9 @@ function LoginFormInner() {
     try {
       const signedIn = await demoLogin(remember);
       setUser(signedIn);
-      await refreshUser();
+      const refreshed = await refreshUser();
       toast("Welcome to the demo workspace!", "success");
-      router.replace("/dashboard");
+      router.replace(refreshed?.force_password_reset ? "/settings" : "/dashboard");
     } catch (err) {
       setError((err as Error).message || "Demo sign-in failed.");
     } finally {
@@ -216,7 +223,7 @@ function LoginFormInner() {
         setMfaChallengeToken(result.mfa_token);
         return;
       }
-      await finishSignedIn(result.user, "Signed in with Firebase");
+      await finishSignedIn(result.user, "Signed in with Firebase", Boolean(inviteToken));
     } catch (err) {
       setError((err as Error).message || "Firebase sign-in failed.");
     } finally {
@@ -224,11 +231,15 @@ function LoginFormInner() {
     }
   };
 
-  const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedUri(true);
-    toast("Copied Redirect URI", "success");
-    setTimeout(() => setCopiedUri(false), 1800);
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedUri(true);
+      toast("Copied Redirect URI", "success");
+      setTimeout(() => setCopiedUri(false), 1800);
+    } catch {
+      toast("Could not copy Redirect URI", "error");
+    }
   };
 
   return (
@@ -237,7 +248,7 @@ function LoginFormInner() {
         {mfaChallengeToken ? (
           <MfaChallengeForm
             mfaToken={mfaChallengeToken}
-            onSuccess={(signedIn) => finishSignedIn(signedIn, "Signed in with Firebase")}
+            onSuccess={(signedIn) => finishSignedIn(signedIn, "Signed in with Firebase", Boolean(params.get("invite")))}
             onCancel={() => {
               setMfaChallengeToken(null);
               setError(null);
@@ -294,7 +305,14 @@ function LoginFormInner() {
               required
               autoComplete="email"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (mfaRequired) {
+                  setMfaRequired(false);
+                  setMfaCode("");
+                  setUseRecovery(false);
+                }
+              }}
               placeholder="name@studio.com"
               className="ios-input w-full px-4 py-3 text-[15px]"
             />

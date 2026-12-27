@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -78,7 +78,7 @@ def list_user_prompts(
         select(AdminPromptTemplate)
         .where(
             AdminPromptTemplate.is_active.is_(True),
-            or_(AdminPromptTemplate.is_global.is_(True)),
+            AdminPromptTemplate.is_global.is_(True),
         )
         .order_by(AdminPromptTemplate.category, AdminPromptTemplate.title)
     ).all()
