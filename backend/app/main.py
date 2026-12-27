@@ -83,18 +83,31 @@ async def lifespan(app: FastAPI):
             apply_runtime_overrides(_cfg_db)
     except Exception:
         logger.exception("Could not apply runtime configuration overrides")
-    try:
-        ok, info = get_storage().health()
-        if not ok:
-            logger.warning("Storage backend is not ready: %s", info)
-    except Exception:
-        logger.exception("Storage backend health check failed")
-    try:
-        recovered = ingestion_manager.recover_pending()
-        if recovered:
-            logger.info("Re-queued %d interrupted ingestion job(s)", recovered)
-    except Exception:
-        logger.exception("Could not recover pending ingestion jobs")
+    import threading
+
+    def _background_startup_checks() -> None:
+        try:
+            ok, info = get_storage().health()
+            if not ok:
+                logger.warning("Storage backend is not ready: %s", info)
+        except Exception:
+            logger.exception("Storage backend health check failed")
+        try:
+            recovered = ingestion_manager.recover_pending()
+            if recovered:
+                logger.info("Re-queued %d interrupted ingestion job(s)", recovered)
+        except Exception:
+            logger.exception("Could not recover pending ingestion jobs")
+
+    # Skip blocking startup port-bind on external B2 storage health checks during cold starts.
+    if settings.environment.lower() != "test":
+        threading.Thread(
+            target=_background_startup_checks,
+            name="startup-checks",
+            daemon=True,
+        ).start()
+    else:
+        _background_startup_checks()
     logger.info(
         "API ready · ai_mode=%s · embedding_mode=%s · db=%s",
         settings.ai_mode,

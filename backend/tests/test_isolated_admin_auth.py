@@ -148,6 +148,9 @@ def test_admin_ip_allowlist_and_kill_switch(client, monkeypatch):
     settings = get_settings()
     _, email = _seed_user("admin")
     c = new_client()
+    ping = c.get("/api/v1/admin/auth/ping")
+    assert ping.status_code == 200 and ping.json() == {"ok": True}
+    assert ping.headers.get("cache-control") == "no-store"
     monkeypatch.setattr(settings, "admin_ip_allowlist", "203.0.113.0/24")
     assert admin_login(c, email, "StrongStaff123!").status_code == 403
     monkeypatch.setattr(settings, "admin_ip_allowlist", "")

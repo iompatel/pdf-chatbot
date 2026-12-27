@@ -180,6 +180,12 @@ def _load_setup_user(db: Session, setup_token: str, settings: Settings) -> User:
     return user
 
 
+@router.get("/ping")
+def admin_ping() -> dict[str, bool]:
+    """Lightweight wake-up probe (no DB/auth) fired non-blockingly from the admin login screen."""
+    return {"ok": True}
+
+
 @router.post("/login")
 def admin_login(
     payload: AdminLoginRequest,

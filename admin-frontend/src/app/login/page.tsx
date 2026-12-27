@@ -36,6 +36,11 @@ export default function AdminLoginPage() {
     }
   }, [loading, user, step, router]);
 
+  useEffect(() => {
+    // Non-blocking warm-up so Render starts waking up while the user types credentials.
+    fetch("/api/v1/admin/auth/ping", { cache: "no-store", credentials: "omit" }).catch(() => {});
+  }, []);
+
   const copyText = async (label: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
