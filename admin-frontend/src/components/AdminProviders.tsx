@@ -125,6 +125,8 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
       reqIdRef.current += 1;
       setActiveAdminRole(null);
       setUser(null);
+      setMfaEnabled(false);
+      setLoading(false);
     });
     setForbiddenHandler(() => {
       const now = Date.now();

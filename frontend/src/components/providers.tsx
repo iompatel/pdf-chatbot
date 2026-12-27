@@ -210,6 +210,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       setActiveUserScope(null, null);
       setImpersonating(null);
       setUser(null);
+      setLoading(false);
     });
     setForbiddenHandler(() => {
       const now = Date.now();

@@ -122,7 +122,7 @@ async function performFetch<T>(path: string, init: RequestInit = {}, retried = f
 
   const isAuthCall = /\/admin\/auth\/(login|refresh|logout|mfa\/setup|mfa\/enable)/.test(path);
   if (res.status === 401 && !isAuthCall) {
-    if (!retried) {
+    if (!retried && getAdminCsrfToken()) {
       const refreshed = await tryRefreshAdminSession();
       if (refreshed) return performFetch<T>(path, init, true);
     }
