@@ -72,7 +72,6 @@ jobs:
         env:
           ENVIRONMENT: development
           SECRET_KEY: ci-migration-smoke-secret-0123456789abcdef
-          SEED_DEMO_ON_STARTUP: "false"
           RATE_LIMIT_ENABLED: "false"
           DATABASE_URL: sqlite:////tmp/pdfchat-ci-migration.db
           DATA_DIR: /tmp/pdfchat-ci-data
@@ -84,7 +83,6 @@ jobs:
         env:
           ENVIRONMENT: development
           SECRET_KEY: ci-migration-smoke-secret-0123456789abcdef
-          SEED_DEMO_ON_STARTUP: "false"
           RATE_LIMIT_ENABLED: "false"
           DATABASE_URL: postgresql+psycopg://pdfchat:pdfchat@localhost:5432/pdfchat
           DATA_DIR: /tmp/pdfchat-ci-pgdata

@@ -111,7 +111,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}, retried 
   }
 
   const isAuthCall =
-    /\/auth\/(login|register|refresh|forgot-password|reset-password|oauth|callback|firebase|demo|verify-email|logout)/.test(path) ||
+    /\/auth\/(login|register|refresh|forgot-password|reset-password|oauth|callback|firebase|verify-email|logout)/.test(path) ||
     /\/auth\/mfa\//.test(path) ||
     /\/mfa\/(disable|recovery-codes|verify|setup|enable)/.test(path);
   if (res.status === 401 && !isAuthCall) {

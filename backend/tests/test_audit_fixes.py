@@ -241,29 +241,12 @@ def test_announcement_times_and_role_targeting(client):
         super_c.delete(f"/api/v1/admin/announcements/{aid}", headers=headers(super_c))
 
 
-def test_demo_login_uses_server_side_credentials(client, monkeypatch):
-    settings = get_settings()
-    email = unique_email("demo")
-    password = "DemoPass123!"
-    monkeypatch.setattr(settings, "demo_email", email)
-    monkeypatch.setattr(settings, "demo_password", password)
-    with SessionLocal() as db:
-        db.add(
-            User(
-                email=email,
-                password_hash=hash_password(password),
-                full_name="Demo User",
-                email_verified=True,
-                preferences=Preferences().model_dump(),
-                storage_quota_b=500 * 1024 * 1024,
-            )
-        )
-        db.commit()
-    demo_c = new_client()
-    res = demo_c.post("/api/v1/auth/demo", json={"remember": False})
-    assert res.status_code == 200, res.text
-    me = demo_c.get("/api/v1/me")
-    assert me.status_code == 200 and me.json()["user"]["email"] == email
+def test_demo_login_endpoint_removed(client):
+    providers = client.get("/api/v1/auth/providers")
+    assert providers.status_code == 200
+    assert "demo" not in providers.json()
+    res = new_client().post("/api/v1/auth/demo", json={"remember": False})
+    assert res.status_code == 404
 
 
 def test_docx_normal_paragraph_not_treated_as_heading():

@@ -10,7 +10,7 @@ import { AuthShell } from "@/components/auth/AuthShell";
 import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import Loader from "@/components/kokonutui/loader";
 import { ApiError, apiFetch } from "@/lib/api";
-import { acceptWorkspaceInvite, demoLogin, firebaseLogin, getGoogleAuthInfo, normalizeUser, startGoogleOAuth } from "@/lib/backend";
+import { acceptWorkspaceInvite, firebaseLogin, getGoogleAuthInfo, normalizeUser, startGoogleOAuth } from "@/lib/backend";
 import type { User } from "@/lib/types";
 
 function GoogleLogo() {
@@ -41,7 +41,6 @@ function LoginFormInner() {
     configured: boolean;
     redirect_uri: string;
     js_origin: string;
-    demo: boolean;
   } | null>(null);
   const fallbackRedirectUri =
     typeof window !== "undefined" ? `${window.location.origin}/auth/callback/google` : "";
@@ -159,22 +158,6 @@ function LoginFormInner() {
         return;
       }
       setError((err as Error).message || "Sign in failed.");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleDemo = async () => {
-    setError(null);
-    setSubmitting(true);
-    try {
-      const signedIn = await demoLogin(remember);
-      setUser(signedIn);
-      const refreshed = await refreshUser();
-      toast("Welcome to the demo workspace!", "success");
-      router.replace(refreshed?.force_password_reset ? "/settings" : "/dashboard");
-    } catch (err) {
-      setError((err as Error).message || "Demo sign-in failed.");
     } finally {
       setSubmitting(false);
     }
@@ -385,17 +368,6 @@ function LoginFormInner() {
         </form>
 
         <div className="mt-7 flex flex-col items-center gap-3.5">
-          {googleInfo?.demo && (
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void handleDemo()}
-              className="text-[13px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
-            >
-              Try the demo workspace →
-            </button>
-          )}
-
           <p className="text-[13px] text-[var(--text-secondary)]">
             New here?{" "}
             <Link

@@ -51,10 +51,6 @@ class LoginRequest(BaseModel):
     recovery_code: str | None = Field(default=None, max_length=64)
 
 
-class DemoLoginRequest(BaseModel):
-    remember: bool = True
-
-
 class VerifyEmailRequest(BaseModel):
     token: str = Field(min_length=10, max_length=200)
 

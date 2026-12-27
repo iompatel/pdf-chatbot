@@ -60,7 +60,6 @@ from app.models import (
     utcnow,
 )
 from app.schemas import (
-    DemoLoginRequest,
     ForgotPasswordRequest,
     FirebaseAuthRequest,
     LoginRequest,
@@ -399,35 +398,6 @@ def login(
     return _auth_response(db, user, request, response, remember=payload.remember)
 
 
-@router.post("/demo")
-def demo_login(
-    request: Request,
-    response: Response,
-    payload: DemoLoginRequest | None = None,
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    """Sign in to the seeded demo workspace outside production; credentials stay server-side."""
-    enforce_rate_limit(request, "auth:demo", 20, 900)
-    settings = get_settings()
-    if settings.is_production:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Demo sign-in is disabled.")
-    user = db.scalar(select(User).where(User.email == settings.demo_email.lower()))
-    if (
-        user is None
-        or (user.status or "active") != "active"
-        or not verify_password(settings.demo_password, user.password_hash)
-    ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The demo workspace isn't available.")
-    return _auth_response(
-        db,
-        user,
-        request,
-        response,
-        remember=payload.remember if payload is not None else True,
-        label="Demo workspace",
-    )
-
-
 @router.post("/refresh")
 def refresh(
     request: Request,
@@ -759,18 +729,13 @@ def _google_configured(settings: Any) -> bool:
 
 
 @router.get("/providers")
-def providers(db: Session = Depends(get_db)) -> dict[str, Any]:
+def providers() -> dict[str, Any]:
     settings = get_settings()
-    demo = False
-    if not settings.is_production:
-        demo_user = db.scalar(select(User.id).where(User.email == settings.demo_email.lower()))
-        demo = demo_user is not None
     return {
         "google": _google_configured(settings),
         "firebase": settings.firebase_configured,
         # Apple sign-in is not implemented yet; never advertise it as available.
         "apple": False,
-        "demo": demo,
     }
 
 

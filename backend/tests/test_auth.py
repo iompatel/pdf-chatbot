@@ -162,8 +162,10 @@ def test_providers_and_oauth_placeholder(client):
     providers = client.get("/api/v1/auth/providers")
     assert providers.status_code == 200
     body = providers.json()
-    assert set(body) >= {"google", "apple", "demo"}
-    # Without configured Google credentials the backend must not fall back to demo credentials.
+    assert set(body) >= {"google", "apple"}
+    assert "demo" not in body
+    assert new_client().post("/api/v1/auth/demo", json={"remember": False}).status_code == 404
+    # Without configured Google credentials the backend must fail explicitly.
     res = client.post("/api/v1/auth/oauth/google", json={"provider": "google"})
     assert res.status_code == 501
     callback = client.get("/api/v1/auth/callback/google", params={"code": "abc", "state": "xyz"})

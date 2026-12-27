@@ -47,7 +47,6 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["ENVIRONMENT"] = "test"
     os.environ["SECRET_KEY"] = "eval-secret-key-0123456789-0123456789"
     os.environ["INGESTION_MODE"] = "inline"
-    os.environ["SEED_DEMO_ON_STARTUP"] = "false"
     os.environ["RATE_LIMIT_ENABLED"] = "false"
 
     from app.core.db import Base, SessionLocal, engine

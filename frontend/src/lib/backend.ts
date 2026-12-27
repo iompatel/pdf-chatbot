@@ -112,17 +112,9 @@ export async function getMe(): Promise<User> {
   return user;
 }
 
-export async function demoLogin(remember = true): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/auth/demo`, {
-    method: "POST",
-    body: JSON.stringify({ remember }),
-  });
-  return normalizeUser(data.user);
-}
-
 export async function getSystemInfo(): Promise<SystemInfo> {
   const [providersRes, healthRes] = await Promise.allSettled([
-    apiFetch<{ google: boolean; firebase?: boolean; apple: boolean; demo: boolean }>(`${API}/auth/providers`),
+    apiFetch<{ google: boolean; firebase?: boolean; apple: boolean }>(`${API}/auth/providers`),
     apiFetch<Record<string, unknown>>(`${API}/health`),
   ]);
   const configured = providersRes.status === "fulfilled" ? Boolean(providersRes.value.google) : false;
@@ -144,15 +136,13 @@ export async function getGoogleAuthInfo(): Promise<{
   configured: boolean;
   redirect_uri: string;
   js_origin: string;
-  demo: boolean;
 }> {
-  const providers = await apiFetch<{ google: boolean; demo?: boolean }>(`${API}/auth/providers`);
+  const providers = await apiFetch<{ google: boolean }>(`${API}/auth/providers`);
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   return {
     configured: Boolean(providers.google),
     redirect_uri: `${origin}/auth/callback/google`,
     js_origin: origin,
-    demo: Boolean(providers.demo),
   };
 }
 

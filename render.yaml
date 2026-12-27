@@ -36,8 +36,6 @@ services:
         value: "true"
       - key: TRUST_PROXY_HEADERS
         value: "true"
-      - key: SEED_DEMO_ON_STARTUP
-        value: "false"
       - key: INGESTION_MODE
         value: thread
       - key: INGESTION_WORKERS

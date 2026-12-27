@@ -94,19 +94,6 @@ async def lifespan(app: FastAPI):
             logger.info("Re-queued %d interrupted ingestion job(s)", recovered)
     except Exception:
         logger.exception("Could not recover pending ingestion jobs")
-    if settings.seed_demo_on_startup and not settings.is_production:
-        try:
-            from app.seed import seed_demo
-
-            result = seed_demo()
-            if result.get("created"):
-                logger.info(
-                    "Demo workspace seeded (%s documents, %s conversations)",
-                    result.get("documents_ready"),
-                    result.get("conversations"),
-                )
-        except Exception:
-            logger.exception("Demo seeding failed; continuing with an empty workspace")
     logger.info(
         "API ready · ai_mode=%s · embedding_mode=%s · db=%s",
         settings.ai_mode,
@@ -225,7 +212,6 @@ def create_app() -> FastAPI:
                 "embedding_mode": current.embedding_mode,
                 "embedding_model": embedding_model,
                 "ocr_enabled": ocr_available(),
-                "demo_enabled": not current.is_production,
                 "max_upload_mb": current.max_file_mb,
                 "max_files_per_batch": current.max_files_per_batch,
             },

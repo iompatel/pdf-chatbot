@@ -130,10 +130,6 @@ class Settings(BaseSettings):
     firebase_service_account_file: str = ""
     firebase_service_account_json: str = ""
 
-    # Demo / seeding
-    seed_demo_on_startup: bool = True
-    demo_email: str = "demo@pdfchat.app"
-    demo_password: str = "Demo1234!"
     version: str = "1.0.0"
 
     @property

@@ -17,7 +17,6 @@ os.environ["DATABASE_URL"] = f"sqlite:///{(_TMP / 'test.db').as_posix()}"
 os.environ["DATA_DIR"] = str(_TMP / "data")
 os.environ["INGESTION_MODE"] = "inline"
 os.environ["LOCAL_STREAM_DELAY_MS"] = "0"
-os.environ["SEED_DEMO_ON_STARTUP"] = "false"
 os.environ["RATE_LIMIT_ENABLED"] = "false"
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-suite-0123456789"
 os.environ["ENVIRONMENT"] = "test"

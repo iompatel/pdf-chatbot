@@ -288,7 +288,6 @@ Configure these in your backend host / Cloudflare Container runtime secrets (nev
 | `CORS_ORIGINS` | Yes | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` |
 | `COOKIE_SECURE` | Yes | `true` |
 | `TRUST_PROXY_HEADERS` | Yes | `true` |
-| `SEED_DEMO_ON_STARTUP` | Yes | `false` |
 | `METRICS_TOKEN` | Recommended | Random scrape token |
 | `STORAGE_BACKEND` | Yes (for Containers) | `s3` |
 | `S3_ENDPOINT_URL` | Yes (for R2) | `https://3aec49d60618642ca051ae6b64d7731d.r2.cloudflarestorage.com` |
