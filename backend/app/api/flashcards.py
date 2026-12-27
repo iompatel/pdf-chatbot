@@ -5,12 +5,12 @@ import io
 from datetime import timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import get_db
 from app.models import (
     Document,
@@ -31,15 +31,28 @@ from app.services.text import truncate
 router = APIRouter(prefix="/flashcards", tags=["flashcards"])
 
 
+def _require_non_blank(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Field cannot be blank.")
+    return cleaned
+
+
 class DeckCreate(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
     document_id: str | None = None
 
+    _strip_title = field_validator("title")(_require_non_blank)
+
 
 class DeckUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=2000)
+
+    _strip_title = field_validator("title")(_require_non_blank)
 
 
 class CardCreate(BaseModel):
@@ -49,10 +62,14 @@ class CardCreate(BaseModel):
     page_number: int | None = Field(default=None, ge=1)
     snippet: str | None = Field(default=None, max_length=4000)
 
+    _strip_fields = field_validator("front", "back")(_require_non_blank)
+
 
 class CardUpdate(BaseModel):
     front: str | None = Field(default=None, min_length=1, max_length=2000)
     back: str | None = Field(default=None, min_length=1, max_length=8000)
+
+    _strip_fields = field_validator("front", "back")(_require_non_blank)
 
 
 class CardReview(BaseModel):
@@ -63,6 +80,19 @@ class GenerateCardsRequest(BaseModel):
     source: Literal["document", "saved_note", "quiz_mistakes"]
     source_id: str
     limit: int = Field(default=12, ge=1, le=40)
+
+
+def _deck_payload(deck: FlashcardDeck, *, total: int, due: int) -> dict[str, Any]:
+    return {
+        "id": deck.id,
+        "title": deck.title,
+        "description": deck.description,
+        "document_id": deck.document_id,
+        "card_count": total,
+        "due_count": due,
+        "created_at": iso(deck.created_at),
+        "updated_at": iso(deck.updated_at),
+    }
 
 
 def _deck_out(db: Session, deck: FlashcardDeck) -> dict[str, Any]:
@@ -77,16 +107,7 @@ def _deck_out(db: Session, deck: FlashcardDeck) -> dict[str, Any]:
         )
         or 0
     )
-    return {
-        "id": deck.id,
-        "title": deck.title,
-        "description": deck.description,
-        "document_id": deck.document_id,
-        "card_count": total,
-        "due_count": due,
-        "created_at": iso(deck.created_at),
-        "updated_at": iso(deck.updated_at),
-    }
+    return _deck_payload(deck, total=total, due=due)
 
 
 def _card_out(card: Flashcard) -> dict[str, Any]:
@@ -143,7 +164,33 @@ def list_decks(
         .where(FlashcardDeck.user_id == user.id)
         .order_by(FlashcardDeck.updated_at.desc(), FlashcardDeck.id.desc())
     ).all()
-    return {"decks": [_deck_out(db, d) for d in decks]}
+    ids = [deck.id for deck in decks]
+    if not ids:
+        return {"decks": []}
+    now = utcnow()
+    totals = dict(
+        db.execute(
+            select(Flashcard.deck_id, func.count(Flashcard.id))
+            .where(Flashcard.deck_id.in_(ids))
+            .group_by(Flashcard.deck_id)
+        ).all()
+    )
+    dues = dict(
+        db.execute(
+            select(Flashcard.deck_id, func.count(Flashcard.id))
+            .where(
+                Flashcard.deck_id.in_(ids),
+                or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now),
+            )
+            .group_by(Flashcard.deck_id)
+        ).all()
+    )
+    return {
+        "decks": [
+            _deck_payload(deck, total=int(totals.get(deck.id, 0)), due=int(dues.get(deck.id, 0)))
+            for deck in decks
+        ]
+    }
 
 
 @router.post("/decks", status_code=status.HTTP_201_CREATED)
@@ -202,9 +249,11 @@ def _existing_fronts(db: Session, deck_id: str) -> set[str]:
 def generate_cards(
     deck_id: str,
     payload: GenerateCardsRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "flashcards:generate", 40, 3600, suffix=user.id)
     deck = _get_deck(db, user.id, deck_id)
     drafts: list[dict[str, Any]] = []
 
@@ -213,8 +262,19 @@ def generate_cards(
         chunks = list(
             db.scalars(
                 select(DocumentChunk)
+                .options(
+                    load_only(
+                        DocumentChunk.id,
+                        DocumentChunk.document_id,
+                        DocumentChunk.chunk_index,
+                        DocumentChunk.page_number,
+                        DocumentChunk.section_title,
+                        DocumentChunk.content,
+                    )
+                )
                 .where(DocumentChunk.document_id == doc.id)
                 .order_by(DocumentChunk.chunk_index.asc())
+                .limit(max(payload.limit * 5, 100))
             ).all()
         )
         for chunk in chunks:
@@ -270,8 +330,36 @@ def generate_cards(
             raise HTTPException(status_code=404, detail="Quiz attempt not found.")
         if attempt.status != "completed":
             raise HTTPException(status_code=409, detail="Only completed quizzes can seed flashcards.")
+        cfg = attempt.config if isinstance(attempt.config, dict) else {}
+        source_docs = cfg.get("source_documents") if isinstance(cfg.get("source_documents"), list) else []
+        doc_id_by_title: dict[str, str] = {}
+        candidate_doc_ids: list[str] = []
+        for entry in source_docs:
+            if not isinstance(entry, dict):
+                continue
+            doc_id = str(entry.get("id") or "").strip()
+            title = str(entry.get("title") or "").strip()
+            if doc_id:
+                candidate_doc_ids.append(doc_id)
+                if title:
+                    doc_id_by_title.setdefault(title.lower(), doc_id)
+        if not candidate_doc_ids and isinstance(cfg.get("selected_pdf_ids"), list):
+            candidate_doc_ids = [str(did).strip() for did in cfg["selected_pdf_ids"] if str(did).strip()]
+        valid_doc_ids: set[str] = set()
+        if candidate_doc_ids:
+            for row in db.execute(
+                select(Document.id, Document.title, Document.original_name).where(
+                    Document.id.in_(candidate_doc_ids),
+                    accessible_documents_clause(user.id),
+                )
+            ).all():
+                valid_doc_ids.add(row.id)
+                if row.title:
+                    doc_id_by_title.setdefault(row.title.strip().lower(), row.id)
+                if row.original_name:
+                    doc_id_by_title.setdefault(row.original_name.strip().lower(), row.id)
         result = build_result(attempt.id, attempt.questions or [], attempt.answers or {}, 0)
-        for detail in result.get("details", []):
+        for detail in result.get("questions_details", []):
             if detail.get("is_correct"):
                 continue
             if len(drafts) >= payload.limit:
@@ -281,10 +369,15 @@ def generate_cards(
             back = f"Correct answer: {correct}"
             if explanation:
                 back += f"\n\n{explanation}"
+            source_title = str(detail.get("source_document") or "").strip().lower()
+            resolved_doc_id = doc_id_by_title.get(source_title) if source_title else None
+            if resolved_doc_id not in valid_doc_ids:
+                resolved_doc_id = next(iter(valid_doc_ids)) if len(valid_doc_ids) == 1 else None
             drafts.append(
                 {
                     "front": detail.get("question") or "Quiz question",
                     "back": back,
+                    "document_id": resolved_doc_id,
                     "snippet": truncate(explanation or str(correct or ""), 400),
                     "page_number": detail.get("source_page") if isinstance(detail.get("source_page"), int) else None,
                 }
@@ -524,5 +617,8 @@ def export_deck(
     return Response(
         content=buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{safe}-anki.csv"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe}-anki.csv"',
+            "Cache-Control": "no-store",
+        },
     )

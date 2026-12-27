@@ -88,6 +88,7 @@ class User(Base):
     email_verified: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     preferences: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     storage_quota_b: Mapped[int] = mapped_column(BigInteger, default=524_288_000, nullable=False)
+    storage_quota_custom: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     role: Mapped[str] = mapped_column(String(24), default="user", nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(24), default="active", nullable=False, index=True)
     suspended_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -215,7 +216,7 @@ class Document(Base):
     is_latest: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     summary_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     insights_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
-    starter_questions: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    starter_questions: Mapped[list[str] | None] = mapped_column(JSON, default=list, nullable=True)
     workspace_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -262,7 +263,7 @@ class Conversation(Base):
     title: Mapped[str] = mapped_column(String(240), default="New Chat", nullable=False)
     scope_mode: Mapped[str] = mapped_column(String(24), default="selected", nullable=False)
     collection_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("collections.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("collections.id", ondelete="SET NULL"), nullable=True, index=True
     )
     is_pinned: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_archived: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -288,7 +289,7 @@ class ConversationDocument(Base):
         String(36), ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
     )
     document_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+        String(36), ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True, index=True
     )
     added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
@@ -333,10 +334,10 @@ class MessageCitation(Base):
         String(36), ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, index=True
     )
     chunk_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True, index=True
     )
     document_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True
     )
     document_name: Mapped[str] = mapped_column(String(300), nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -357,7 +358,7 @@ class SavedNote(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     message_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("messages.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True
     )
     conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     title: Mapped[str | None] = mapped_column(String(240), nullable=True)
@@ -522,7 +523,7 @@ class FlashcardDeck(Base):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     document_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow, nullable=False)
@@ -542,7 +543,7 @@ class Flashcard(Base):
     front: Mapped[str] = mapped_column(Text, nullable=False)
     back: Mapped[str] = mapped_column(Text, nullable=False)
     document_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True
     )
     page_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     snippet: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -608,11 +609,11 @@ class WorkspaceInvite(Base):
     workspace_id: Mapped[str] = mapped_column(
         String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    email: Mapped[str] = mapped_column(String(320), nullable=False, index=True)
     role: Mapped[str] = mapped_column(String(16), default="viewer", nullable=False)
     token_hash: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
     invited_by: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
     )
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -726,7 +727,7 @@ class QAItem(Base):
         String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     document_id: Mapped[str | None] = mapped_column(
-        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True
+        String(36), ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True
     )
     document_name: Mapped[str] = mapped_column(String(300), default="", nullable=False)
     page_number: Mapped[int] = mapped_column(Integer, default=1, nullable=False)

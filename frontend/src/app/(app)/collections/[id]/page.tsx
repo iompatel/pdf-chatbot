@@ -5,9 +5,9 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { ArrowLeft, FileText } from "lucide-react";
 import { useToast } from "@/components/providers";
-import { EmptyState, StatusBadge } from "@/components/ui/primitives";
+import { EmptyState, PromptDialog, StatusBadge } from "@/components/ui/primitives";
 import { apiFetch } from "@/lib/api";
-import { createConversation, deleteCollection, listDocuments, normalizeDocument, renameCollection } from "@/lib/backend";
+import { createConversation, deleteCollection, normalizeDocument, renameCollection } from "@/lib/backend";
 import type { PdfDocument } from "@/lib/types";
 
 export default function CollectionDetailPage() {
@@ -18,21 +18,44 @@ export default function CollectionDetailPage() {
   const [name, setName] = useState("Collection");
   const [docs, setDocs] = useState<PdfDocument[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
 
   useEffect(() => {
-    if (!id) return;
+    if (!id) {
+      setError("Collection not found.");
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
     apiFetch<{ collection: Record<string, unknown>; documents: Array<Record<string, unknown>> }>(
-      `/api/v1/collections/${id}`,
+      `/api/v1/collections/${encodeURIComponent(id)}`,
     )
       .then((res) => {
+        if (cancelled) return;
         setName(String(res.collection.name || "Collection"));
         setDocs((res.documents || []).map((d) => normalizeDocument(d)));
       })
-      .catch((err) => toast((err as Error).message, "error"))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = (err as Error).message || "Collection not found.";
+        setError(msg);
+        toast(msg, "error");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [id, toast]);
 
   const startChat = async () => {
+    if (!id || busy) return;
+    setBusy(true);
     try {
       const res = await createConversation({
         scope_mode: "collection",
@@ -43,8 +66,30 @@ export default function CollectionDetailPage() {
       router.push(`/chat/${res.conversation.id}`);
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusy(false);
     }
   };
+
+  if (!loading && error) {
+    return (
+      <div className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-7 lg:px-8 space-y-5">
+        <Link href="/library" className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--accent)] hover:underline">
+          <ArrowLeft className="h-3.5 w-3.5" /> Library
+        </Link>
+        <EmptyState
+          icon={<FileText className="h-6 w-6" />}
+          title="Collection not found"
+          description={error}
+          action={
+            <Link href="/library" className="ios-btn-primary rounded-full px-5 py-2 text-[13.5px]">
+              Back to Library
+            </Link>
+          }
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-7 lg:px-8 space-y-5">
@@ -58,25 +103,31 @@ export default function CollectionDetailPage() {
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={async () => {
-              const next = window.prompt("Rename collection", name);
-              if (!next || !next.trim()) return;
-              try { await renameCollection(id, next.trim()); setName(next.trim()); } catch (err) { toast((err as Error).message, "error"); }
-            }}
-            className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+            disabled={busy || loading}
+            onClick={() => setRenameOpen(true)}
+            className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] disabled:opacity-50"
           >
             Rename
           </button>
           <button
+            disabled={busy || loading}
             onClick={async () => {
               if (!window.confirm("Delete this collection? Documents stay in your library.")) return;
-              try { await deleteCollection(id); router.replace("/library"); } catch (err) { toast((err as Error).message, "error"); }
+              setBusy(true);
+              try {
+                await deleteCollection(id);
+                router.replace("/library");
+              } catch (err) {
+                toast((err as Error).message, "error");
+              } finally {
+                setBusy(false);
+              }
             }}
-            className="rounded-full bg-[var(--danger-soft)] px-4 py-2 text-[13px] font-semibold text-[var(--danger)]"
+            className="rounded-full bg-[var(--danger-soft)] px-4 py-2 text-[13px] font-semibold text-[var(--danger)] disabled:opacity-50"
           >
             Delete
           </button>
-          <button onClick={() => void startChat()} className="ios-btn-primary rounded-full px-5 py-2 text-[13.5px]">
+          <button disabled={busy || loading} onClick={() => void startChat()} className="ios-btn-primary rounded-full px-5 py-2 text-[13.5px] disabled:opacity-50">
             Chat with collection
           </button>
         </div>
@@ -99,6 +150,29 @@ export default function CollectionDetailPage() {
           ))}
         </div>
       )}
+      <PromptDialog
+        open={renameOpen}
+        onClose={() => setRenameOpen(false)}
+        title="Rename collection"
+        defaultValue={name}
+        required
+        confirmLabel="Save"
+        onSubmit={async (value) => {
+          const next = value.trim();
+          if (!next || next === name) {
+            setRenameOpen(false);
+            return;
+          }
+          try {
+            await renameCollection(id, next);
+            setName(next);
+            setRenameOpen(false);
+            toast("Collection renamed", "success");
+          } catch (err) {
+            toast((err as Error).message, "error");
+          }
+        }}
+      />
     </div>
   );
 }

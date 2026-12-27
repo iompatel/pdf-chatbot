@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+
+from app.core.config import get_settings
 
 from app.models import (
     Collection,
@@ -22,9 +24,11 @@ PROCESSING_STATUSES = ("queued", "parsing", "ocr", "indexing")
 
 
 def iso(dt: datetime | None) -> str | None:
-    """Serialize naive-UTC datetimes as unambiguous ISO-8601 with a Z suffix."""
+    """Serialize datetimes as unambiguous UTC ISO-8601 with a Z suffix."""
     if dt is None:
         return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt.isoformat(timespec="milliseconds") + "Z"
 
 
@@ -147,7 +151,7 @@ def document_out(document: Document, *, collection_name: str | None = None) -> d
         "insights_json": document.insights_json or {},
         "starter_questions": list(document.starter_questions or []),
         "workspace_id": document.workspace_id,
-        "file_url": f"/api/v1/documents/{document.id}/file",
+        "file_url": f"{get_settings().api_prefix.rstrip('/')}/documents/{document.id}/file",
         "created_at": iso(document.created_at),
         "updated_at": iso(document.updated_at),
     }

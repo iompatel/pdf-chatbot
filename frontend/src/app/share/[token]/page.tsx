@@ -14,13 +14,6 @@ interface ShareMessage {
   created_at?: string;
 }
 
-interface ShareCitation {
-  document_name?: string;
-  page_number?: number;
-  page?: number;
-  snippet?: string;
-}
-
 function ShareInner() {
   const params = useParams<{ token: string }>();
   const token = typeof params.token === "string" ? params.token : "";
@@ -40,8 +33,14 @@ function ShareInner() {
         setNeedsPassword(false);
       } catch (err) {
         const message = (err as Error).message || "Could not open this share link.";
-        if (message === "password_required") setNeedsPassword(true);
-        else setError(message);
+        if (message === "password_required") {
+          setNeedsPassword(true);
+        } else if (message === "invalid_password") {
+          setNeedsPassword(true);
+          setError("Incorrect password. Please try again.");
+        } else {
+          setError(message);
+        }
       } finally {
         setLoading(false);
       }

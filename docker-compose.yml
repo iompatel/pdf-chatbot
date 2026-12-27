@@ -1,10 +1,11 @@
 services:
   db:
     image: pgvector/pgvector:pg16
+    restart: unless-stopped
     environment:
       POSTGRES_DB: pdfchat
       POSTGRES_USER: pdfchat
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pdfchat-change-me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -15,7 +16,10 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
     volumes:
       - redisdata:/data
     healthcheck:
@@ -25,22 +29,25 @@ services:
       retries: 5
 
   api:
+    restart: unless-stopped
     build:
       context: ./backend
     env_file:
       - path: .env
         required: false
     environment:
-      ENVIRONMENT: production
+      ENVIRONMENT: ${ENVIRONMENT:-production}
       API_HOST: 0.0.0.0
       API_PORT: 8000
-      DATABASE_URL: postgresql+psycopg://pdfchat:${POSTGRES_PASSWORD:-pdfchat-change-me}@db:5432/pdfchat
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: postgresql+psycopg://pdfchat:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/pdfchat
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
       INGESTION_MODE: redis
       SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
+      # Production (ENVIRONMENT=production) enforces COOKIE_SECURE=true over HTTPS.
+      # For local plain-HTTP testing at http://localhost:3000, set ENVIRONMENT=development and COOKIE_SECURE=false in .env.
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
-      COOKIE_SECURE: "true"
-      CORS_ORIGINS: ${FRONTEND_URL:-http://localhost:3000}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-${FRONTEND_URL:-http://localhost:3000}}
       LOG_JSON: "true"
       METRICS_ENABLED: "true"
       METRICS_TOKEN: ${METRICS_TOKEN:-}
@@ -52,9 +59,10 @@ services:
       redis:
         condition: service_healthy
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
   web:
+    restart: unless-stopped
     build:
       context: ./frontend
       args:

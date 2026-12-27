@@ -49,19 +49,12 @@ export interface SaveButtonProps
   onSave?: (collectionId: string) => void;
   onMove?: (collectionId: string) => void;
   onRemove?: () => void;
-  /** Called with the raw name when the picker creates a new local collection. */
-  onCollectionCreate?: (name: string) => void;
+  /** Called with the raw name when the picker creates a new collection. Return the real collection ID to select it. */
+  onCollectionCreate?: (name: string) => void | string | Promise<string | void>;
   className?: string;
 }
 
-const DEFAULT_COLLECTIONS: SaveCollection[] = [
-  { id: "weekend", name: "Weekend trips", count: 12, color: "bg-[var(--bg-secondary)]" },
-  { id: "tokyo", name: "Tokyo 2027", count: 31, color: "bg-[var(--bg-secondary)]" },
-  { id: "food", name: "Places to eat", count: 48, color: "bg-[var(--bg-secondary)]" },
-  { id: "someday", name: "Someday", count: 7, color: "bg-[var(--bg-secondary)]" },
-];
-
-const SWATCHES = ["bg-[var(--bg-secondary)]"];
+const DEFAULT_COLLECTIONS: SaveCollection[] = [];
 
 type View = "closed" | "saved" | "picking" | "removed";
 
@@ -143,18 +136,48 @@ export default function SaveButton({
   ...props
 }: SaveButtonProps) {
   const [collections, setCollections] = useState(initialCollections);
-  const [savedTo, setSavedTo] = useState<string | null>(
-    defaultSaved
-      ? (defaultCollection ?? initialCollections[0]?.id ?? null)
-      : null
-  );
+  const initialSavedId = defaultSaved
+    ? (defaultCollection ?? initialCollections[0]?.id ?? null)
+    : null;
+  const [savedTo, setSavedTo] = useState<string | null>(initialSavedId);
   const [lastUsed, setLastUsed] = useState(
     defaultCollection ?? initialCollections[0]?.id ?? ""
   );
   const [view, setView] = useState<View>("closed");
   const [draft, setDraft] = useState("");
   const [moved, setMoved] = useState(false);
+  const [creating, setCreating] = useState(false);
   const reduceMotion = Boolean(useReducedMotion());
+
+  // Sync internal state by content signature rather than array identity so
+  // callers passing mapped arrays on every render do not reset active state.
+  const collectionsSignature = initialCollections
+    .map((c) => `${c.id}\0${c.name}\0${c.count}\0${c.color}`)
+    .join("\x01");
+  const initialCollectionsRef = useRef(initialCollections);
+  initialCollectionsRef.current = initialCollections;
+
+  useEffect(() => {
+    const nextList = initialCollectionsRef.current;
+    setCollections(nextList);
+    setSavedTo((prev) =>
+      prev && !nextList.some((c) => c.id === prev) ? null : prev,
+    );
+    setLastUsed((prev) =>
+      prev && nextList.some((c) => c.id === prev)
+        ? prev
+        : (defaultCollection ?? nextList[0]?.id ?? ""),
+    );
+  }, [collectionsSignature, defaultCollection]);
+
+  useEffect(() => {
+    const nextList = initialCollectionsRef.current;
+    const nextSaved = defaultSaved
+      ? (defaultCollection ?? nextList[0]?.id ?? null)
+      : null;
+    setSavedTo(nextSaved);
+    setLastUsed(defaultCollection ?? nextList[0]?.id ?? "");
+  }, [defaultSaved, defaultCollection]);
 
   const rootRef = useRef<HTMLDivElement>(null);
   useImperativeHandle(ref, () => rootRef.current as HTMLDivElement, []);
@@ -244,32 +267,63 @@ export default function SaveButton({
 
   const moveTo = (id: string) => {
     returnFocus(rootRef.current, buttonRef.current);
+    const wasSaved = savedTo !== null;
+    const changed = id !== savedTo;
     setSavedTo(id);
     setLastUsed(id);
-    setMoved(id !== savedTo);
+    setMoved(wasSaved && changed);
     setView("saved");
-    if (id !== savedTo) {
-      onMove?.(id);
+    if (changed) {
+      if (wasSaved) onMove?.(id);
+      else onSave?.(id);
     }
     schedule();
   };
 
-  const create = (event: FormEvent) => {
+  const create = async (event: FormEvent) => {
     event.preventDefault();
     const name = draft.trim();
-    if (!name) {
+    if (!name || creating) {
       return;
     }
-    const id = `${name.toLowerCase().replace(/\s+/g, "-")}-${collections.length}`;
-    const color = SWATCHES[collections.length % SWATCHES.length];
-    setCollections((list) => [...list, { id, name, count: 0, color }]);
-    setDraft("");
-    onCollectionCreate?.(name);
-    moveTo(id);
+    if (!onCollectionCreate) {
+      setDraft("");
+      setView("closed");
+      return;
+    }
+    setCreating(true);
+    try {
+      const createdId = await onCollectionCreate(name);
+      setDraft("");
+      if (typeof createdId === "string" && createdId) {
+        setCollections((list) =>
+          list.some((c) => c.id === createdId)
+            ? list
+            : [...list, { id: createdId, name, count: 0, color: "bg-[var(--bg-secondary)]" }],
+        );
+        moveTo(createdId);
+      } else {
+        // Legacy callback pattern (e.g. caller reads pending name inside onSave/onMove).
+        const wasSaved = savedTo !== null;
+        returnFocus(rootRef.current, buttonRef.current);
+        setView("closed");
+        if (wasSaved) onMove?.("__new__");
+        else onSave?.("__new__");
+      }
+    } catch {
+      // Keep draft and picker open so the user can retry.
+    } finally {
+      setCreating(false);
+    }
   };
 
   const countFor = (collection: SaveCollection) =>
-    collection.count + (savedTo === collection.id ? 1 : 0);
+    Math.max(
+      0,
+      collection.count +
+        (savedTo === collection.id ? 1 : 0) -
+        (initialSavedId === collection.id ? 1 : 0),
+    );
 
   const swap = reduceMotion
     ? { duration: 0 }

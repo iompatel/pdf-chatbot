@@ -9,7 +9,6 @@ cryptography>=42.0
 argon2-cffi==25.1.0
 python-multipart==0.0.37
 pymupdf==2.3
-pdfplumber==0.11.11
 pytesseract==0.3.13
 pillow==13.0.0
 openai==3.74.1

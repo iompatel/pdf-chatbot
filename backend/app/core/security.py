@@ -17,6 +17,7 @@ REFRESH_COOKIE = "pdfchat_refresh"
 CSRF_COOKIE = "pdfchat_csrf"
 OAUTH_STATE_COOKIE = "pdfchat_oauth_state"
 OAUTH_STATE_TTL_SECONDS = 600
+MFA_CHALLENGE_TTL_SECONDS = 300
 
 _hasher = PasswordHasher()  # Argon2id defaults (RFC 9106 low-memory profile)
 _DUMMY_HASH = _hasher.hash("not-a-real-password")
@@ -128,6 +129,42 @@ def decode_oauth_state_token(token: str | None, settings: Settings | None = None
     return payload
 
 
+def create_token(
+    payload: dict[str, Any],
+    *,
+    expires_seconds: int = MFA_CHALLENGE_TTL_SECONDS,
+    settings: Settings | None = None,
+) -> str:
+    """Create a short-lived signed JWT carrying arbitrary typed claims."""
+    settings = settings or get_settings()
+    now = datetime.now(timezone.utc)
+    claims: dict[str, Any] = {
+        **payload,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=expires_seconds)).timestamp()),
+    }
+    return jwt.encode(claims, settings.secret_key, algorithm="HS256")
+
+
+def decode_token(
+    token: str | None,
+    *,
+    expected_typ: str | None = None,
+    settings: Settings | None = None,
+) -> dict[str, Any] | None:
+    """Decode and validate a signed JWT created by create_token."""
+    if not token:
+        return None
+    settings = settings or get_settings()
+    try:
+        payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
+    except jwt.PyJWTError:
+        return None
+    if expected_typ is not None and payload.get("typ") != expected_typ:
+        return None
+    return payload
+
+
 def set_auth_cookies(
     response: Response,
     *,
@@ -140,7 +177,12 @@ def set_auth_cookies(
     csrf = secrets.token_urlsafe(32)
     access_max_age = settings.access_token_expire_minutes * 60
     now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
-    refresh_max_age = max(0, int((refresh_expires_at - now_naive).total_seconds()))
+    expires_naive = (
+        refresh_expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if refresh_expires_at.tzinfo is not None
+        else refresh_expires_at
+    )
+    refresh_max_age = max(0, int((expires_naive - now_naive).total_seconds()))
     common = {
         "secure": settings.cookie_secure,
         "samesite": "lax",

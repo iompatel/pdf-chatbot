@@ -1,7 +1,7 @@
 "use client";
 
-import React from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import React, { useEffect, useId, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -9,7 +9,7 @@ export function SegmentedControl<T extends string>({
   options,
   value,
   onChange,
-  layoutId = "ios-segmented",
+  layoutId,
   className,
 }: {
   options: { value: T; label: string; icon?: React.ReactNode }[];
@@ -18,6 +18,8 @@ export function SegmentedControl<T extends string>({
   layoutId?: string;
   className?: string;
 }) {
+  const autoId = useId();
+  const resolvedLayoutId = layoutId ?? `ios-segmented-${autoId}`;
   return (
     <div
       className={cn(
@@ -42,7 +44,7 @@ export function SegmentedControl<T extends string>({
           >
             {active && (
               <motion.span
-                layoutId={layoutId}
+                layoutId={resolvedLayoutId}
                 transition={{ type: "spring", stiffness: 420, damping: 32 }}
                 className="absolute inset-0 -z-10 rounded-full bg-[var(--bg-surface)] shadow-[0_1px_4px_rgba(0,0,0,0.10)] dark:shadow-[0_1px_6px_rgba(0,0,0,0.5)]"
               />
@@ -103,6 +105,57 @@ export function ModalSheet({
   children: React.ReactNode;
   maxWidth?: string;
 }) {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const panel = dialogRef.current;
+    const getFocusables = () =>
+      panel
+        ? Array.from(
+            panel.querySelectorAll<HTMLElement>(
+              'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+            ),
+          )
+        : [];
+    const focusTimer = window.setTimeout(() => {
+      if (panel && !panel.contains(document.activeElement)) {
+        const first = getFocusables()[0];
+        (first ?? panel).focus({ preventScroll: true });
+      }
+    }, 0);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onCloseRef.current();
+      } else if (e.key === "Tab" && panel) {
+        const focusables = getFocusables();
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onKeyDown);
+      prevFocusRef.current?.focus({ preventScroll: true });
+      prevFocusRef.current = null;
+    };
+  }, [open]);
+
   return (
     <AnimatePresence>
       {open && (
@@ -116,12 +169,17 @@ export function ModalSheet({
             className="absolute inset-0 bg-black/35 backdrop-blur-[4px]"
           />
           <motion.div
+            ref={dialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={titleId}
+            tabIndex={-1}
             initial={{ opacity: 0, y: 40, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 28, scale: 0.96 }}
             transition={{ type: "spring", stiffness: 390, damping: 32 }}
             className={cn(
-              "relative z-10 w-full rounded-t-[26px] sm:rounded-[26px] bg-[var(--bg-surface)] border border-[var(--separator)] shadow-[var(--shadow-float)] max-h-[90vh] flex flex-col overflow-hidden",
+              "relative z-10 w-full rounded-t-[26px] sm:rounded-[26px] bg-[var(--bg-surface)] border border-[var(--separator)] shadow-[var(--shadow-float)] max-h-[90vh] flex flex-col overflow-hidden outline-none",
               maxWidth,
             )}
           >
@@ -131,10 +189,11 @@ export function ModalSheet({
             </div>
             <div className="flex items-start justify-between gap-4 border-b border-[var(--separator)] px-5 py-4">
               <div>
-                <h2 className="text-[17px] font-semibold tracking-tight">{title}</h2>
+                <h2 id={titleId} className="text-[17px] font-semibold tracking-tight">{title}</h2>
                 {subtitle && <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">{subtitle}</p>}
               </div>
               <button
+                type="button"
                 onClick={onClose}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 aria-label="Close"
@@ -150,20 +209,114 @@ export function ModalSheet({
   );
 }
 
+export function PromptDialog({
+  open,
+  onClose,
+  title,
+  description,
+  inputType = "text",
+  placeholder,
+  defaultValue = "",
+  required = false,
+  confirmLabel = "Confirm",
+  readOnly = false,
+  onSubmit,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  description?: string;
+  inputType?: "text" | "password" | "email" | "url";
+  placeholder?: string;
+  defaultValue?: string;
+  required?: boolean;
+  confirmLabel?: string;
+  readOnly?: boolean;
+  onSubmit: (value: string) => void | Promise<void>;
+}) {
+  const [value, setValue] = useState(defaultValue);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setValue(defaultValue);
+      setBusy(false);
+    }
+  }, [open, defaultValue]);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (readOnly) {
+      onClose();
+      return;
+    }
+    if (busy) return;
+    if (required && !value.trim()) return;
+    setBusy(true);
+    try {
+      await onSubmit(value);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ModalSheet open={open} onClose={onClose} title={title} subtitle={description} maxWidth="max-w-md">
+      <form onSubmit={submit} className="space-y-4">
+        <input
+          autoFocus
+          type={inputType}
+          readOnly={readOnly}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          placeholder={placeholder}
+          className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+        />
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+          >
+            {readOnly ? "Close" : "Cancel"}
+          </button>
+          {!readOnly && (
+            <button
+              type="submit"
+              disabled={busy || (required && !value.trim())}
+              className="ios-btn-primary rounded-full px-4 py-2 text-[13px]"
+            >
+              {busy ? "Working…" : confirmLabel}
+            </button>
+          )}
+        </div>
+      </form>
+    </ModalSheet>
+  );
+}
+
 export function ToggleSwitch({
   checked,
   onChange,
   disabled,
+  ariaLabel,
+  "aria-label": ariaLabelAttr,
+  "aria-labelledby": ariaLabelledBy,
 }: {
   checked: boolean;
   onChange: (val: boolean) => void;
   disabled?: boolean;
+  ariaLabel?: string;
+  "aria-label"?: string;
+  "aria-labelledby"?: string;
 }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={ariaLabel ?? ariaLabelAttr}
+      aria-labelledby={ariaLabelledBy}
       disabled={disabled}
       onClick={() => onChange(!checked)}
       className={cn(

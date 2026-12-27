@@ -15,14 +15,11 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
-  CreditCard,
   LogOut,
   Monitor,
   Moon,
   Plus,
-  Settings,
   Sun,
-  User,
 } from "lucide-react";
 import {
   animate,
@@ -44,14 +41,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { cn } from "@/lib/utils";
-
-/**
- * A Notionists face by Zoish (CC0), drawn by DiceBear from the name. It sits
- * over the initials, so they still show if the image can't load.
- */
-const face = (name: string) =>
-  `url(https://api.dicebear.com/9.x/notionists/png?seed=${encodeURIComponent(name)}&size=96&backgroundColor=e5e5e5)`;
+import { cn, safeHttpUrl } from "@/lib/utils";
 
 export interface Account {
   id: string;
@@ -59,7 +49,9 @@ export interface Account {
   email: string;
   /** Shown in the avatar. Defaults to the first letters of `name`. */
   initials?: string;
-  /** Draws a Notionists face from `name` over the initials, for a person rather than a workspace. */
+  /** Optional safe http(s) avatar image URL. */
+  avatarUrl?: string | null;
+  /** Deprecated: retained for backwards compatibility; no external avatar service is called. */
   face?: boolean;
   /** Plain label shown in the menu header, such as "Pro". */
   plan?: string;
@@ -100,33 +92,9 @@ interface ProfileDropdownProps
   holdDuration?: number;
 }
 
-const SAMPLE_ACCOUNTS: Account[] = [
-  {
-    id: "personal",
-    name: "Maya Ortega",
-    email: "maya@ortega.me",
-    plan: "Pro",
-    face: true,
-  },
-  {
-    id: "studio",
-    name: "Fieldwork Studio",
-    email: "team@fieldwork.studio",
-    plan: "Team",
-  },
-  {
-    id: "side",
-    name: "Night Shift",
-    email: "hello@nightshift.dev",
-    plan: "Free",
-  },
-];
+const SAMPLE_ACCOUNTS: Account[] = [];
 
-const SAMPLE_ITEMS: ProfileMenuItem[] = [
-  { label: "Profile", icon: <User className="size-4" /> },
-  { label: "Settings", icon: <Settings className="size-4" />, value: "⌘," },
-  { label: "Billing", icon: <CreditCard className="size-4" /> },
-];
+const SAMPLE_ITEMS: ProfileMenuItem[] = [];
 
 const STATUSES: {
   id: AccountStatus;
@@ -268,21 +236,29 @@ function Avatar({
   status?: AccountStatus;
   className?: string;
 }) {
+  const [broken, setBroken] = useState(false);
+  const safeUrl = safeHttpUrl(account.avatarUrl);
+  useEffect(() => {
+    setBroken(false);
+  }, [safeUrl]);
   const dot = STATUSES.find((entry) => entry.id === status)?.dot;
   return (
     <span
       aria-hidden="true"
       className={cn(
-        "relative grid shrink-0 select-none place-items-center rounded-full font-medium text-[11px] tracking-wide",
+        "relative grid shrink-0 select-none place-items-center overflow-hidden rounded-full font-medium text-[11px] tracking-wide",
         AVATAR_TONES[tone % AVATAR_TONES.length],
         className
       )}
     >
       {initialsOf(account)}
-      {account.face ? (
-        <span
-          className="absolute inset-0 rounded-full bg-center bg-cover"
-          style={{ backgroundImage: face(account.name) }}
+      {safeUrl && !broken ? (
+        <img
+          alt=""
+          className="absolute inset-0 size-full object-cover"
+          onError={() => setBroken(true)}
+          referrerPolicy="no-referrer"
+          src={safeUrl}
         />
       ) : null}
       {dot ? (
@@ -315,7 +291,7 @@ function Identity({
   shared: boolean;
   account: Account;
   tone: number;
-  status: AccountStatus;
+  status?: AccountStatus;
   transition: Transition;
   stacked: boolean;
 }) {
@@ -665,6 +641,8 @@ export default function ProfileDropdown({
     defaultStatus,
     onStatusChange
   );
+  const showStatus = Boolean(onStatusChange || statusProp);
+  const effectiveStatus = showStatus ? status : undefined;
 
   const wrapperRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -931,7 +909,7 @@ export default function ProfileDropdown({
             account={account}
             shared={!sharedInPanel}
             stacked={false}
-            status={status}
+            status={effectiveStatus}
             tone={tone}
             transition={sharedTransition}
             uid={uid}
@@ -948,7 +926,7 @@ export default function ProfileDropdown({
 
       {phase === "closed" ? null : (
         <div
-          className="pointer-events-none absolute top-0 right-0 z-10"
+          className="pointer-events-none absolute top-0 right-0 z-10 max-w-[calc(100vw-2rem)]"
           style={{ width: PANEL_W }}
         >
           <div
@@ -988,7 +966,7 @@ export default function ProfileDropdown({
                     account={account}
                     shared={sharedInPanel}
                     stacked
-                    status={status}
+                    status={effectiveStatus}
                     tone={tone}
                     transition={sharedTransition}
                     uid={uid}
@@ -1010,7 +988,9 @@ export default function ProfileDropdown({
                   style={{ opacity: bodyOpacity }}
                   tabIndex={-1}
                 >
-                  <StatusRow onChange={setStatus} status={status} />
+                  {onStatusChange ? (
+                    <StatusRow onChange={setStatus} status={status} />
+                  ) : null}
                   <ThemeRow
                     onChange={setTheme}
                     reduced={reduced}
@@ -1117,7 +1097,7 @@ export default function ProfileDropdown({
                         <Avatar
                           account={entry}
                           className="size-7"
-                          status={checked ? status : undefined}
+                          status={checked ? effectiveStatus : undefined}
                           tone={index}
                         />
                         <span className="flex min-w-0 flex-1 flex-col">

@@ -17,6 +17,7 @@ import {
 import type { PdfDocument } from "@/lib/types";
 
 pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+const PDF_OPTIONS = { isEvalSupported: false };
 
 function PdfPage({
   pageNumber,
@@ -28,7 +29,9 @@ function PdfPage({
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   const holderRef = useRef<HTMLDivElement>(null);
-  const [mounted, setMounted] = useState(false);
+  const pageBoxRef = useRef<HTMLDivElement>(null);
+  const [mounted, setMounted] = useState(pageNumber <= 2);
+  const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
 
   useEffect(() => {
     const el = holderRef.current;
@@ -40,16 +43,27 @@ function PdfPage({
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setMounted(true);
-          observer.disconnect();
-        }
+        const entry = entries[0];
+        if (!entry) return;
+        setMounted(entry.isIntersecting);
       },
       { root, rootMargin: "900px 0px" },
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, [containerRef]);
+
+  useEffect(() => {
+    if (!mounted) return;
+    const box = pageBoxRef.current;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 100) setMeasuredHeight(Math.round(h));
+    });
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, [mounted]);
 
   return (
     <div
@@ -58,7 +72,10 @@ function PdfPage({
       className="flex w-full shrink-0 justify-center"
     >
       {mounted ? (
-        <div className="overflow-hidden rounded-[14px] border border-[var(--separator)] bg-white shadow-[0_8px_28px_rgba(0,0,0,0.12)]">
+        <div
+          ref={pageBoxRef}
+          className="overflow-hidden rounded-[14px] border border-[var(--separator)] bg-white shadow-[0_8px_28px_rgba(0,0,0,0.12)]"
+        >
           <Page
             pageNumber={pageNumber}
             width={width}
@@ -69,7 +86,7 @@ function PdfPage({
       ) : (
         <div
           className="flex animate-pulse items-center justify-center rounded-[14px] border border-[var(--separator)] bg-[var(--bg-surface)] text-[12px] text-[var(--text-tertiary)]"
-          style={{ width, height: Math.round(width * 1.294) }}
+          style={{ width, height: measuredHeight ?? Math.round(width * 1.294) }}
         >
           Page {pageNumber}
         </div>
@@ -98,27 +115,38 @@ export function PdfViewer({
   const [numPages, setNumPages] = useState<number>(1);
   const [scale, setScale] = useState<number>(1.0);
   const [containerWidth, setContainerWidth] = useState<number>(480);
+  const [reduceMotion, setReduceMotion] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollDrivenRef = useRef<number | null>(null);
-  const reduceMotion =
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const hasDocs = documents.length > 0;
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReduceMotion(mq.matches);
+    const listener = (e: MediaQueryListEvent) => setReduceMotion(e.matches);
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, []);
+
+  useEffect(() => {
+    setNumPages(1);
+  }, [activeDocId]);
 
   useEffect(() => {
     const el = containerRef.current;
-    if (!el) return;
+    if (!el || !hasDocs || !activeDocId) return;
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
       if (w && w > 180) setContainerWidth(Math.floor(w - 32));
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [activeDocId, hasDocs]);
 
   const fileObj = useMemo(() => {
     if (!activeDocId) return null;
     return {
-      url: `/api/v1/documents/${activeDocId}/file`,
+      url: `/api/v1/documents/${encodeURIComponent(activeDocId)}/file`,
       withCredentials: true,
     };
   }, [activeDocId]);
@@ -156,7 +184,7 @@ export function PdfViewer({
   // Keep the page indicator in sync while the user scrolls through the continuous pages.
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container || !hasDocs || !activeDocId) return;
     let frame = 0;
 
     const onScroll = () => {
@@ -188,7 +216,7 @@ export function PdfViewer({
       container.removeEventListener("scroll", onScroll);
       cancelAnimationFrame(frame);
     };
-  }, [activePage, onChangePage]);
+  }, [activeDocId, hasDocs, activePage, onChangePage]);
 
   if (!documents.length || !activeDocId) {
     return (
@@ -266,7 +294,7 @@ export function PdfViewer({
             <ZoomIn className="h-3.5 w-3.5" />
           </button>
           <a
-            href={`/api/v1/documents/${activeDocId}/file?download=true`}
+            href={`/api/v1/documents/${encodeURIComponent(activeDocId)}/file?download=true`}
             className="ml-1 flex h-7.5 w-7.5 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)]"
             title="Download PDF"
             aria-label="Download PDF"
@@ -289,7 +317,12 @@ export function PdfViewer({
             </p>
           </div>
           {onClearHighlight && (
-            <button onClick={onClearHighlight} className="rounded-full p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--bg-surface)]">
+            <button
+              type="button"
+              onClick={onClearHighlight}
+              aria-label="Clear cited passage highlight"
+              className="rounded-full p-0.5 text-[var(--text-tertiary)] hover:bg-[var(--bg-surface)]"
+            >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
@@ -302,6 +335,7 @@ export function PdfViewer({
           <Document
             key={activeDocId}
             file={fileObj}
+            options={PDF_OPTIONS}
             onLoadSuccess={({ numPages: total }) => {
               setNumPages(total);
               if (activePage > total) onChangePage(total);
@@ -315,7 +349,7 @@ export function PdfViewer({
               <div className="mx-auto flex h-64 w-full max-w-md flex-col items-center justify-center rounded-2xl bg-[var(--bg-surface)] border border-[var(--separator)] p-6 text-center">
                 <p className="text-[14px] font-semibold">Preview unavailable</p>
                 <a
-                  href={`/api/v1/documents/${activeDocId}/file`}
+                  href={`/api/v1/documents/${encodeURIComponent(activeDocId)}/file`}
                   target="_blank"
                   rel="noreferrer"
                   className="mt-3 text-[13px] font-semibold text-[var(--accent)] hover:underline"

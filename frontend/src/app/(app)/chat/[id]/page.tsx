@@ -1,10 +1,9 @@
 "use client";
 
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
   ArrowUp,
@@ -29,7 +28,7 @@ import {
 } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { MessageMarkdown } from "@/components/chat/MessageMarkdown";
-import { ModalSheet, SegmentedControl } from "@/components/ui/primitives";
+import { ModalSheet, PromptDialog, SegmentedControl } from "@/components/ui/primitives";
 import HelpfulRating from "@/components/kokonutui/helpful-rating";
 import LiquidGlassButton from "@/components/kokonutui/liquid-glass-button";
 import { apiFetch, streamChatMessage } from "@/lib/api";
@@ -65,7 +64,20 @@ const MODES: { id: "auto" | "summarize" | "compare" | "quotes" | "bullets"; labe
   { id: "bullets", label: "Key Points" },
 ];
 
-export default function ChatWorkspacePage() {
+function formatModelLabel(modelName: string | null | undefined): string {
+  if (!modelName || modelName === "local-extractive" || modelName === "local-hybrid-rag") {
+    return "Local";
+  }
+  if (modelName === "local-extractive (provider fallback)") {
+    return "Local (fallback)";
+  }
+  if (modelName === "grounded-refusal") {
+    return "Grounded";
+  }
+  return modelName;
+}
+
+function ChatWorkspaceInner() {
   const params = useParams<{ id: string }>();
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -89,18 +101,29 @@ export default function ChatWorkspacePage() {
   const [streamingSources, setStreamingSources] = useState<Citation[]>([]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [ratingMsgId, setRatingMsgId] = useState<string | null>(null);
+  const [mutating, setMutating] = useState(false);
 
   const [addPdfOpen, setAddPdfOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const streamingRef = useRef(false);
+  const activeStreamIdRef = useRef(0);
+  const loadReqIdRef = useRef(0);
+  const appliedPromptConvRef = useRef<string | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const forceScrollRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const loadWorkspace = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
+    setLoading(true);
     try {
       const [cRes, dRes] = await Promise.all([
         getConversationDetail(convId),
         listDocuments({ status: "ready" }),
       ]);
+      if (reqId !== loadReqIdRef.current) return;
       setConv(cRes.conversation);
       setAllDocs(dRes.documents);
 
@@ -110,29 +133,53 @@ export default function ChatWorkspacePage() {
           : cRes.conversation.documents;
       if (viewerPool.length > 0) {
         setActiveDocId((prev) => prev && viewerPool.some((d) => d.id === prev) ? prev : viewerPool[0].id);
+      } else {
+        setActiveDocId(null);
       }
+      forceScrollRef.current = true;
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       toast((err as Error).message || "Conversation not found", "error");
       router.replace("/history");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) setLoading(false);
     }
   }, [convId, router, toast]);
 
   useEffect(() => {
-    loadWorkspace();
+    void loadWorkspace();
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      streamingRef.current = false;
+      activeStreamIdRef.current += 1;
+      setStreaming(false);
+      setStreamingText("");
+      setStreamingSources([]);
+    };
   }, [loadWorkspace]);
 
+  const promptParam = searchParams.get("prompt");
   useEffect(() => {
-    if (searchParams.get("prompt") === "compare") {
+    if (promptParam === "compare" && appliedPromptConvRef.current !== convId) {
+      appliedPromptConvRef.current = convId;
       setMode("compare");
       setInput("Compare the key concepts, metrics, and differences across these PDFs.");
     }
-  }, [searchParams]);
+  }, [promptParam, convId]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (forceScrollRef.current || isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: forceScrollRef.current ? "auto" : "smooth" });
+      forceScrollRef.current = false;
+    }
   }, [conv?.messages.length, streamingText]);
+
+  const handleMessagesScroll = () => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  };
 
   const viewerDocs = conv
     ? conv.scope_mode === "all"
@@ -141,12 +188,14 @@ export default function ChatWorkspacePage() {
     : [];
 
   const handleCitationClick = (cit: Citation) => {
-    if (cit.document_id) {
-      setActiveDocId(cit.document_id);
-    } else {
-      const match = allDocs.find((d) => d.title === cit.document_name);
-      if (match) setActiveDocId(match.id);
+    const targetDoc = cit.document_id
+      ? viewerDocs.find((d) => d.id === cit.document_id)
+      : viewerDocs.find((d) => d.title === cit.document_name);
+    if (!targetDoc) {
+      toast("Cited document is not in this conversation's PDF scope.", "info");
+      return;
     }
+    setActiveDocId(targetDoc.id);
     setActivePage(cit.page_number || 1);
     setHighlightSnippet(cit.snippet);
     setShowPdfDesktop(true);
@@ -155,13 +204,18 @@ export default function ChatWorkspacePage() {
 
   const handleSend = async (customText?: string, customMode?: typeof mode, regenerate = false) => {
     const text = regenerate ? "" : (customText ?? input).trim();
-    if ((!text && !regenerate) || streaming || !conv) return;
+    if ((!text && !regenerate) || streamingRef.current || !conv) return;
     const useMode = customMode ?? mode;
+    const targetConvId = conv.id;
+    const snapshotMessages = conv.messages;
 
     if (!regenerate) setInput("");
+    streamingRef.current = true;
+    const streamId = ++activeStreamIdRef.current;
     setStreaming(true);
     setStreamingText("");
     setStreamingSources([]);
+    forceScrollRef.current = true;
 
     const tempUserMsg: ChatMessage | null = regenerate
       ? null
@@ -176,7 +230,7 @@ export default function ChatWorkspacePage() {
         };
 
     setConv((prev) => {
-      if (!prev) return prev;
+      if (!prev || prev.id !== targetConvId) return prev;
       if (tempUserMsg) return { ...prev, messages: [...prev.messages, tempUserMsg] };
       const messages = [...prev.messages];
       if (messages.length && messages[messages.length - 1].role === "assistant") messages.pop();
@@ -186,17 +240,22 @@ export default function ChatWorkspacePage() {
     const controller = new AbortController();
     abortRef.current = controller;
     let accumulated = "";
+    let userSaved = false;
+    let doneReceived = false;
+    let hadError = false;
 
     try {
       await streamChatMessage(
-        conv.id,
+        targetConvId,
         text,
         useMode,
         {
           onUserSaved: (data) => {
+            if (streamId !== activeStreamIdRef.current) return;
+            userSaved = true;
             if (!tempUserMsg) return;
             setConv((prev) =>
-              prev
+              prev && prev.id === targetConvId
                 ? {
                     ...prev,
                     title: data.title,
@@ -208,6 +267,7 @@ export default function ChatWorkspacePage() {
             );
           },
           onSources: (data) => {
+            if (streamId !== activeStreamIdRef.current) return;
             setStreamingSources(
               data.sources.map((s) => ({
                 chunk_id: s.chunk_id,
@@ -222,27 +282,33 @@ export default function ChatWorkspacePage() {
             );
           },
           onToken: (tok) => {
+            if (streamId !== activeStreamIdRef.current) return;
             accumulated += tok;
             setStreamingText(accumulated);
           },
           onReplace: (content) => {
+            if (streamId !== activeStreamIdRef.current) return;
             accumulated = content;
             setStreamingText(content);
           },
           onDone: (data) => {
+            if (streamId !== activeStreamIdRef.current) return;
+            doneReceived = true;
             const assistantMsg: ChatMessage = {
-              id: data.message_id,
+              id: data.message_id || `msg-${Date.now()}`,
               role: "assistant",
               content: accumulated || "I couldn't find this in the selected PDFs.",
               mode: useMode,
               model_name: data.model_name,
-              latency_ms: data.latency_ms || null,
+              latency_ms: typeof data.latency_ms === "number" ? data.latency_ms : null,
+              low_confidence: data.low_confidence,
+              grounding: data.grounding ?? null,
               followups: data.followups || [],
               citations: data.citations || [],
               created_at: new Date().toISOString(),
             };
             setConv((prev) =>
-              prev
+              prev && prev.id === targetConvId
                 ? {
                     ...prev,
                     title: data.title || prev.title,
@@ -250,41 +316,89 @@ export default function ChatWorkspacePage() {
                   }
                 : prev,
             );
-            setStreamingText("");
-            setStreamingSources([]);
           },
           onError: (msg) => {
+            if (streamId !== activeStreamIdRef.current) return;
+            hadError = true;
             toast(msg, "error");
           },
         },
         controller.signal,
         regenerate,
       );
+      if (hadError && !doneReceived && streamId === activeStreamIdRef.current) {
+        if (regenerate) {
+          setConv((prev) => (prev && prev.id === targetConvId ? { ...prev, messages: snapshotMessages } : prev));
+        } else if (!userSaved && tempUserMsg) {
+          setConv((prev) =>
+            prev && prev.id === targetConvId
+              ? { ...prev, messages: prev.messages.filter((m) => m.id !== tempUserMsg.id) }
+              : prev,
+          );
+          setInput((curr) => curr || text);
+        }
+      }
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        toast((err as Error).message || "Streaming failed", "error");
+      if (streamId === activeStreamIdRef.current) {
+        if (regenerate && !doneReceived) {
+          setConv((prev) => (prev && prev.id === targetConvId ? { ...prev, messages: snapshotMessages } : prev));
+        } else if (!regenerate && !userSaved && tempUserMsg) {
+          setConv((prev) =>
+            prev && prev.id === targetConvId
+              ? { ...prev, messages: prev.messages.filter((m) => m.id !== tempUserMsg.id) }
+              : prev,
+          );
+          setInput((curr) => curr || text);
+        }
+        if ((err as Error).name !== "AbortError") {
+          toast((err as Error).message || "Streaming failed", "error");
+        }
       }
     } finally {
-      setStreaming(false);
-      abortRef.current = null;
+      if (streamId === activeStreamIdRef.current) {
+        setStreaming(false);
+        setStreamingText("");
+        setStreamingSources([]);
+        streamingRef.current = false;
+        abortRef.current = null;
+      }
     }
   };
 
-  const handleShareConversation = async () => {
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shareLinkDialog, setShareLinkDialog] = useState<string | null>(null);
+  const [renameOpen, setRenameOpen] = useState(false);
+
+  const handleShareConversation = () => {
     if (!conv) return;
-    const password = window.prompt("Optional share password (leave empty for none)") || undefined;
+    setShareOpen(true);
+  };
+
+  const createConversationShare = async (password: string) => {
+    if (!conv) return;
+    const trimmedPw = password.trim();
+    if (trimmedPw.length > 0 && trimmedPw.length < 8) {
+      toast("Share password must be at least 8 characters.", "error");
+      return;
+    }
     try {
       const res = await createShareLink({
         resource_type: "conversation",
         resource_id: conv.id,
-        password: password || null,
+        password: trimmedPw || null,
       });
-      const url = `${window.location.origin}/share/${String(res.share.token || "")}`;
+      const token = String(res.share.token || "").trim();
+      if (!token) {
+        toast("Share link could not be generated.", "error");
+        return;
+      }
+      const url = `${window.location.origin}/share/${encodeURIComponent(token)}`;
+      setShareOpen(false);
       try {
         await navigator.clipboard.writeText(url);
         toast("Share link copied", "success");
       } catch {
-        window.prompt("Copy share link", url);
+        setShareLinkDialog(url);
       }
     } catch (err) {
       toast((err as Error).message, "error");
@@ -292,23 +406,35 @@ export default function ChatWorkspacePage() {
   };
 
   const handleTogglePin = async () => {
-    if (!conv) return;
+    if (!conv || mutating) return;
+    setMutating(true);
     try {
       const res = await updateConversation(conv.id, { is_pinned: !conv.is_pinned });
-      setConv(res.conversation);
+      setConv((prev) => (prev && prev.id === conv.id ? res.conversation : prev));
       toast(res.conversation.is_pinned ? "Chat pinned" : "Chat unpinned", "info");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setMutating(false);
     }
   };
 
-  const handleRenameConversation = async () => {
+  const handleRenameConversation = () => {
     if (!conv) return;
-    const title = window.prompt("Rename conversation", conv.title);
-    if (!title || !title.trim() || title.trim() === conv.title) return;
+    setRenameOpen(true);
+  };
+
+  const renameConversationTo = async (title: string) => {
+    if (!conv) return;
+    const trimmed = title.trim();
+    if (!trimmed || trimmed === conv.title) {
+      setRenameOpen(false);
+      return;
+    }
     try {
-      const res = await updateConversation(conv.id, { title: title.trim() });
-      setConv(res.conversation);
+      const res = await updateConversation(conv.id, { title: trimmed });
+      setConv((prev) => (prev && prev.id === conv.id ? res.conversation : prev));
+      setRenameOpen(false);
       toast("Conversation renamed", "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -316,38 +442,47 @@ export default function ChatWorkspacePage() {
   };
 
   const handleArchiveConversation = async () => {
-    if (!conv) return;
+    if (!conv || mutating) return;
+    setMutating(true);
     try {
       await updateConversation(conv.id, { is_archived: true });
       toast("Conversation archived", "info");
       router.push("/history");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setMutating(false);
     }
   };
 
   const handleDeleteConversation = async () => {
-    if (!conv || !window.confirm("Delete this conversation permanently?")) return;
+    if (!conv || mutating || !window.confirm("Delete this conversation permanently?")) return;
+    setMutating(true);
     try {
       await deleteConversation(conv.id);
       toast("Conversation deleted", "info");
       router.push("/history");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setMutating(false);
     }
   };
 
   const handleUpdateScopeDocs = async (nextIds: string[]) => {
-    if (!conv) return;
+    if (!conv || mutating) return;
+    setMutating(true);
     try {
       const res = await updateConversation(conv.id, { scope_mode: "selected", document_ids: nextIds });
-      setConv(res.conversation);
+      setConv((prev) => (prev && prev.id === conv.id ? res.conversation : prev));
       if (nextIds.length > 0 && (!activeDocId || !nextIds.includes(activeDocId))) {
         setActiveDocId(nextIds[0]);
         setActivePage(1);
       }
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setMutating(false);
     }
   };
 
@@ -367,13 +502,14 @@ export default function ChatWorkspacePage() {
   };
 
   const handleFeedback = async (msgId: string, val: 1 | -1) => {
+    const targetConvId = conv?.id;
     try {
-      await apiFetch(`/api/v1/messages/${msgId}/feedback`, {
+      await apiFetch(`/api/v1/messages/${encodeURIComponent(msgId)}/feedback`, {
         method: "PATCH",
         body: JSON.stringify({ feedback: val }),
       });
       setConv((prev) =>
-        prev
+        prev && prev.id === targetConvId
           ? {
               ...prev,
               messages: prev.messages.map((m) => (m.id === msgId ? { ...m, feedback: val } : m)),
@@ -381,8 +517,8 @@ export default function ChatWorkspacePage() {
           : prev,
       );
       toast("Thanks for the feedback!", "info");
-    } catch {
-      // ignore
+    } catch (err) {
+      toast((err as Error).message || "Could not save feedback", "error");
     }
   };
 
@@ -442,11 +578,13 @@ export default function ChatWorkspacePage() {
           </button>
           <button
             onClick={handleTogglePin}
+            disabled={mutating}
             className={cn(
-              "flex h-8.5 w-8.5 items-center justify-center rounded-full transition",
+              "flex h-8.5 w-8.5 items-center justify-center rounded-full transition disabled:opacity-50",
               conv.is_pinned ? "bg-[var(--warning-soft)] text-[var(--warning)]" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)]",
             )}
             title={conv.is_pinned ? "Unpin" : "Pin conversation"}
+            aria-label={conv.is_pinned ? "Unpin conversation" : "Pin conversation"}
           >
             <Pin className="h-3.5 w-3.5" />
           </button>
@@ -454,6 +592,7 @@ export default function ChatWorkspacePage() {
             onClick={() => void handleShareConversation()}
             className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             title="Share chat"
+            aria-label="Share chat"
           >
             <Share2 className="h-3.5 w-3.5" />
           </button>
@@ -461,6 +600,7 @@ export default function ChatWorkspacePage() {
             onClick={() => setExportOpen(true)}
             className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             title="Export chat"
+            aria-label="Export chat"
           >
             <Download className="h-3.5 w-3.5" />
           </button>
@@ -468,20 +608,25 @@ export default function ChatWorkspacePage() {
             onClick={() => void handleRenameConversation()}
             className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
             title="Rename chat"
+            aria-label="Rename chat"
           >
             <Pencil className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={() => void handleArchiveConversation()}
-            className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            disabled={mutating}
+            className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
             title="Archive chat"
+            aria-label="Archive chat"
           >
             <Archive className="h-3.5 w-3.5" />
           </button>
           <button
             onClick={() => void handleDeleteConversation()}
-            className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--danger)]"
+            disabled={mutating}
+            className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)] hover:text-[var(--danger)] disabled:opacity-50"
             title="Delete chat"
+            aria-label="Delete chat"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -579,7 +724,11 @@ export default function ChatWorkspacePage() {
           </div>
 
           {/* Scrollable Messages */}
-          <div className="flex-1 overflow-y-auto px-4 py-5 space-y-5 pb-40 lg:pb-6">
+          <div
+            ref={messagesScrollRef}
+            onScroll={handleMessagesScroll}
+            className="flex-1 overflow-y-auto px-4 py-5 space-y-5 pb-[calc(10rem+env(safe-area-inset-bottom))] lg:pb-6"
+          >
             {conv.messages.length === 0 && !streaming && (
               <div className="mx-auto max-w-md pt-6 text-center space-y-4">
                 <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--accent-soft)] text-[var(--accent)]">
@@ -630,9 +779,9 @@ export default function ChatWorkspacePage() {
                       {/* Sources Chips */}
                       {msg.citations && msg.citations.length > 0 && (
                         <div className="mt-3.5 flex flex-wrap gap-1.5 border-t border-[var(--separator)] pt-3">
-                          {msg.citations.map((cit) => (
+                          {msg.citations.map((cit, idx) => (
                             <button
-                              key={`${msg.id}-c-${cit.citation_num}`}
+                              key={`${msg.id}-c-${cit.citation_num}-${idx}`}
                               onClick={() => handleCitationClick(cit)}
                               className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-secondary)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] border border-[var(--separator)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition"
                             >
@@ -719,7 +868,7 @@ export default function ChatWorkspacePage() {
                       )}
                       {msg.latency_ms != null && (
                         <span className="ml-auto tabular-nums text-[11px]">
-                          {msg.model_name === "local-hybrid-rag" ? "Local" : msg.model_name} · {msg.latency_ms}ms
+                          {formatModelLabel(msg.model_name)} · {msg.latency_ms}ms
                         </span>
                       )}
                     </div>
@@ -764,7 +913,7 @@ export default function ChatWorkspacePage() {
           </div>
 
           {/* Floating Frosted iOS Composer */}
-          <div className="fixed bottom-[64px] left-0 right-0 z-20 px-3 pb-2 lg:static lg:px-4 lg:pb-4 lg:pt-2">
+          <div className="fixed bottom-[calc(64px+env(safe-area-inset-bottom))] left-0 right-0 z-20 px-3 pb-2 lg:static lg:px-4 lg:pb-4 lg:pt-2">
             {/* Mode Chips */}
             <div className="mb-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
               {MODES.map((m) => (
@@ -930,6 +1079,50 @@ export default function ChatWorkspacePage() {
           ))}
         </div>
       </ModalSheet>
+
+      <PromptDialog
+        open={shareOpen}
+        onClose={() => setShareOpen(false)}
+        title="Share conversation"
+        description="Optionally protect the link with a password (min 8 characters if set)."
+        inputType="password"
+        placeholder="Optional share password (8+ chars)"
+        confirmLabel="Create link"
+        onSubmit={(value) => createConversationShare(value)}
+      />
+      <PromptDialog
+        open={!!shareLinkDialog}
+        onClose={() => setShareLinkDialog(null)}
+        title="Share link"
+        description="Clipboard access is unavailable. Copy this link manually."
+        readOnly
+        defaultValue={shareLinkDialog || ""}
+        confirmLabel="Done"
+        onSubmit={() => setShareLinkDialog(null)}
+      />
+      <PromptDialog
+        open={renameOpen}
+        onClose={() => setRenameOpen(false)}
+        title="Rename conversation"
+        defaultValue={conv?.title || ""}
+        required
+        confirmLabel="Save"
+        onSubmit={(value) => renameConversationTo(value)}
+      />
     </div>
+  );
+}
+
+export default function ChatWorkspacePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex h-full items-center justify-center">
+          <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+        </div>
+      }
+    >
+      <ChatWorkspaceInner />
+    </Suspense>
   );
 }

@@ -6,8 +6,9 @@ import { useRouter } from "next/navigation";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { AuthShell } from "@/components/auth/AuthShell";
+import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import { apiFetch } from "@/lib/api";
-import { acceptWorkspaceInvite, firebaseLogin, normalizeUser } from "@/lib/backend";
+import { firebaseLogin, normalizeUser } from "@/lib/backend";
 import type { User } from "@/lib/types";
 
 function GoogleLogo() {
@@ -35,11 +36,27 @@ export default function SignupPage() {
   const [inviteToken, setInviteToken] = useState("");
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
 
   useEffect(() => {
     setInviteToken(new URLSearchParams(window.location.search).get("invite") || "");
     import("@/lib/firebase").then((mod) => setFirebaseConfigured(mod.isFirebaseConfigured())).catch(() => {});
   }, []);
+
+  const finishFirebaseAuth = async (signedIn: User) => {
+    const token =
+      inviteToken ||
+      (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") : null) ||
+      "";
+    setUser(signedIn);
+    const refreshed = await refreshUser();
+    toast("Signed in with Google", "success");
+    if (refreshed?.force_password_reset) {
+      router.replace("/settings");
+      return;
+    }
+    router.replace(token ? "/workspaces" : "/dashboard");
+  };
 
   const handleFirebaseGoogle = async () => {
     if (firebaseBusy) return;
@@ -52,20 +69,14 @@ export default function SignupPage() {
         inviteToken ||
         (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") : null) ||
         "";
-      const signedIn = await firebaseLogin(idToken, token || null);
-      setUser(signedIn);
-      await refreshUser();
-      if (token) {
-        try {
-          await acceptWorkspaceInvite(token);
-        } catch {
-          // new accounts already accepted the invite server-side
-        }
+      const result = await firebaseLogin(idToken, token || null);
+      if (result.mfa_required) {
+        setMfaChallengeToken(result.mfa_token);
+        return;
       }
-      toast("Signed in with Firebase", "success");
-      router.replace(token ? "/workspaces" : "/dashboard");
+      await finishFirebaseAuth(result.user);
     } catch (err) {
-      setError((err as Error).message || "Firebase sign-in failed.");
+      setError((err as Error).message || "Google sign-in failed.");
     } finally {
       setFirebaseBusy(false);
     }
@@ -102,10 +113,16 @@ export default function SignupPage() {
           ...(token ? { invite_token: token } : {}),
         }),
       });
-      setUser(normalizeUser(res.user as unknown as Record<string, unknown>));
+      const signedIn = normalizeUser(res.user as unknown as Record<string, unknown>);
+      setUser(signedIn);
       await refreshUser();
-      toast("Account created!", "success");
-      router.replace(token ? "/workspaces" : "/dashboard");
+      if (signedIn.email_verified === false) {
+        toast("Account created! Check your email to verify your address.", "info");
+        router.replace("/settings");
+      } else {
+        toast("Account created!", "success");
+        router.replace(token ? "/workspaces" : "/dashboard");
+      }
     } catch (err) {
       setError((err as Error).message || "Registration failed.");
     } finally {
@@ -115,6 +132,18 @@ export default function SignupPage() {
 
   return (
     <AuthShell subtitle="Create your account">
+      {mfaChallengeToken ? (
+        <MfaChallengeForm
+          mfaToken={mfaChallengeToken}
+          onSuccess={finishFirebaseAuth}
+          onCancel={() => {
+            setMfaChallengeToken(null);
+            setError(null);
+          }}
+          cancelLabel="Back to sign up"
+        />
+      ) : (
+      <>
       {firebaseConfigured && (
         <>
           <button
@@ -124,7 +153,7 @@ export default function SignupPage() {
             className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-3 text-[14px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]/80 active:scale-[0.985] disabled:opacity-60"
           >
             <GoogleLogo />
-            <span>{firebaseBusy ? "Signing in…" : "Continue with Google (Firebase)"}</span>
+            <span>{firebaseBusy ? "Signing in…" : "Continue with Google"}</span>
           </button>
           <div className="my-5 flex items-center gap-3 text-[11px] font-medium uppercase tracking-[0.1em] text-[var(--text-tertiary)]">
             <span className="h-px flex-1 bg-[var(--separator)]" />
@@ -234,6 +263,8 @@ export default function SignupPage() {
           Sign in
         </Link>
       </p>
+      </>
+      )}
     </AuthShell>
   );
 }

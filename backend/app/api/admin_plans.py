@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import require_admin
@@ -13,7 +14,7 @@ from app.core.db import get_db
 from app.models import Announcement, FeatureFlag, Plan, User, utcnow
 from app.serializers import iso
 from app.services.audit import record_audit
-from app.services.limits import ensure_default_plans
+from app.services.limits import DEFAULT_PLANS, ensure_default_plans
 
 router = APIRouter(prefix="/admin", tags=["admin-plans"])
 
@@ -60,6 +61,14 @@ class FeatureFlagUpdate(BaseModel):
     allowed_roles: list[str] | None = Field(default=None, max_length=10)
 
 
+def _naive_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
 class AnnouncementCreate(BaseModel):
     title: str = Field(min_length=2, max_length=200)
     body: str = Field(min_length=2, max_length=8000)
@@ -68,6 +77,11 @@ class AnnouncementCreate(BaseModel):
     ends_at: datetime | None = None
     target_role: str | None = Field(default=None, max_length=24)
     is_active: bool = True
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def _normalize_times(cls, value: datetime | None) -> datetime | None:
+        return _naive_utc(value)
 
 
 class AnnouncementUpdate(BaseModel):
@@ -78,6 +92,11 @@ class AnnouncementUpdate(BaseModel):
     ends_at: datetime | None = None
     target_role: str | None = Field(default=None, max_length=24)
     is_active: bool | None = None
+
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def _normalize_times(cls, value: datetime | None) -> datetime | None:
+        return _naive_utc(value)
 
 
 def _plan_out(plan: Plan) -> dict[str, Any]:
@@ -152,9 +171,17 @@ def create_plan(
     now = utcnow()
     plan = Plan(**payload.model_dump(), created_at=now, updated_at=now)
     db.add(plan)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A plan with this slug already exists.")
     record_audit(db, actor=actor, action="plan.create", target_type="plan", target_id=plan.id, after={"slug": plan.slug, "name": plan.name}, request=request)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A plan with this slug already exists.")
     db.refresh(plan)
     return {"plan": _plan_out(plan)}
 
@@ -171,15 +198,33 @@ def update_plan(
     if plan is None:
         raise HTTPException(status_code=404, detail="Plan not found.")
     before = _plan_out(plan)
+    old_quota = int(plan.storage_quota_bytes)
     fields = payload.model_fields_set
     for field in ("name", "storage_quota_bytes", "max_file_mb", "max_pages", "daily_chat_limit", "daily_quiz_limit", "features_json", "is_active", "sort_order"):
         if field in fields and getattr(payload, field) is not None:
             setattr(plan, field, getattr(payload, field))
     plan.updated_at = utcnow()
-    record_audit(db, actor=actor, action="plan.update", target_type="plan", target_id=plan.id, before=before, after=_plan_out(plan), request=request)
+    propagated_users = 0
+    if int(plan.storage_quota_bytes) != old_quota:
+        res = db.execute(
+            update(User)
+            .where(User.plan_tier == plan.slug, User.storage_quota_custom.is_(False))
+            .values(storage_quota_b=int(plan.storage_quota_bytes))
+        )
+        propagated_users = int(res.rowcount or 0)
+    record_audit(
+        db,
+        actor=actor,
+        action="plan.update",
+        target_type="plan",
+        target_id=plan.id,
+        before=before,
+        after={**_plan_out(plan), "propagated_users": propagated_users},
+        request=request,
+    )
     db.commit()
     db.refresh(plan)
-    return {"plan": _plan_out(plan)}
+    return {"plan": _plan_out(plan), "propagated_users": propagated_users}
 
 
 @router.delete("/plans/{plan_id}")
@@ -192,6 +237,16 @@ def delete_plan(
     plan = db.get(Plan, plan_id)
     if plan is None:
         raise HTTPException(status_code=404, detail="Plan not found.")
+    if plan.slug in DEFAULT_PLANS:
+        raise HTTPException(
+            status_code=409,
+            detail="Built-in plans cannot be deleted; edit or deactivate them instead.",
+        )
+    if db.scalar(select(User.id).where(User.plan_tier == plan.slug, User.status != "deleted").limit(1)):
+        raise HTTPException(
+            status_code=409,
+            detail="Reassign users on this plan before deleting it.",
+        )
     record_audit(db, actor=actor, action="plan.delete", target_type="plan", target_id=plan.id, before={"slug": plan.slug, "name": plan.name}, request=request)
     db.delete(plan)
     db.commit()
@@ -230,9 +285,17 @@ def create_feature_flag(
         updated_at=utcnow(),
     )
     db.add(flag)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A feature flag with this key already exists.")
     record_audit(db, actor=actor, action="feature_flag.create", target_type="feature_flag", target_id=flag.key, after=_flag_out(flag), request=request)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A feature flag with this key already exists.")
     db.refresh(flag)
     return {"flag": _flag_out(flag)}
 
@@ -296,6 +359,8 @@ def create_announcement(
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
+    if payload.starts_at is not None and payload.ends_at is not None and payload.ends_at < payload.starts_at:
+        raise HTTPException(status_code=422, detail="ends_at must be on or after starts_at.")
     announcement = Announcement(
         **payload.model_dump(),
         created_by=actor.id,
@@ -329,6 +394,13 @@ def update_announcement(
                 setattr(announcement, field, value)
             elif value is not None:
                 setattr(announcement, field, value)
+    if (
+        announcement.starts_at is not None
+        and announcement.ends_at is not None
+        and announcement.ends_at < announcement.starts_at
+    ):
+        db.rollback()
+        raise HTTPException(status_code=422, detail="ends_at must be on or after starts_at.")
     record_audit(db, actor=actor, action="announcement.update", target_type="announcement", target_id=announcement.id, before=before, after=_announcement_out(announcement), request=request)
     db.commit()
     db.refresh(announcement)

@@ -29,30 +29,6 @@ const APPLE_PLATFORM = /Mac|iPhone|iPad/;
 
 type Phase = "idle" | "pending" | "done";
 
-export interface UndoButtonProps
-  extends Omit<ComponentProps<"span">, "children"> {
-  /** What the button does, e.g. "Archive". */
-  label?: string;
-  /** The same action in the past tense, e.g. "Archived". */
-  doneLabel?: string;
-  icon?: LucideIcon;
-  /** How long the action can be undone, in ms. */
-  duration?: number;
-  /** Hold the countdown while the pointer rests on the button. */
-  pauseOnHover?: boolean;
-  /**
-   * After the action commits, go back to the start after this many ms.
-   * Pass `null` to stay on the done state.
-   */
-  resetAfter?: number | null;
-  /** Called when the button is pressed and the undo window opens. */
-  onAction?: () => void;
-  /** Called when the window closes without an undo: do the real work here. */
-  onCommit?: () => void;
-  onUndo?: () => void;
-  className?: string;
-}
-
 // A pill outline that starts at the top centre and runs clockwise, so the
 // countdown drains back toward where it began.
 function pillPath(width: number, height: number) {
@@ -75,8 +51,101 @@ const isEditable = (target: EventTarget | null) =>
   (target.isContentEditable ||
     ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 
+// Single LIFO Mod+Z coordinator so only the most recently triggered pending
+// UndoButton responds to Cmd+Z / Ctrl+Z.
+interface PendingUndoEntry {
+  id: symbol;
+  undo: () => void;
+}
+const pendingUndoStack: PendingUndoEntry[] = [];
+let globalUndoAttached = false;
+let pendingUnloadCount = 0;
+
+function onGlobalUndoKeyDown(event: KeyboardEvent) {
+  const mod = event.metaKey || event.ctrlKey;
+  if (
+    !mod ||
+    event.shiftKey ||
+    event.key.toLowerCase() !== "z" ||
+    isEditable(event.target)
+  ) {
+    return;
+  }
+  const top = pendingUndoStack[pendingUndoStack.length - 1];
+  if (!top) {
+    return;
+  }
+  event.preventDefault();
+  top.undo();
+}
+
+function onGlobalBeforeUnload(event: BeforeUnloadEvent) {
+  if (pendingUnloadCount > 0) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+}
+
+function registerPendingUndo(entry: PendingUndoEntry) {
+  pendingUndoStack.push(entry);
+  if (!globalUndoAttached && typeof window !== "undefined") {
+    globalUndoAttached = true;
+    window.addEventListener("keydown", onGlobalUndoKeyDown);
+  }
+  if (typeof window !== "undefined") {
+    if (pendingUnloadCount === 0) {
+      window.addEventListener("beforeunload", onGlobalBeforeUnload);
+    }
+    pendingUnloadCount += 1;
+  }
+}
+
+function unregisterPendingUndo(id: symbol) {
+  const idx = pendingUndoStack.findIndex((entry) => entry.id === id);
+  if (idx !== -1) {
+    pendingUndoStack.splice(idx, 1);
+  }
+  if (pendingUndoStack.length === 0 && globalUndoAttached && typeof window !== "undefined") {
+    globalUndoAttached = false;
+    window.removeEventListener("keydown", onGlobalUndoKeyDown);
+  }
+  if (typeof window !== "undefined" && pendingUnloadCount > 0) {
+    pendingUnloadCount -= 1;
+    if (pendingUnloadCount === 0) {
+      window.removeEventListener("beforeunload", onGlobalBeforeUnload);
+    }
+  }
+}
+
+export interface UndoButtonProps
+  extends Omit<ComponentProps<"span">, "children"> {
+  /** What the button does, e.g. "Archive". */
+  label?: string;
+  /** Shown while the undo window is open (before commit). Defaults to `${label} pending`. */
+  pendingLabel?: string;
+  /** The same action in the past tense, e.g. "Archived". Shown only after commit. */
+  doneLabel?: string;
+  icon?: LucideIcon;
+  /** How long the action can be undone, in ms. */
+  duration?: number;
+  /** Hold the countdown while the pointer rests on the button. */
+  pauseOnHover?: boolean;
+  /**
+   * After the action commits, go back to the start after this many ms.
+   * Pass `null` to stay on the done state.
+   */
+  resetAfter?: number | null;
+  /** Called when the button is pressed and the undo window opens. */
+  onAction?: () => void;
+  /** Called when the window closes without an undo: do the real work here. */
+  onCommit?: () => void;
+  onUndo?: () => void;
+  className?: string;
+}
+
 export default function UndoButton({
   label = "Archive",
+  pendingLabel,
   doneLabel = "Archived",
   icon: Icon = Archive,
   duration = 5000,
@@ -100,9 +169,14 @@ export default function UndoButton({
   const hoveredRef = useRef(false);
   const elapsedRef = useRef(0);
   const remainingRef = useRef(1);
+  const phaseRef = useRef<Phase>("idle");
+  const committedRef = useRef(false);
+  const undoneRef = useRef(false);
+  phaseRef.current = phase;
 
   const callbacks = useRef({ onAction, onCommit, onUndo });
   callbacks.current = { onAction, onCommit, onUndo };
+  const activePendingLabel = pendingLabel ?? `${label} pending`;
 
   useEffect(() => {
     setIsMac(APPLE_PLATFORM.test(navigator.platform));
@@ -152,18 +226,32 @@ export default function UndoButton({
   }, [paint]);
 
   const undo = useCallback(() => {
+    undoneRef.current = true;
     setPhase("idle");
     callbacks.current.onUndo?.();
+  }, []);
+
+  const commitOnce = useCallback(() => {
+    if (committedRef.current || undoneRef.current) {
+      return;
+    }
+    committedRef.current = true;
+    callbacks.current.onCommit?.();
   }, []);
 
   useEffect(() => {
     if (phase !== "pending") {
       return;
     }
+    committedRef.current = false;
+    undoneRef.current = false;
     elapsedRef.current = 0;
     remainingRef.current = 1;
     paint();
     setSeconds(Math.ceil(duration / 1000));
+
+    const entryId = Symbol("undo-entry");
+    registerPendingUndo({ id: entryId, undo });
 
     let frame = 0;
     let last = performance.now();
@@ -179,33 +267,30 @@ export default function UndoButton({
       paint();
       setSeconds(Math.ceil(left / 1000));
       if (left === 0) {
+        commitOnce();
         setPhase("done");
-        callbacks.current.onCommit?.();
         return;
       }
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
 
-    const onKeyDown = (event: KeyboardEvent) => {
-      const mod = event.metaKey || event.ctrlKey;
-      if (
-        mod &&
-        !event.shiftKey &&
-        event.key.toLowerCase() === "z" &&
-        !isEditable(event.target)
-      ) {
-        event.preventDefault();
-        undo();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-
     return () => {
       cancelAnimationFrame(frame);
-      window.removeEventListener("keydown", onKeyDown);
+      unregisterPendingUndo(entryId);
     };
-  }, [phase, duration, pauseOnHover, paint, undo]);
+  }, [phase, duration, pauseOnHover, paint, undo, commitOnce]);
+
+  // Flush any pending destructive action on unmount so navigation does not
+  // silently drop it after the user clicked.
+  useEffect(() => {
+    return () => {
+      if (phaseRef.current === "pending" && !committedRef.current && !undoneRef.current) {
+        committedRef.current = true;
+        callbacks.current.onCommit?.();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (phase !== "done" || resetAfter === null) {
@@ -217,6 +302,8 @@ export default function UndoButton({
 
   const handleClick = () => {
     if (phase === "idle") {
+      committedRef.current = false;
+      undoneRef.current = false;
       setPhase("pending");
       callbacks.current.onAction?.();
     } else if (phase === "pending") {
@@ -236,7 +323,7 @@ export default function UndoButton({
 
   const ariaLabel = {
     idle: label,
-    pending: `${doneLabel}. Undo, ${seconds} second${seconds === 1 ? "" : "s"} left`,
+    pending: `${activePendingLabel}. Undo, ${seconds} second${seconds === 1 ? "" : "s"} left`,
     done: doneLabel,
   }[phase];
 
@@ -282,7 +369,7 @@ export default function UndoButton({
               {phase === "pending" && (
                 <>
                   <span className="text-zinc-500 dark:text-zinc-400">
-                    {doneLabel}
+                    {activePendingLabel}
                   </span>
                   <span
                     aria-hidden
@@ -324,7 +411,7 @@ export default function UndoButton({
       </svg>
       <span aria-live="polite" className="sr-only">
         {phase === "pending" &&
-          `${doneLabel}. Press the button or ${isMac ? "Command" : "Control"} Z to undo.`}
+          `${activePendingLabel}. Press the button or ${isMac ? "Command" : "Control"} Z to undo.`}
         {phase === "done" && doneLabel}
       </span>
     </span>

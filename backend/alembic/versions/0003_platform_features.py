@@ -8,7 +8,7 @@ Create Date: 2026-12-24
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 revision = "0003_platform_features"
 down_revision = "0002_admin_core"
@@ -32,52 +32,77 @@ def upgrade() -> None:
     op.create_index("ix_workspaces_slug", "workspaces", ["slug"], unique=True)
 
     # Existing-table extensions (batch mode keeps SQLite compatible with FK columns)
-    with op.batch_alter_table("collections") as batch:
-        batch.add_column(sa.Column("parent_id", sa.String(36), nullable=True))
-        batch.add_column(sa.Column("is_smart", sa.Boolean(), nullable=False, server_default=sa.text("false")))
-        batch.add_column(sa.Column("smart_rules_json", sa.JSON(), nullable=True))
-        batch.add_column(sa.Column("workspace_id", sa.String(36), nullable=True))
-        batch.create_foreign_key(
-            "fk_collections_parent_id", "collections", ["parent_id"], ["id"], ondelete="SET NULL"
-        )
-        batch.create_foreign_key(
-            "fk_collections_workspace_id", "workspaces", ["workspace_id"], ["id"], ondelete="SET NULL"
-        )
+    offline_sqlite = context.is_offline_mode() and op.get_bind().dialect.name == "sqlite"
+    if offline_sqlite:
+        op.add_column("collections", sa.Column("parent_id", sa.String(36), nullable=True))
+        op.add_column("collections", sa.Column("is_smart", sa.Boolean(), nullable=False, server_default=sa.text("false")))
+        op.add_column("collections", sa.Column("smart_rules_json", sa.JSON(), nullable=True))
+        op.add_column("collections", sa.Column("workspace_id", sa.String(36), nullable=True))
+    else:
+        with op.batch_alter_table("collections") as batch:
+            batch.add_column(sa.Column("parent_id", sa.String(36), nullable=True))
+            batch.add_column(sa.Column("is_smart", sa.Boolean(), nullable=False, server_default=sa.text("false")))
+            batch.add_column(sa.Column("smart_rules_json", sa.JSON(), nullable=True))
+            batch.add_column(sa.Column("workspace_id", sa.String(36), nullable=True))
+            batch.create_foreign_key(
+                "fk_collections_parent_id", "collections", ["parent_id"], ["id"], ondelete="SET NULL"
+            )
+            batch.create_foreign_key(
+                "fk_collections_workspace_id", "workspaces", ["workspace_id"], ["id"], ondelete="SET NULL"
+            )
     op.create_index("ix_collections_parent_id", "collections", ["parent_id"])
     op.create_index("ix_collections_workspace_id", "collections", ["workspace_id"])
 
-    with op.batch_alter_table("documents") as batch:
-        batch.add_column(sa.Column("version", sa.Integer(), nullable=False, server_default="1"))
-        batch.add_column(sa.Column("parent_document_id", sa.String(36), nullable=True))
-        batch.add_column(sa.Column("is_latest", sa.Boolean(), nullable=False, server_default=sa.text("true")))
-        batch.add_column(sa.Column("summary_text", sa.Text(), nullable=True))
-        batch.add_column(sa.Column("insights_json", sa.JSON(), nullable=True))
-        batch.add_column(sa.Column("starter_questions", sa.JSON(), nullable=True))
-        batch.add_column(sa.Column("workspace_id", sa.String(36), nullable=True))
-        batch.create_foreign_key(
-            "fk_documents_parent_document_id", "documents", ["parent_document_id"], ["id"], ondelete="SET NULL"
-        )
-        batch.create_foreign_key(
-            "fk_documents_workspace_id", "workspaces", ["workspace_id"], ["id"], ondelete="SET NULL"
-        )
+    if offline_sqlite:
+        op.add_column("documents", sa.Column("version", sa.Integer(), nullable=False, server_default="1"))
+        op.add_column("documents", sa.Column("parent_document_id", sa.String(36), nullable=True))
+        op.add_column("documents", sa.Column("is_latest", sa.Boolean(), nullable=False, server_default=sa.text("true")))
+        op.add_column("documents", sa.Column("summary_text", sa.Text(), nullable=True))
+        op.add_column("documents", sa.Column("insights_json", sa.JSON(), nullable=True))
+        op.add_column("documents", sa.Column("starter_questions", sa.JSON(), nullable=True))
+        op.add_column("documents", sa.Column("workspace_id", sa.String(36), nullable=True))
+    else:
+        with op.batch_alter_table("documents") as batch:
+            batch.add_column(sa.Column("version", sa.Integer(), nullable=False, server_default="1"))
+            batch.add_column(sa.Column("parent_document_id", sa.String(36), nullable=True))
+            batch.add_column(sa.Column("is_latest", sa.Boolean(), nullable=False, server_default=sa.text("true")))
+            batch.add_column(sa.Column("summary_text", sa.Text(), nullable=True))
+            batch.add_column(sa.Column("insights_json", sa.JSON(), nullable=True))
+            batch.add_column(sa.Column("starter_questions", sa.JSON(), nullable=True))
+            batch.add_column(sa.Column("workspace_id", sa.String(36), nullable=True))
+            batch.create_foreign_key(
+                "fk_documents_parent_document_id", "documents", ["parent_document_id"], ["id"], ondelete="SET NULL"
+            )
+            batch.create_foreign_key(
+                "fk_documents_workspace_id", "workspaces", ["workspace_id"], ["id"], ondelete="SET NULL"
+            )
     op.create_index("ix_documents_parent_document_id", "documents", ["parent_document_id"])
     op.create_index("ix_documents_workspace_id", "documents", ["workspace_id"])
 
-    with op.batch_alter_table("conversations") as batch:
-        batch.add_column(sa.Column("workspace_id", sa.String(36), nullable=True))
-        batch.create_foreign_key(
-            "fk_conversations_workspace_id", "workspaces", ["workspace_id"], ["id"], ondelete="SET NULL"
-        )
+    if offline_sqlite:
+        op.add_column("conversations", sa.Column("workspace_id", sa.String(36), nullable=True))
+    else:
+        with op.batch_alter_table("conversations") as batch:
+            batch.add_column(sa.Column("workspace_id", sa.String(36), nullable=True))
+            batch.create_foreign_key(
+                "fk_conversations_workspace_id", "workspaces", ["workspace_id"], ["id"], ondelete="SET NULL"
+            )
     op.create_index("ix_conversations_workspace_id", "conversations", ["workspace_id"])
 
-    with op.batch_alter_table("messages") as batch:
-        batch.add_column(sa.Column("grounding_json", sa.JSON(), nullable=True))
-    with op.batch_alter_table("message_citations") as batch:
-        batch.add_column(sa.Column("bbox_json", sa.JSON(), nullable=True))
-    with op.batch_alter_table("saved_notes") as batch:
-        batch.add_column(sa.Column("folder", sa.String(120), nullable=True))
-    with op.batch_alter_table("quiz_attempts") as batch:
-        batch.add_column(sa.Column("deadline_at", sa.DateTime(), nullable=True))
+    if offline_sqlite:
+        op.add_column("messages", sa.Column("grounding_json", sa.JSON(), nullable=True))
+        op.add_column("message_citations", sa.Column("bbox_json", sa.JSON(), nullable=True))
+        op.add_column("saved_notes", sa.Column("folder", sa.String(120), nullable=True))
+        op.add_column("quiz_attempts", sa.Column("deadline_at", sa.DateTime(), nullable=True))
+    else:
+        with op.batch_alter_table("messages") as batch:
+            batch.add_column(sa.Column("grounding_json", sa.JSON(), nullable=True))
+        with op.batch_alter_table("message_citations") as batch:
+            batch.add_column(sa.Column("bbox_json", sa.JSON(), nullable=True))
+        with op.batch_alter_table("saved_notes") as batch:
+            batch.add_column(sa.Column("folder", sa.String(120), nullable=True))
+        with op.batch_alter_table("quiz_attempts") as batch:
+            batch.add_column(sa.Column("deadline_at", sa.DateTime(), nullable=True))
 
     op.create_table(
         "system_settings",
@@ -320,22 +345,34 @@ def downgrade() -> None:
     op.drop_index("ix_collections_parent_id", table_name="collections")
     op.drop_index("ix_collections_workspace_id", table_name="collections")
 
-    with op.batch_alter_table("conversations") as batch:
-        batch.drop_column("workspace_id")
-    with op.batch_alter_table("documents") as batch:
+    offline_sqlite = context.is_offline_mode() and op.get_bind().dialect.name == "sqlite"
+    if offline_sqlite:
+        op.drop_column("conversations", "workspace_id")
         for col in ("workspace_id", "starter_questions", "insights_json", "summary_text", "is_latest", "parent_document_id", "version"):
-            batch.drop_column(col)
-    with op.batch_alter_table("collections") as batch:
+            op.drop_column("documents", col)
         for col in ("workspace_id", "smart_rules_json", "is_smart", "parent_id"):
-            batch.drop_column(col)
-    with op.batch_alter_table("quiz_attempts") as batch:
-        batch.drop_column("deadline_at")
-    with op.batch_alter_table("saved_notes") as batch:
-        batch.drop_column("folder")
-    with op.batch_alter_table("message_citations") as batch:
-        batch.drop_column("bbox_json")
-    with op.batch_alter_table("messages") as batch:
-        batch.drop_column("grounding_json")
+            op.drop_column("collections", col)
+        op.drop_column("quiz_attempts", "deadline_at")
+        op.drop_column("saved_notes", "folder")
+        op.drop_column("message_citations", "bbox_json")
+        op.drop_column("messages", "grounding_json")
+    else:
+        with op.batch_alter_table("conversations") as batch:
+            batch.drop_column("workspace_id")
+        with op.batch_alter_table("documents") as batch:
+            for col in ("workspace_id", "starter_questions", "insights_json", "summary_text", "is_latest", "parent_document_id", "version"):
+                batch.drop_column(col)
+        with op.batch_alter_table("collections") as batch:
+            for col in ("workspace_id", "smart_rules_json", "is_smart", "parent_id"):
+                batch.drop_column(col)
+        with op.batch_alter_table("quiz_attempts") as batch:
+            batch.drop_column("deadline_at")
+        with op.batch_alter_table("saved_notes") as batch:
+            batch.drop_column("folder")
+        with op.batch_alter_table("message_citations") as batch:
+            batch.drop_column("bbox_json")
+        with op.batch_alter_table("messages") as batch:
+            batch.drop_column("grounding_json")
 
     for table in (
         "webhook_deliveries",

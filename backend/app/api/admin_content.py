@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
@@ -7,9 +8,17 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import Text, cast, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import ensure_can_manage_user, require_moderator
+from app.api.deps import (
+    enforce_rate_limit,
+    ensure_can_manage_user,
+    manageable_owner_clause,
+    require_moderator,
+)
+
+logger = logging.getLogger(__name__)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.sql_utils import json_array_contains
@@ -39,7 +48,7 @@ from app.serializers import (
 from app.services.audit import record_audit
 from app.services.embeddings import get_embedder
 from app.services.ingestion import PROCESSING_STATUSES, ingestion_manager
-from app.services.limits import increment_usage, resolve_user_limits
+from app.services.limits import increment_usage, resolve_user_limits, serialize_sqlite_uploads
 from app.services.parsers import (
     ALLOWED_CONTENT_TYPES,
     MIME_BY_EXTENSION,
@@ -85,9 +94,15 @@ class AdminIdsRequest(BaseModel):
 
 
 class AdminReindexBulkRequest(BaseModel):
-    document_ids: list[str] | None = None
+    document_ids: list[str] | None = Field(default=None, max_length=500)
     failed: bool = False
     stale: bool = False
+
+
+class AdminDocumentUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=300)
+    tags: list[str] | None = Field(default=None, max_length=20)
+    collection_id: str | None = Field(default=None, max_length=64)
 
 
 class AdminSavedCreate(BaseModel):
@@ -177,6 +192,9 @@ def admin_list_documents(
         .outerjoin(User, User.id == Document.user_id)
         .outerjoin(Collection, Collection.id == Document.collection_id)
     )
+    visibility = manageable_owner_clause(actor, Document.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(
@@ -223,6 +241,7 @@ def admin_list_documents(
 
 
 @router.post("/documents", status_code=status.HTTP_201_CREATED)
+@serialize_sqlite_uploads
 def admin_upload_document(
     request: Request,
     files: list[UploadFile] = File(...),
@@ -240,16 +259,19 @@ def admin_upload_document(
         col = db.get(Collection, collection_id_clean)
         if col is None or col.user_id != target.id:
             raise HTTPException(status_code=404, detail="Collection not found for this owner.")
-    from app.api.documents import _safe_filename, _store_admin_or_user_document, _title_from_filename
+    from sqlalchemy.exc import IntegrityError
+    import hashlib
+    from app.api.documents import _safe_filename, _title_from_filename
 
     limits = resolve_user_limits(db, target)
+    storage = get_storage()
     items: list[dict[str, Any]] = []
     settings = get_settings()
     if len(files) > settings.max_files_per_batch:
         raise HTTPException(status_code=400, detail=f"Upload at most {settings.max_files_per_batch} files at a time.")
     for upload in files:
         filename = _safe_filename(upload.filename or "document.pdf")
-        item: dict[str, Any] = {"filename": filename, "document": None, "error": None}
+        item: dict[str, Any] = {"filename": filename, "document": None, "error": None, "error_code": None}
         try:
             data = upload.file.read(limits["max_file_mb"] * 1024 * 1024 + 1)
         finally:
@@ -259,21 +281,19 @@ def admin_upload_document(
                 pass
         if not data:
             item["error"] = "File is empty."
+            item["error_code"] = "EMPTY_FILE"
             items.append(item)
             continue
         if len(data) > limits["max_file_mb"] * 1024 * 1024:
             item["error"] = f"File exceeds {limits['max_file_mb']} MB limit."
-            items.append(item)
-            continue
-        db.execute(select(User.id).where(User.id == target.id).with_for_update())
-        if storage_used_bytes(db, target.id) + len(data) > limits["storage_quota_bytes"]:
-            item["error"] = "Upload would exceed the user's storage quota."
+            item["error_code"] = "FILE_TOO_LARGE"
             items.append(item)
             continue
         ext = extension_of(filename)
         ctype = (upload.content_type or "").split(";")[0].strip().lower()
         if ext not in SUPPORTED_EXTENSIONS or ctype not in ALLOWED_CONTENT_TYPES:
             item["error"] = "Unsupported file type."
+            item["error_code"] = "INVALID_TYPE"
             items.append(item)
             continue
         try:
@@ -281,41 +301,105 @@ def admin_upload_document(
             meta = inspect_file(data, filename=filename)
         except PdfError as exc:
             item["error"] = str(exc)
+            item["error_code"] = "INVALID_PDF"
             items.append(item)
             continue
         page_count = int(meta.get("page_count") or 0)
-        if page_count > limits["max_pages"]:
-            item["error"] = f"Exceeds {limits['max_pages']} page limit."
+        requires_password = bool(meta.get("requires_password"))
+        if page_count == 0 and not requires_password:
+            item["error"] = "This file has no readable pages."
+            item["error_code"] = "INVALID_PDF"
             items.append(item)
             continue
-        import hashlib
-
+        if page_count > limits["max_pages"]:
+            item["error"] = f"Exceeds {limits['max_pages']} page limit."
+            item["error_code"] = "PAGE_LIMIT"
+            items.append(item)
+            continue
         sha = hashlib.sha256(data).hexdigest()
         if db.scalar(select(Document.id).where(Document.user_id == target.id, Document.sha256_hash == sha)):
             item["error"] = "Duplicate document for this user."
+            item["error_code"] = "DUPLICATE"
             items.append(item)
             continue
-        doc = _store_admin_or_user_document(
-            db, target, filename=filename, data=data, collection_id=collection_id_clean
-        )
-        if meta.get("title"):
-            doc.title = str(meta["title"])[:300]
-        elif not doc.title:
-            doc.title = _title_from_filename(filename)
-        doc.page_count = page_count or None
-        db.commit()
-        db.refresh(doc)
-        increment_usage(db, target.id, uploads=1)
-        _audit(
-            db,
-            actor,
-            "document.upload",
-            "document",
-            doc.id,
-            request,
-            after={"title": doc.title, "owner_id": target.id, "filename": filename},
-        )
-        db.commit()
+        db.execute(select(User.id).where(User.id == target.id).with_for_update())
+        if storage_used_bytes(db, target.id) + len(data) > limits["storage_quota_bytes"]:
+            item["error"] = "Upload would exceed the user's storage quota."
+            item["error_code"] = "QUOTA_EXCEEDED"
+            items.append(item)
+            continue
+        key = ""
+        doc: Document | None = None
+        try:
+            meta_title = str(meta.get("title") or "").strip()
+            doc = Document(
+                user_id=target.id,
+                collection_id=collection_id_clean,
+                title=(meta_title or _title_from_filename(filename))[:300],
+                original_name=filename,
+                storage_key="pending",
+                sha256_hash=sha,
+                size_bytes=len(data),
+                page_count=page_count or None,
+                tags=[],
+            )
+            db.add(doc)
+            db.flush()
+            key = f"{target.id}/{doc.id}{ext or '.pdf'}"
+            doc.storage_key = key
+            storage.save(key, data)
+            if requires_password:
+                doc.requires_password = True
+                doc.status = "failed"
+                doc.progress_pct = 0
+                doc.stage_message = "Password required"
+                doc.error_message = "This PDF is password-protected. Enter the password to unlock it."
+            increment_usage(db, target.id, uploads=1)
+            _audit(
+                db,
+                actor,
+                "document.upload",
+                "document",
+                doc.id,
+                request,
+                after={
+                    "title": doc.title,
+                    "owner_id": target.id,
+                    "filename": filename,
+                    "requires_password": requires_password,
+                },
+            )
+            db.commit()
+            db.refresh(doc)
+        except IntegrityError:
+            db.rollback()
+            if key:
+                try:
+                    storage.delete(key)
+                except Exception:
+                    pass
+            item["error"] = "Duplicate document for this user."
+            item["error_code"] = "DUPLICATE"
+            items.append(item)
+            continue
+        except Exception:
+            db.rollback()
+            if key:
+                try:
+                    storage.delete(key)
+                except Exception:
+                    pass
+            item["error"] = "Could not save this file. Please try again."
+            item["error_code"] = "STORAGE_ERROR"
+            items.append(item)
+            continue
+
+        if requires_password:
+            item["error_code"] = "PASSWORD_REQUIRED"
+            item["document"] = _admin_doc(doc, target)
+            items.append(item)
+            continue
+
         ingestion_manager.enqueue(doc.id)
         db.expire_all()
         fresh = db.get(Document, doc.id) or doc
@@ -331,38 +415,72 @@ def admin_reindex_bulk(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = select(Document).where(Document.id.in_(payload.document_ids or [])) if payload.document_ids else select(Document)
+    enforce_rate_limit(request, "admin:documents:reindex", 20, 3600, suffix=actor.id)
+    visibility = manageable_owner_clause(actor, Document.user_id)
     if payload.document_ids is not None and not payload.failed and not payload.stale:
-        docs = list(db.scalars(stmt).all())
+        docs = list(db.scalars(select(Document).where(Document.id.in_(payload.document_ids))).all())
+        _assert_many_manageable(db, actor, {doc.user_id for doc in docs})
     else:
         ids: set[str] = set()
         if payload.document_ids:
-            ids.update(db.scalars(select(Document.id).where(Document.id.in_(payload.document_ids))).all())
+            explicit_docs = list(
+                db.scalars(select(Document).where(Document.id.in_(payload.document_ids))).all()
+            )
+            _assert_many_manageable(db, actor, {doc.user_id for doc in explicit_docs})
+            ids.update(doc.id for doc in explicit_docs)
         if payload.failed:
-            ids.update(db.scalars(select(Document.id).where(Document.status == "failed")).all())
+            failed_stmt = select(Document.id).where(Document.status == "failed")
+            if visibility is not None:
+                failed_stmt = failed_stmt.where(visibility)
+            ids.update(db.scalars(failed_stmt).all())
         if payload.stale:
             active_model = get_embedder().model_id
-            ids.update(
-                db.scalars(
-                    select(Document.id).where(
-                        Document.status == "ready",
-                        or_(Document.embedding_model.is_(None), Document.embedding_model != active_model),
-                    )
-                ).all()
+            stale_chunk_docs = select(DocumentChunk.document_id).where(
+                or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
             )
+            stale_stmt = select(Document.id).where(
+                Document.status == "ready",
+                or_(
+                    Document.embedding_model.is_(None),
+                    Document.embedding_model != active_model,
+                    Document.id.in_(stale_chunk_docs),
+                ),
+            )
+            if visibility is not None:
+                stale_stmt = stale_stmt.where(visibility)
+            ids.update(db.scalars(stale_stmt).all())
         docs = list(db.scalars(select(Document).where(Document.id.in_(ids))).all()) if ids else []
-    _assert_many_manageable(db, actor, {doc.user_id for doc in docs})
     storage = get_storage()
-    queued = 0
+    to_enqueue: list[str] = []
     skipped = 0
     for doc in docs:
-        if doc.status in PROCESSING_STATUSES or doc.requires_password or not storage.exists(doc.storage_key):
+        if doc.status in PROCESSING_STATUSES or doc.requires_password:
             skipped += 1
             continue
-        ingestion_manager.enqueue(doc.id)
-        queued += 1
-    _audit(db, actor, "document.reindex_bulk", "document", "bulk", request, after={"queued": queued, "skipped": skipped})
+        try:
+            if not storage.exists(doc.storage_key):
+                skipped += 1
+                continue
+        except Exception:
+            skipped += 1
+            continue
+        to_enqueue.append(doc.id)
+    _audit(
+        db,
+        actor,
+        "document.reindex_bulk",
+        "document",
+        "bulk",
+        request,
+        after={"queued": len(to_enqueue), "skipped": skipped},
+    )
     db.commit()
+    queued = 0
+    for doc_id in to_enqueue:
+        if ingestion_manager.enqueue(doc_id):
+            queued += 1
+        else:
+            skipped += 1
     return {"ok": True, "queued": queued, "skipped": skipped}
 
 
@@ -386,7 +504,7 @@ def admin_bulk_delete_documents(
         try:
             storage.delete(key)
         except Exception:
-            pass
+            logger.warning("Failed to delete storage object %s during bulk delete", key, exc_info=True)
     return {"ok": True, "deleted": len(docs)}
 
 
@@ -488,7 +606,7 @@ def admin_download_document(
 @router.patch("/documents/{document_id}")
 def admin_update_document(
     document_id: str,
-    payload: dict[str, Any],
+    payload: AdminDocumentUpdate,
     request: Request,
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
@@ -500,21 +618,21 @@ def admin_update_document(
     if owner is not None:
         ensure_can_manage_user(actor, owner)
     before = {"title": doc.title, "tags": list(doc.tags or []), "collection_id": doc.collection_id}
-    if "title" in payload and payload["title"] is not None:
-        title = " ".join(str(payload["title"]).split())
-        if title:
-            doc.title = title[:300]
-    if "tags" in payload and payload["tags"] is not None:
-        if not isinstance(payload["tags"], list):
-            raise HTTPException(status_code=422, detail="tags must be a list of strings.")
+    fields = payload.model_fields_set
+    if "title" in fields and payload.title is not None:
+        title = " ".join(payload.title.split())
+        if not title:
+            raise HTTPException(status_code=422, detail="Title cannot be empty.")
+        doc.title = title[:300]
+    if "tags" in fields and payload.tags is not None:
         cleaned: list[str] = []
-        for raw in payload["tags"]:
+        for raw in payload.tags:
             tag = " ".join(str(raw).replace(",", " ").split())[:32]
             if tag and tag.lower() not in {t.lower() for t in cleaned}:
                 cleaned.append(tag)
         doc.tags = cleaned[:20]
-    if "collection_id" in payload:
-        cid = (payload["collection_id"] or "").strip() or None
+    if "collection_id" in fields:
+        cid = (payload.collection_id or "").strip() or None
         if cid:
             col = db.get(Collection, cid)
             if col is None or col.user_id != doc.user_id:
@@ -536,7 +654,7 @@ def admin_reindex_document(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    doc = db.get(Document, document_id)
+    doc = db.get(Document, document_id, with_for_update=True)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found.")
     _assert_can_manage_owner(db, actor, doc.user_id)
@@ -544,9 +662,9 @@ def admin_reindex_document(
         raise HTTPException(status_code=409, detail="Document is already being indexed.")
     if doc.requires_password:
         raise HTTPException(status_code=409, detail="Unlock the document before re-indexing.")
-    ingestion_manager.enqueue(doc.id)
     _audit(db, actor, "document.reindex", "document", doc.id, request)
     db.commit()
+    ingestion_manager.enqueue(doc.id)
     db.expire_all()
     fresh = db.get(Document, doc.id) or doc
     return {"document": _admin_doc(fresh, db.get(User, fresh.user_id))}
@@ -580,7 +698,7 @@ def admin_delete_document(
     try:
         get_storage().delete(key)
     except Exception:
-        pass
+        logger.warning("Failed to delete storage object %s for deleted document %s", key, document_id, exc_info=True)
     return {"ok": True}
 
 
@@ -601,16 +719,29 @@ def admin_list_collections(
         .join(User, User.id == Collection.user_id)
         .outerjoin(Document, Document.collection_id == Collection.id)
     )
+    visibility = manageable_owner_clause(actor, Collection.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(Collection.name.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))
     if owner_id:
         stmt = stmt.where(Collection.user_id == owner_id)
+    count_filters = []
+    if visibility is not None:
+        count_filters.append(visibility)
+    if search and search.strip():
+        count_needle = like_pattern(search.strip())
+        count_filters.append(
+            or_(Collection.name.ilike(count_needle, escape="\\"), User.email.ilike(count_needle, escape="\\"))
+        )
+    if owner_id:
+        count_filters.append(Collection.user_id == owner_id)
     count_stmt = select(func.count()).select_from(
-        select(Collection.id).join(User, User.id == Collection.user_id).where(
-            *([or_(Collection.name.ilike(like_pattern(search.strip()), escape="\\"), User.email.ilike(like_pattern(search.strip()), escape="\\"))] if search and search.strip() else []),
-            *([Collection.user_id == owner_id] if owner_id else []),
-        ).subquery()
+        select(Collection.id)
+        .join(User, User.id == Collection.user_id)
+        .where(*count_filters)
+        .subquery()
     )
     total = int(db.scalar(count_stmt) or 0)
     rows = db.execute(
@@ -656,9 +787,17 @@ def admin_create_collection(
         smart_rules_json=payload.smart_rules_json,
     )
     db.add(col)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Collection name already exists for this owner.")
     _audit(db, actor, "collection.create", "collection", col.id, request, after={"name": col.name, "owner_id": target.id})
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Collection name already exists for this owner.")
     db.refresh(col)
     return {"collection": collection_out(col) | {"owner": _owner(target)}}
 
@@ -700,14 +839,9 @@ def admin_update_collection(
     if "icon" in fields and payload.icon:
         col.icon = payload.icon
     if "parent_id" in fields:
-        parent_id = (payload.parent_id or "").strip() or None
-        if parent_id == col.id:
-            raise HTTPException(status_code=422, detail="A collection can't be its own parent.")
-        if parent_id:
-            parent = db.get(Collection, parent_id)
-            if parent is None or parent.user_id != col.user_id:
-                raise HTTPException(status_code=404, detail="Parent collection not found.")
-        col.parent_id = parent_id
+        from app.api.collections import _validate_parent
+
+        col.parent_id = _validate_parent(db, col.user_id, payload.parent_id, self_id=col.id)
     if "is_smart" in fields and payload.is_smart is not None:
         col.is_smart = payload.is_smart
     if "smart_rules_json" in fields:
@@ -722,7 +856,11 @@ def admin_update_collection(
         before=before,
         after={"name": col.name, "color": col.color, "icon": col.icon, "parent_id": col.parent_id, "is_smart": col.is_smart},
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Collection name already exists for this owner.")
     db.refresh(col)
     count = int(db.scalar(select(func.count(Document.id)).where(Document.collection_id == col.id)) or 0)
     return {"collection": collection_out(col, document_count=count) | {"owner": _owner(owner)}}
@@ -742,10 +880,11 @@ def admin_delete_collection(
     if owner is not None:
         ensure_can_manage_user(actor, owner)
     db.execute(update(Document).where(Document.collection_id == col.id).values(collection_id=None))
+    # Never widen a collection-scoped chat to scope_mode="all" on collection delete.
     db.execute(
         update(Conversation)
         .where(Conversation.collection_id == col.id)
-        .values(collection_id=None, scope_mode="all")
+        .values(collection_id=None)
     )
     _audit(db, actor, "collection.delete", "collection", col.id, request, before={"name": col.name, "owner_id": col.user_id})
     db.delete(col)
@@ -768,24 +907,10 @@ def admin_list_conversations(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    # Portable low-confidence count subquery.
-    low_sq = (
-        select(Message.conversation_id.label("cid"), func.count(Message.id).label("low_count"))
-        .where(Message.low_confidence.is_(True))
-        .group_by(Message.conversation_id)
-        .subquery()
-    )
-    cnt_sq = (
-        select(Message.conversation_id.label("cid"), func.count(Message.id).label("msg_count"))
-        .group_by(Message.conversation_id)
-        .subquery()
-    )
-    stmt = (
-        select(Conversation, User, func.coalesce(cnt_sq.c.msg_count, 0), func.coalesce(low_sq.c.low_count, 0))
-        .join(User, User.id == Conversation.user_id)
-        .outerjoin(cnt_sq, cnt_sq.c.cid == Conversation.id)
-        .outerjoin(low_sq, low_sq.c.cid == Conversation.id)
-    )
+    stmt = select(Conversation, User).join(User, User.id == Conversation.user_id)
+    visibility = manageable_owner_clause(actor, Conversation.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(Conversation.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\")))
@@ -801,10 +926,33 @@ def admin_list_conversations(
     rows = db.execute(
         stmt.order_by(Conversation.last_msg_at.desc(), Conversation.id.desc()).limit(limit).offset(offset)
     ).all()
+    conv_ids = [conv.id for conv, _owner in rows]
+    msg_counts = (
+        dict(
+            db.execute(
+                select(Message.conversation_id, func.count(Message.id))
+                .where(Message.conversation_id.in_(conv_ids))
+                .group_by(Message.conversation_id)
+            ).all()
+        )
+        if conv_ids
+        else {}
+    )
+    low_counts = (
+        dict(
+            db.execute(
+                select(Message.conversation_id, func.count(Message.id))
+                .where(Message.conversation_id.in_(conv_ids), Message.low_confidence.is_(True))
+                .group_by(Message.conversation_id)
+            ).all()
+        )
+        if conv_ids
+        else {}
+    )
     items = []
-    for conv, owner, msg_count, low_count in rows:
-        card = conversation_out(conv, message_count=int(msg_count or 0))
-        card["low_confidence_count"] = int(low_count or 0)
+    for conv, owner in rows:
+        card = conversation_out(conv, message_count=int(msg_counts.get(conv.id, 0)))
+        card["low_confidence_count"] = int(low_counts.get(conv.id, 0))
         card["owner"] = _owner(owner)
         items.append(card)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
@@ -924,6 +1072,9 @@ def admin_list_saved(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     stmt = select(SavedNote, User).join(User, User.id == SavedNote.user_id)
+    visibility = manageable_owner_clause(actor, SavedNote.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(
@@ -1076,6 +1227,9 @@ def admin_list_quizzes(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     stmt = select(QuizAttempt, User).join(User, User.id == QuizAttempt.user_id)
+    visibility = manageable_owner_clause(actor, QuizAttempt.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
         stmt = stmt.where(or_(QuizAttempt.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))

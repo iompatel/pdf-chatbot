@@ -4,17 +4,18 @@ import csv
 import io
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import get_db
 from app.models import Document, DocumentChunk, User, utcnow
 from app.serializers import iso
 from app.services.access import accessible_documents_clause
 from app.services.export import sanitize_csv_cell
+from app.services.limits import resolve_user_limits
 from app.services.retrieval import RetrievedChunk, best_snippet, retrieve
 from app.services.runtime_config import is_feature_enabled
 from app.services.text import truncate
@@ -44,6 +45,12 @@ def _require_compare_flag(db: Session, user: User) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Document comparison is disabled for your account.",
+        )
+    features = resolve_user_limits(db, user).get("features") or {}
+    if not bool(features.get("compare", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Document comparison is not included in your current plan.",
         )
 
 
@@ -97,6 +104,17 @@ def build_comparison(db: Session, user: User, payload: CompareRequest) -> dict[s
     chunks_by_doc: dict[str, list[DocumentChunk]] = {doc.id: [] for doc in docs}
     for row in db.scalars(
         select(DocumentChunk)
+        .options(
+            load_only(
+                DocumentChunk.id,
+                DocumentChunk.document_id,
+                DocumentChunk.chunk_index,
+                DocumentChunk.page_number,
+                DocumentChunk.section_title,
+                DocumentChunk.content,
+                DocumentChunk.bbox_json,
+            )
+        )
         .where(DocumentChunk.document_id.in_(ids))
         .order_by(DocumentChunk.chunk_index.asc())
     ).all():
@@ -188,16 +206,22 @@ def build_comparison(db: Session, user: User, payload: CompareRequest) -> dict[s
 @router.post("")
 def compare_documents(
     payload: CompareRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "compare:run", 30, 3600, suffix=user.id)
     return build_comparison(db, user, payload)
+
+
+def _md_cell(value: Any) -> str:
+    return " ".join(str(value or "").replace("|", " ").replace("\r", " ").replace("\n", " ").split())
 
 
 def _matrix_markdown(matrix: dict[str, Any]) -> str:
     docs = matrix["documents"]
     lines = ["# Document Comparison", ""]
-    header = "| Criterion | " + " | ".join(doc["title"].replace("|", " ") for doc in docs) + " |"
+    header = "| Criterion | " + " | ".join(_md_cell(doc["title"]) for doc in docs) + " |"
     sep = "| --- | " + " | ".join("---" for _ in docs) + " |"
     lines.extend([header, sep])
     for row in matrix["rows"]:
@@ -205,19 +229,19 @@ def _matrix_markdown(matrix: dict[str, Any]) -> str:
         for cell in row["cells"]:
             if cell["found"] and cell.get("citation"):
                 page = cell["citation"].get("page_number")
-                cells.append(f"{cell['text'].replace('|', ' ')} [p.{page}]")
+                cells.append(f"{_md_cell(cell['text'])} [p.{page}]")
             else:
-                cells.append(cell["text"])
-        lines.append("| " + row["criterion"].replace("|", " ") + " | " + " | ".join(cells) + " |")
+                cells.append(_md_cell(cell["text"]))
+        lines.append("| " + _md_cell(row["criterion"]) + " | " + " | ".join(cells) + " |")
     lines.extend(["", "## Citations", ""])
     for doc in docs:
-        lines.append(f"### {doc['title']}")
+        lines.append(f"### {_md_cell(doc['title'])}")
         for row in matrix["rows"]:
             cell = next((c for c in row["cells"] if c["document_id"] == doc["id"]), None)
             if cell and cell.get("citation"):
                 cit = cell["citation"]
-                section = f" · {cit['section_title']}" if cit.get("section_title") else ""
-                lines.append(f"- **{row['criterion']}** — page {cit['page_number']}{section}: “{cit['snippet']}”")
+                section = f" · {_md_cell(cit['section_title'])}" if cit.get("section_title") else ""
+                lines.append(f"- **{_md_cell(row['criterion'])}** — page {cit['page_number']}{section}: “{_md_cell(cit['snippet'])}”")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -294,25 +318,36 @@ def _matrix_pdf(matrix: dict[str, Any]) -> bytes:
 @router.post("/export")
 def export_comparison(
     payload: CompareExportRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
+    enforce_rate_limit(request, "compare:export", 30, 3600, suffix=user.id)
     matrix = build_comparison(db, user, payload)
     stamp = utcnow().strftime("%Y%m%d")
     if payload.format == "csv":
         return Response(
             content=_matrix_csv(matrix),
             media_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="document-comparison-{stamp}.csv"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="document-comparison-{stamp}.csv"',
+                "Cache-Control": "no-store",
+            },
         )
     if payload.format == "pdf":
         return Response(
             content=_matrix_pdf(matrix),
             media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="document-comparison-{stamp}.pdf"'},
+            headers={
+                "Content-Disposition": f'attachment; filename="document-comparison-{stamp}.pdf"',
+                "Cache-Control": "no-store",
+            },
         )
     return Response(
         content=_matrix_markdown(matrix),
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="document-comparison-{stamp}.md"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="document-comparison-{stamp}.md"',
+            "Cache-Control": "no-store",
+        },
     )

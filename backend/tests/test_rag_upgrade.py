@@ -168,7 +168,7 @@ def test_provider_embedder_uses_redis_query_cache_across_instances(monkeypatch):
 
 
 def test_llm_connection_probe_calls_provider_and_redacts_errors(client, monkeypatch):
-    admin, _ = _create_staff("admin")
+    admin, _ = _create_staff("super_admin")
     keys = ["llm_base_url", "llm_api_key", "llm_model"]
     calls: list[dict] = []
     error: list[Exception | None] = [None]
@@ -280,7 +280,7 @@ def test_provider_error_redacts_keys_and_hints_truncate(monkeypatch):
 
 
 def test_embedding_connection_test_calls_provider_with_runtime_settings(client, monkeypatch):
-    admin, _ = _create_staff("admin")
+    admin, _ = _create_staff("super_admin")
     keys = [
         "embedding_base_url",
         "embedding_api_key",

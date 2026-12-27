@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import functools
+import math
+import threading
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -9,6 +12,27 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Plan, UsageDaily, User, utcnow
+
+# SQLite ignores SELECT ... FOR UPDATE. Serialize uploads in SQLite mode so quota checks and
+# inserts do not race; PostgreSQL keeps using row locks without process-local serialization.
+_sqlite_upload_lock = threading.Lock()
+
+
+def serialize_sqlite_uploads(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        db = kwargs.get("db")
+        if db is None:
+            for arg in args:
+                if isinstance(arg, Session):
+                    db = arg
+                    break
+        if db is not None and db.get_bind().dialect.name == "sqlite":
+            with _sqlite_upload_lock:
+                return fn(*args, **kwargs)
+        return fn(*args, **kwargs)
+
+    return wrapper
 
 DEFAULT_PLANS: dict[str, dict[str, Any]] = {
     "free": {
@@ -73,8 +97,9 @@ def ensure_default_plans(db: Session) -> None:
                 )
             db.flush()
     except IntegrityError:
-        # Another request seeded the plans concurrently; the existing rows are sufficient.
-        db.rollback()
+        # Another request seeded the plans concurrently; begin_nested() already rolled back
+        # the savepoint without discarding the caller's outer transaction.
+        pass
 
 
 def get_plan(db: Session, tier: str | None) -> dict[str, Any]:
@@ -105,13 +130,16 @@ def resolve_user_limits(db: Session, user: User) -> dict[str, Any]:
     user_quota = int(user.storage_quota_b or 0)
     if user_quota == 0:
         quota = 0
+    elif bool(getattr(user, "storage_quota_custom", False)):
+        quota = user_quota
     elif user_quota and user_quota != default_quota:
+        # Compatibility for rows written before storage_quota_custom existed.
         quota = user_quota
     else:
         quota = int(plan["storage_quota_bytes"])
     return {
         "storage_quota_bytes": quota,
-        "max_file_mb": int(user.max_file_mb_override) if user.max_file_mb_override else int(plan["max_file_mb"]),
+        "max_file_mb": int(user.max_file_mb_override) if user.max_file_mb_override is not None else int(plan["max_file_mb"]),
         "max_pages": int(plan["max_pages"]),
         "daily_chat_limit": (
             int(user.daily_chat_limit) if user.daily_chat_limit is not None else int(plan["daily_chat_limit"])
@@ -186,11 +214,15 @@ def increment_usage(
     if quizzes:
         values["quizzes_generated"] = UsageDaily.quizzes_generated + quizzes
     if latency_ms is not None:
+        sample = float(latency_ms)
+        if not math.isfinite(sample) or sample < 0.0:
+            sample = 0.0
         # Chat quota reservation already incremented messages_count, so a call with
         # messages=0 records latency for the latest message; messages>0 records new ones.
+        # Note: UsageDaily has no separate latency_samples column; schema is unchanged here.
         if messages:
             values["avg_latency_ms"] = (
-                UsageDaily.avg_latency_ms * UsageDaily.messages_count + float(latency_ms) * messages
+                UsageDaily.avg_latency_ms * UsageDaily.messages_count + sample * messages
             ) / (UsageDaily.messages_count + messages)
         else:
             from sqlalchemy import case
@@ -198,7 +230,7 @@ def increment_usage(
             prev_count = case((UsageDaily.messages_count > 0, UsageDaily.messages_count - 1), else_=0)
             denom = case((UsageDaily.messages_count > 0, UsageDaily.messages_count), else_=1)
             values["avg_latency_ms"] = (
-                UsageDaily.avg_latency_ms * prev_count + float(latency_ms)
+                UsageDaily.avg_latency_ms * prev_count + sample
             ) / denom
     if values:
         db.execute(
@@ -209,29 +241,6 @@ def increment_usage(
         db.flush()
         db.refresh(row)
     return row
-
-
-def get_today_usage(db: Session, user_id: str) -> dict[str, Any]:
-    row = db.get(UsageDaily, (today_utc(), user_id))
-    if row is None:
-        return {
-            "messages_count": 0,
-            "prompt_tokens": 0,
-            "output_tokens": 0,
-            "uploads_count": 0,
-            "ocr_pages": 0,
-            "quizzes_generated": 0,
-            "avg_latency_ms": 0.0,
-        }
-    return {
-        "messages_count": int(row.messages_count or 0),
-        "prompt_tokens": int(row.prompt_tokens or 0),
-        "output_tokens": int(row.output_tokens or 0),
-        "uploads_count": int(row.uploads_count or 0),
-        "ocr_pages": int(row.ocr_pages or 0),
-        "quizzes_generated": int(row.quizzes_generated or 0),
-        "avg_latency_ms": float(row.avg_latency_ms or 0.0),
-    }
 
 
 def enforce_daily_limit(db: Session, user: User, kind: str) -> None:
@@ -263,15 +272,15 @@ def enforce_daily_limit(db: Session, user: User, kind: str) -> None:
     db.commit()
 
 
-def refund_daily_limit(db: Session, user_id: str, kind: str) -> None:
+def refund_daily_limit(db: Session, user_id: str, kind: str, *, day: date | None = None) -> None:
     """Return a previously reserved allowance when a request fails preflight validation."""
     if kind not in {"chat", "quiz"}:
         return
-    day = today_utc()
+    target_day = day or today_utc()
     column = UsageDaily.messages_count if kind == "chat" else UsageDaily.quizzes_generated
     db.execute(
         sa_update(UsageDaily)
-        .where(UsageDaily.date == day, UsageDaily.user_id == user_id, column > 0)
+        .where(UsageDaily.date == target_day, UsageDaily.user_id == user_id, column > 0)
         .values({column.key: column - 1})
     )
     db.commit()

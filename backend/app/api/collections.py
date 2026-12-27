@@ -4,6 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import case, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -84,6 +85,8 @@ def list_collections(db: Session = Depends(get_db), user: User = Depends(get_cur
 def create_collection(
     payload: CollectionCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> dict[str, Any]:
+    if not payload.name:
+        raise HTTPException(status_code=422, detail="Collection name cannot be empty.")
     _ensure_unique_name(db, user.id, payload.name)
     parent_id = _validate_parent(db, user.id, payload.parent_id)
     collection = Collection(
@@ -96,7 +99,14 @@ def create_collection(
         smart_rules_json=payload.smart_rules_json,
     )
     db.add(collection)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"You already have a collection named “{payload.name}”.",
+        )
     db.refresh(collection)
     return {"collection": collection_out(collection)}
 
@@ -133,6 +143,8 @@ def update_collection(
     collection = _get_collection(db, user.id, collection_id)
     fields = payload.model_fields_set
     if payload.name is not None and "name" in fields:
+        if not payload.name:
+            raise HTTPException(status_code=422, detail="Collection name cannot be empty.")
         _ensure_unique_name(db, user.id, payload.name, exclude_id=collection.id)
         collection.name = payload.name
     if payload.color is not None and "color" in fields:
@@ -145,7 +157,14 @@ def update_collection(
         collection.is_smart = payload.is_smart
     if "smart_rules_json" in fields:
         collection.smart_rules_json = payload.smart_rules_json
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"You already have a collection named “{collection.name}”.",
+        )
     db.refresh(collection)
     counts = db.execute(
         select(
@@ -174,7 +193,7 @@ def delete_collection(
     db.execute(
         update(ConversationModel)
         .where(ConversationModel.user_id == user.id, ConversationModel.collection_id == collection.id)
-        .values(collection_id=None, scope_mode="all")
+        .values(collection_id=None)
     )
     db.delete(collection)
     db.commit()

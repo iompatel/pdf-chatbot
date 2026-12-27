@@ -43,21 +43,27 @@ interface Level {
   eye: number;
 }
 
+// WCAG AA (>= 5.0:1) against white icons/strokes in both light and dark themes.
 const LEVELS: Level[] = [
-  { label: "Awful", color: "var(--danger)", mouth: -13, brow: 6, eye: 6 },
-  { label: "Meh", color: "var(--warning)", mouth: -6, brow: 3, eye: 6 },
-  { label: "Okay", color: "var(--text-secondary)", mouth: 0, brow: 0, eye: 6 },
-  { label: "Good", color: "var(--accent)", mouth: 9, brow: 0, eye: 5.5 },
-  { label: "Love it", color: "var(--success)", mouth: 17, brow: 0, eye: 3 },
+  { label: "Awful", color: "#b91c1c", mouth: -13, brow: 6, eye: 6 },
+  { label: "Meh", color: "#b45309", mouth: -6, brow: 3, eye: 6 },
+  { label: "Okay", color: "#52525b", mouth: 0, brow: 0, eye: 6 },
+  { label: "Good", color: "#0066cc", mouth: 9, brow: 0, eye: 5.5 },
+  { label: "Love it", color: "#15803d", mouth: 17, brow: 0, eye: 3 },
 ];
 
 const LOW_REASONS = [
-  "Hard to follow",
-  "Missing an example",
-  "Out of date",
-  "Code didn't work",
+  "Inaccurate or unsupported",
+  "Wrong page cited",
+  "Missed key details",
+  "Too vague or off-topic",
 ];
-const HIGH_REASONS = ["Clear steps", "Good examples", "Found it fast"];
+const HIGH_REASONS = [
+  "Accurate & well cited",
+  "Found the exact page",
+  "Clear & concise",
+  "Helpful follow-ups",
+];
 
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 const FACE = { type: "spring", stiffness: 400, damping: 30 } as const;

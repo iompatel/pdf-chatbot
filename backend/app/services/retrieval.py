@@ -132,12 +132,13 @@ def best_snippet(content: str, query: str, limit: int = 300) -> str:
     sentences = split_sentences(plain) or [plain]
     best_idx = 0
     best_score = -1.0
+    best_density = -1.0
     for idx, sentence in enumerate(sentences):
         s_terms = content_terms(sentence)
         overlap = len(q_terms & s_terms)
         density = overlap / max(1, len(s_terms) ** 0.5)
-        if overlap > best_score or (overlap == best_score and density > 0.01):
-            best_score, best_idx = overlap, idx
+        if overlap > best_score or (overlap == best_score and density > best_density):
+            best_score, best_density, best_idx = overlap, density, idx
     chosen = sentences[best_idx]
     if best_score <= 0 and len(chosen) < 80 and best_idx + 1 < len(sentences):
         chosen = f"{chosen} {sentences[best_idx + 1]}"
@@ -238,7 +239,8 @@ def _fuse(
             overflow.append(chunk)
     if len(selected) < top_n:
         selected.extend(overflow[: top_n - len(selected)])
-    selected.sort(key=lambda c: c.score, reverse=True)
+    if mmr_lambda >= 0.999:
+        selected.sort(key=lambda c: c.score, reverse=True)
     return selected
 
 
@@ -265,7 +267,10 @@ def _intent_sampling(rows, doc_ids: list[str], top_n: int, rrf_k: int) -> list[R
     picked: list[RetrievedChunk] = []
     rank = 0
     for doc_id, want in targets:
-        doc_rows = sorted(grouped[doc_id], key=lambda r: (r.page_number, r.id))
+        doc_rows = sorted(
+            grouped[doc_id],
+            key=lambda r: (r.page_number, int(getattr(r, "chunk_index", 0) or 0), r.id),
+        )
         if len(doc_rows) <= want:
             selected = doc_rows
         elif want == 1:
@@ -351,6 +356,7 @@ def retrieve(
         .join(Document, Document.id == DocumentChunk.document_id)
         .where(
             accessible_documents_clause(user_id),
+            Document.status == "ready",
             DocumentChunk.document_id.in_(doc_ids),
         )
     )
@@ -365,6 +371,7 @@ def retrieve(
                 .join(Document, Document.id == DocumentChunk.document_id)
                 .where(
                     accessible_documents_clause(user_id),
+                    Document.status == "ready",
                     DocumentChunk.document_id.in_(doc_ids),
                     DocumentChunk.embedding_model == active_model,
                     DocumentChunk.embedding.is_not(None),
@@ -374,13 +381,25 @@ def retrieve(
             )
             dense = [(r.id, float(r.score)) for r in db.execute(dense_stmt).all()]
 
-            query_ts = func.websearch_to_tsquery("english", query)
-            tsv = func.to_tsvector("english", DocumentChunk.content)
+            safe_terms = list(
+                dict.fromkeys(
+                    cleaned
+                    for raw in terms
+                    if (cleaned := re.sub(r"[^A-Za-z0-9]+", "", raw))
+                )
+            )
+            if safe_terms:
+                query_ts = func.to_tsquery("english", " | ".join(safe_terms))
+            else:
+                query_ts = func.plainto_tsquery("english", query)
+            searchable = func.coalesce(DocumentChunk.section_title, "") + " " + DocumentChunk.content
+            tsv = func.to_tsvector("english", searchable)
             kw_stmt = (
                 select(DocumentChunk.id, func.ts_rank_cd(tsv, query_ts).label("score"))
                 .join(Document, Document.id == DocumentChunk.document_id)
                 .where(
                     accessible_documents_clause(user_id),
+                    Document.status == "ready",
                     DocumentChunk.document_id.in_(doc_ids),
                     tsv.op("@@")(query_ts),
                 )
@@ -463,10 +482,10 @@ def retrieve(
     for chunk in fused:
         chunk.snippet = best_snippet(chunk.content, query)
 
-    best_dense = dense[0][1] if dense else 0.0
-    best_keyword = keyword[0][1] if keyword else 0.0
+    best_dense = max((c.dense_score for c in fused), default=0.0)
+    best_keyword = max((c.keyword_score for c in fused), default=0.0)
     best_coverage = max((c.coverage for c in fused), default=0.0)
-    keyword_hit = bool(keyword)
+    keyword_hit = any(c.keyword_rank is not None for c in fused)
 
     n_terms = len(content_q_terms)
     required = required_term_matches(n_terms, settings.min_keyword_coverage, settings.min_evidence_matches)
@@ -478,7 +497,7 @@ def retrieve(
         union_terms |= content_q_terms & content_terms(chunk.content)
     matched_union = len(union_terms)
 
-    dense_threshold = settings.min_evidence_score if settings.embedding_mode == "local" else 0.3
+    dense_threshold = float(settings.min_evidence_score)
     strong_dense = best_dense >= dense_threshold
     if settings.embedding_mode == "local":
         # The local embedder is lexical; a dense score without any shared term is hash noise.

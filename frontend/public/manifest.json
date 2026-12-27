@@ -2,8 +2,18 @@
   "name": "PDF Chatbot",
   "short_name": "PDFChat",
   "description": "Ask questions about your PDFs and get answers with page citations.",
+  "id": "/dashboard",
   "start_url": "/dashboard",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#F5F5F7",
-  "theme_color": "#0071E3"
+  "theme_color": "#0071E3",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='44' fill='%230071E3'/%3E%3Cpath d='M58 46h50l26 26v74a10 10 0 0 1-10 10H58a10 10 0 0 1-10-10V56a10 10 0 0 1 10-10z' fill='%23fff'/%3E%3Cpath d='M108 46v26h26' fill='none' stroke='%230071E3' stroke-width='8' stroke-linejoin='round'/%3E%3Cpath d='M68 104h56M68 124h38' stroke='%230071E3' stroke-width='10' stroke-linecap='round'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
 }

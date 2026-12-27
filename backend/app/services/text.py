@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import re
 
-_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*")
+_CJK_CHAR_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
+_TOKEN_CHAR = rf"[^\W_{_CJK_CHAR_CLASS}]"
+_CJK_RUN = rf"[{_CJK_CHAR_CLASS}]+"
+_CJK_RUN_RE = re.compile(rf"^{_CJK_RUN}$")
+_WORD_RE = re.compile(rf"{_CJK_RUN}|{_TOKEN_CHAR}+(?:['’\-]{_TOKEN_CHAR}+)*")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(\[])|(?<=[.!?])\n+|\n{2,}")
 
 STOPWORDS = {
@@ -70,9 +74,16 @@ def stem(word: str) -> str:
 
 
 def tokenize(text: str, *, keep_stopwords: bool = False, do_stem: bool = True) -> list[str]:
-    words = [m.group(0).lower().replace("’", "'") for m in _WORD_RE.finditer(text or "")]
     tokens: list[str] = []
-    for word in words:
+    for match in _WORD_RE.finditer(text or ""):
+        word = match.group(0).lower().replace("’", "'")
+        if _CJK_RUN_RE.match(word):
+            # Emit overlapping bigrams for CJK runs (unigram for single-character tokens).
+            if len(word) == 1:
+                tokens.append(word)
+            else:
+                tokens.extend(word[i : i + 2] for i in range(len(word) - 1))
+            continue
         if not keep_stopwords and word in STOPWORDS:
             continue
         if len(word) == 1 and not word.isdigit() and word not in {"a", "i"}:
@@ -115,8 +126,15 @@ def query_terms(query: str) -> set[str]:
     An empty set means the query is purely a meta-instruction (e.g. "Summarize the selected
     documents"), which retrieval handles with document-coverage sampling.
     """
-    tokens = tokenize(query)
-    terms = {t for t in tokens if t not in _INTENT_STEMS and t not in STOPWORDS}
+    raw_tokens = tokenize(query, do_stem=False)
+    terms: set[str] = set()
+    for raw in raw_tokens:
+        if raw in STOPWORDS or raw in _INTENT_WORDS:
+            continue
+        stemmed = stem(raw)
+        if stemmed in _INTENT_STEMS:
+            continue
+        terms.add(stemmed)
     return _expand_quarters(terms)
 
 

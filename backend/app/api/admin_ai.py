@@ -1,16 +1,27 @@
 from __future__ import annotations
 
+import logging
+import math
 import time
 from datetime import timedelta
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import enforce_rate_limit, require_admin
+from app.api.deps import (
+    enforce_rate_limit,
+    ensure_can_manage_user,
+    manageable_owner_clause,
+    require_admin,
+)
+
+logger = logging.getLogger(__name__)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.storage import LocalStorage, get_storage
@@ -58,6 +69,38 @@ from app.services.runtime_config import (
 
 router = APIRouter(prefix="/admin", tags=["admin-ai"])
 
+# Provider endpoints and credentials can redirect document content or email; only super admins
+# may change them.
+SUPER_ADMIN_ONLY_SETTINGS = {
+    "llm_base_url",
+    "llm_api_key",
+    "llm_model",
+    "embedding_base_url",
+    "embedding_api_key",
+    "embedding_model",
+    "embedding_backend",
+    "local_embedding_model",
+    "embedding_input_type",
+    "embedding_truncate",
+    "reranker_enabled",
+    "reranker_backend",
+    "reranker_base_url",
+    "reranker_api_key",
+    "reranker_model",
+    "reranker_timeout_s",
+    "ocr_model",
+    "ocr_base_url",
+    "ocr_api_key",
+    "smtp_host",
+    "smtp_port",
+    "smtp_user",
+    "smtp_password",
+    "smtp_from",
+    "smtp_tls",
+    "enforce_mfa_roles",
+    "rate_limit_enabled",
+}
+
 
 class SettingsUpdateRequest(BaseModel):
     values: dict[str, Any] = Field(default_factory=dict)
@@ -97,6 +140,45 @@ class PromptTemplateUpdate(BaseModel):
     is_active: bool | None = None
 
 
+_SETTING_BOUNDS: dict[str, tuple[float, float]] = {
+    "dense_top_k": (1, 200),
+    "keyword_top_k": (1, 200),
+    "rrf_k": (1, 500),
+    "rerank_top_n": (1, 50),
+    "max_chunks_per_doc": (1, 50),
+    "min_evidence_score": (0.0, 1.0),
+    "min_keyword_coverage": (0.0, 1.0),
+    "min_evidence_matches": (0, 20),
+    "rag_context_token_budget": (256, 200_000),
+    "rag_multi_query_count": (1, 10),
+    "retrieval_mmr_lambda": (0.0, 1.0),
+    "table_boost": (0.5, 5.0),
+    "max_file_mb": (1, 10_000),
+    "max_pages": (1, 100_000),
+    "max_files_per_batch": (1, 100),
+    "chunk_target_tokens": (50, 8_000),
+    "chunk_overlap_tokens": (0, 4_000),
+    "default_storage_quota_mb": (0, 10_000_000),
+    "embedding_batch_size": (1, 512),
+    "reranker_timeout_s": (1.0, 120.0),
+    "smtp_port": (1, 65_535),
+}
+_URL_SETTINGS = {"llm_base_url", "embedding_base_url", "reranker_base_url", "ocr_base_url"}
+_ENUM_SETTINGS: dict[str, set[str]] = {
+    "embedding_backend": {"hash", "local_model"},
+    "reranker_backend": {"local", "provider"},
+}
+
+
+def _scrub_error(message: str, settings: Any) -> str:
+    cleaned = redact_secrets(" ".join(str(message).split()))
+    for secret_key in ("llm_api_key", "embedding_api_key", "reranker_api_key", "ocr_api_key", "smtp_password"):
+        secret_val = str(getattr(settings, secret_key, "") or "")
+        if len(secret_val) >= 6:
+            cleaned = cleaned.replace(secret_val, "[REDACTED]")
+    return cleaned[:240]
+
+
 def _coerce_setting(key: str, value: Any) -> Any:
     defaults = get_settings()
     current = getattr(defaults, key, None)
@@ -105,15 +187,39 @@ def _coerce_setting(key: str, value: Any) -> Any:
             return value.strip().lower() in {"1", "true", "yes", "on"}
         return bool(value)
     if isinstance(current, int) and not isinstance(current, bool):
-        return int(value)
+        if isinstance(value, bool):
+            raise ValueError("Boolean not allowed for integer setting.")
+        parsed = int(value)
+        if key in _SETTING_BOUNDS:
+            lo, hi = _SETTING_BOUNDS[key]
+            if parsed < lo or parsed > hi:
+                raise ValueError(f"Must be between {int(lo)} and {int(hi)}.")
+        return parsed
     if isinstance(current, float):
-        return float(value)
+        if isinstance(value, bool):
+            raise ValueError("Boolean not allowed for float setting.")
+        parsed_f = float(value)
+        if not math.isfinite(parsed_f):
+            raise ValueError("Must be a finite number.")
+        if key in _SETTING_BOUNDS:
+            lo, hi = _SETTING_BOUNDS[key]
+            if parsed_f < lo or parsed_f > hi:
+                raise ValueError(f"Must be between {lo} and {hi}.")
+        return parsed_f
     if value is None:
         return ""
-    return str(value)
+    text = str(value).strip()
+    if key in _ENUM_SETTINGS and text not in _ENUM_SETTINGS[key]:
+        raise ValueError(f"Must be one of: {', '.join(sorted(_ENUM_SETTINGS[key]))}.")
+    if key in _URL_SETTINGS and text:
+        parsed_url = urlparse(text)
+        if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.hostname:
+            raise ValueError("Must be a valid http:// or https:// URL.")
+    return text
 
 
-def _settings_items(db: Session) -> list[dict[str, Any]]:
+def _settings_items(db: Session, *, actor: User | None = None) -> list[dict[str, Any]]:
+    is_super = actor is not None and actor.role == "super_admin"
     rows = {row.key: row for row in db.scalars(select(SystemSetting)).all()}
     items: list[dict[str, Any]] = []
     for key in DEFAULT_KEYS:
@@ -135,10 +241,21 @@ def _settings_items(db: Session) -> list[dict[str, Any]]:
                 "updated_at": None,
                 "source": "default",
             }
+        if not is_super and key in SECRET_KEYS:
+            is_set = bool(item.get("value"))
+            item["value"] = "[SET]" if is_set else ""
+            item["masked_value"] = "[SET]" if is_set else None
+        elif not is_super and key in SUPER_ADMIN_ONLY_SETTINGS and key in _URL_SETTINGS:
+            item["value"] = "[CONFIGURED]" if item.get("value") else ""
         items.append(item)
     for key, row in rows.items():
         if key not in DEFAULT_KEYS:
-            items.append(setting_out(row) | {"source": "database"})
+            item = setting_out(row) | {"source": "database"}
+            if not is_super and item.get("is_secret"):
+                is_set = bool(item.get("value"))
+                item["value"] = "[SET]" if is_set else ""
+                item["masked_value"] = "[SET]" if is_set else None
+            items.append(item)
     return items
 
 
@@ -147,7 +264,7 @@ def get_admin_settings(
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
-    return {"items": _settings_items(db)}
+    return {"items": _settings_items(db, actor=actor)}
 
 
 @router.patch("/settings")
@@ -160,17 +277,33 @@ def update_admin_settings(
     from app.services.runtime_config import mask_secret
 
     before = get_effective_settings(db)
-    changed: dict[str, Any] = {}
+    coerced: dict[str, Any] = {}
     for key, raw_value in payload.values.items():
         if key not in DEFAULT_KEYS:
             raise HTTPException(status_code=422, detail=f"Unknown setting: {key}.")
-        if key in SECRET_KEYS and isinstance(raw_value, str):
-            if raw_value == "" or raw_value == mask_secret(before.get(key)) or set(raw_value) <= {"•"}:
+        if key in SUPER_ADMIN_ONLY_SETTINGS and actor.role != "super_admin":
+            raise HTTPException(
+                status_code=403,
+                detail="Only a super admin can change provider, email, MFA or rate-limit settings.",
+            )
+        if key in SECRET_KEYS and isinstance(raw_value, str) and raw_value != "":
+            if raw_value == mask_secret(before.get(key)) or set(raw_value) <= {"•"}:
                 continue
         try:
-            value = _coerce_setting(key, raw_value)
+            coerced[key] = _coerce_setting(key, raw_value)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid value for {key}: {exc}")
         except Exception:
             raise HTTPException(status_code=422, detail=f"Invalid value for {key}.")
+    effective_target = int(coerced.get("chunk_target_tokens", before.get("chunk_target_tokens") or 600))
+    effective_overlap = int(coerced.get("chunk_overlap_tokens", before.get("chunk_overlap_tokens") or 100))
+    if effective_overlap >= effective_target:
+        raise HTTPException(
+            status_code=422,
+            detail="chunk_overlap_tokens must be smaller than chunk_target_tokens.",
+        )
+    changed: dict[str, Any] = {}
+    for key, value in coerced.items():
         set_setting(db, key, value, updated_by=actor.id)
         changed[key] = value if key not in SECRET_KEYS else "[REDACTED]"
     record_audit(
@@ -179,7 +312,7 @@ def update_admin_settings(
         action="settings.update",
         target_type="settings",
         target_id="system",
-        before={key: before.get(key) for key in changed},
+        before={key: ("[REDACTED]" if key in SECRET_KEYS else before.get(key)) for key in changed},
         after=changed,
         request=request,
     )
@@ -187,15 +320,17 @@ def update_admin_settings(
     apply_runtime_overrides(db)
     reset_embedder()
     reset_llm()
-    return {"items": _settings_items(db), "updated": list(changed.keys())}
+    return {"items": _settings_items(db, actor=actor), "updated": list(changed.keys())}
 
 
 @router.post("/settings/test-connection")
 def test_connection(
     payload: ConnectionTestRequest,
+    request: Request,
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "admin:settings:test", 20, 900, suffix=actor.id)
     apply_runtime_overrides(db)
     settings = get_settings()
     kind = payload.kind
@@ -233,7 +368,7 @@ def test_connection(
                 "kind": kind,
                 "model": settings.llm_model,
                 "latency_ms": latency_ms,
-                "message": f"LLM provider call failed: {redact_secrets(' '.join(str(exc).split()))[:240]}",
+                "message": f"LLM provider call failed: {_scrub_error(str(exc), settings)}",
             }
         latency_ms = int((time.perf_counter() - started) * 1000)
         return {
@@ -244,8 +379,13 @@ def test_connection(
             "message": f"LLM provider responded in {latency_ms} ms." + (f" Preview: {preview}" if preview else ""),
         }
     if kind == "embedding":
-        base = settings.embedding_base_url or settings.llm_base_url
-        key = settings.embedding_api_key or settings.llm_api_key
+        # Pair base URL and API key per provider so one provider's key is never sent to another host.
+        if settings.embedding_base_url:
+            base = settings.embedding_base_url
+            key = settings.embedding_api_key
+        else:
+            base = settings.llm_base_url
+            key = settings.embedding_api_key or settings.llm_api_key
         if not (base and key and settings.embedding_model):
             if getattr(settings, "embedding_backend", "hash") == "local_model" and getattr(
                 settings, "local_embedding_model", ""
@@ -273,7 +413,7 @@ def test_connection(
                 "kind": kind,
                 "model": settings.embedding_model,
                 "latency_ms": int((time.perf_counter() - started) * 1000),
-                "message": str(exc),
+                "message": _scrub_error(str(exc), settings),
             }
         except Exception as exc:  # network/TLS/client construction failures
             return {
@@ -281,7 +421,7 @@ def test_connection(
                 "kind": kind,
                 "model": settings.embedding_model,
                 "latency_ms": int((time.perf_counter() - started) * 1000),
-                "message": f"Embedding provider call failed: {redact_secrets(' '.join(str(exc).split()))[:240]}",
+                "message": f"Embedding provider call failed: {_scrub_error(str(exc), settings)}",
             }
         latency_ms = int((time.perf_counter() - started) * 1000)
         warnings: list[str] = []
@@ -332,30 +472,26 @@ def reindex_stale_embeddings(
     stale_chunk_docs = select(DocumentChunk.document_id).where(
         or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
     )
-    docs = list(
-        db.scalars(
-            select(Document)
-            .where(
-                Document.status == "ready",
-                or_(
-                    Document.embedding_model.is_(None),
-                    Document.embedding_model != active_model,
-                    Document.id.in_(stale_chunk_docs),
-                ),
-            )
-            .order_by(Document.created_at.asc())
-        ).all()
+    stale_filter = or_(
+        Document.embedding_model.is_(None),
+        Document.embedding_model != active_model,
+        Document.id.in_(stale_chunk_docs),
     )
-    queued: list[str] = []
+    visibility = manageable_owner_clause(actor, Document.user_id)
+    stmt = select(Document).where(
+        Document.status == "ready",
+        stale_filter,
+    )
+    if visibility is not None:
+        stmt = stmt.where(visibility)
+    docs = list(db.scalars(stmt.order_by(Document.created_at.asc())).all())
+    to_enqueue: list[str] = []
     skipped = 0
     for doc in docs:
         if doc.status in PROCESSING_STATUSES or doc.requires_password:
             skipped += 1
             continue
-        if ingestion_manager.enqueue(doc.id):
-            queued.append(doc.id)
-        else:
-            skipped += 1
+        to_enqueue.append(doc.id)
     record_audit(
         db,
         actor=actor,
@@ -363,9 +499,15 @@ def reindex_stale_embeddings(
         target_type="embeddings",
         target_id="all",
         request=request,
-        after={"queued": len(queued), "skipped": skipped, "active_model": active_model},
+        after={"queued": len(to_enqueue), "skipped": skipped, "active_model": active_model},
     )
     db.commit()
+    queued: list[str] = []
+    for doc_id in to_enqueue:
+        if ingestion_manager.enqueue(doc_id):
+            queued.append(doc_id)
+        else:
+            skipped += 1
     return {
         "queued": len(queued),
         "skipped": skipped,
@@ -377,9 +519,11 @@ def reindex_stale_embeddings(
 @router.post("/rag/playground")
 def rag_playground(
     payload: RagPlaygroundRequest,
+    request: Request,
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
+    enforce_rate_limit(request, "admin:rag:playground", 60, 900, suffix=actor.id)
     doc_ids = list(dict.fromkeys(payload.document_ids))
     target_user_id = payload.user_id
     if doc_ids:
@@ -400,6 +544,10 @@ def rag_playground(
                 select(Document.id).where(Document.user_id == target_user_id, Document.status == "ready")
             ).all()
         )
+    target_owner = db.get(User, target_user_id)
+    if target_owner is None:
+        raise HTTPException(status_code=404, detail="Target user not found.")
+    ensure_can_manage_user(actor, target_owner)
     diagnostics = retrieve_diagnostics(
         db,
         user_id=target_user_id,
@@ -427,6 +575,9 @@ def list_feedback(
         .join(User, User.id == Message.user_id)
         .outerjoin(FeedbackReview, FeedbackReview.message_id == Message.id)
     )
+    visibility = manageable_owner_clause(actor, Message.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if kind == "thumbs_down":
         stmt = stmt.where(Message.feedback == -1)
     elif kind == "thumbs_up":
@@ -475,6 +626,11 @@ def update_feedback(
     message = db.get(Message, message_id)
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found.")
+    owner = db.get(User, message.user_id)
+    if owner is not None:
+        ensure_can_manage_user(actor, owner)
+    elif actor.role != "super_admin":
+        raise HTTPException(status_code=403, detail="Only a super admin can modify orphaned message feedback.")
     review = db.scalar(select(FeedbackReview).where(FeedbackReview.message_id == message_id))
     now = utcnow()
     if review is None:
@@ -495,7 +651,11 @@ def update_feedback(
         after={"status": review.status, "admin_note": review.admin_note},
         request=request,
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Feedback review was updated concurrently. Please retry.")
     db.refresh(review)
     return {
         "message_id": message_id,
@@ -554,9 +714,17 @@ def create_prompt_template(
         updated_at=now,
     )
     db.add(template)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A template with this slug already exists.")
     record_audit(db, actor=actor, action="prompt_template.create", target_type="prompt_template", target_id=template.id, after={"slug": template.slug, "title": template.title}, request=request)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A template with this slug already exists.")
     db.refresh(template)
     return {"template": _template_out(template)}
 
@@ -583,7 +751,11 @@ def update_prompt_template(
     template.updated_by = actor.id
     template.updated_at = utcnow()
     record_audit(db, actor=actor, action="prompt_template.update", target_type="prompt_template", target_id=template.id, after={"slug": template.slug, "title": template.title}, request=request)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="A template with this slug already exists.")
     db.refresh(template)
     return {"template": _template_out(template)}
 
@@ -635,7 +807,12 @@ def analytics_timeseries(
     column = _METRIC_COLUMNS[key]
     days = _range_days(range_value)
     start = today_utc() - timedelta(days=days - 1)
-    agg = func.avg(column) if key == "avg_latency_ms" else func.sum(column)
+    agg = (
+        func.sum(UsageDaily.avg_latency_ms * UsageDaily.messages_count)
+        / func.nullif(func.sum(UsageDaily.messages_count), 0)
+        if key == "avg_latency_ms"
+        else func.sum(column)
+    )
     rows = db.execute(
         select(UsageDaily.date, agg).where(UsageDaily.date >= start).group_by(UsageDaily.date).order_by(UsageDaily.date.asc())
     ).all()
@@ -660,7 +837,12 @@ def analytics_top_users(
     column = _METRIC_COLUMNS[key]
     days = _range_days(range_value)
     start = today_utc() - timedelta(days=days - 1)
-    agg = func.avg(column) if key == "avg_latency_ms" else func.sum(column)
+    agg = (
+        func.sum(UsageDaily.avg_latency_ms * UsageDaily.messages_count)
+        / func.nullif(func.sum(UsageDaily.messages_count), 0)
+        if key == "avg_latency_ms"
+        else func.sum(column)
+    )
     value_expr = agg.label("value")
     rows = db.execute(
         select(User, value_expr)
@@ -694,9 +876,12 @@ def system_health_detail(
     try:
         storage_ok, storage_info = storage.health()
     except Exception as exc:
-        storage_ok, storage_info = False, str(exc)
+        logger.warning("Storage health check failed", exc_info=True)
+        storage_ok, storage_info = False, str(exc) if actor.role == "super_admin" else "error"
+    is_super = actor.role == "super_admin"
+    safe_storage_info = str(storage_info) if is_super else ("ok" if storage_ok else "error")
     db_size = 0
-    if not settings.is_postgres:
+    if is_super and not settings.is_postgres:
         from pathlib import Path
         from app.core.db import settings as db_settings
 
@@ -726,8 +911,13 @@ def system_health_detail(
     used_bytes = int(db.scalar(select(func.coalesce(func.sum(Document.size_bytes), 0))) or 0)
     quota_bytes = int(db.scalar(select(func.coalesce(func.sum(User.storage_quota_b), 0))) or 0)
     file_count = 0
-    if isinstance(storage, LocalStorage) and storage.base_dir.exists():
-        file_count = sum(1 for p in storage.base_dir.rglob("*") if p.is_file())
+    if is_super and isinstance(storage, LocalStorage) and storage.base_dir.exists():
+        # Cap directory walk so diagnostics stay responsive on very large local volumes.
+        for idx, p in enumerate(storage.base_dir.rglob("*")):
+            if idx >= 50_000:
+                break
+            if p.is_file():
+                file_count += 1
     counts = {
         "users": int(db.scalar(select(func.count(User.id))) or 0),
         "documents": int(db.scalar(select(func.count(Document.id))) or 0),
@@ -754,7 +944,15 @@ def system_health_detail(
 
     for key in DEFAULT_KEYS:
         value = effective.get(key)
-        safe_settings[key] = mask_secret(value) if key in SECRET_KEYS and value else (None if key in SECRET_KEYS else value)
+        if key in SECRET_KEYS:
+            if is_super:
+                safe_settings[key] = mask_secret(value) if value else None
+            else:
+                safe_settings[key] = "[SET]" if value else None
+        elif not is_super and key in SUPER_ADMIN_ONLY_SETTINGS and key in _URL_SETTINGS:
+            safe_settings[key] = "[CONFIGURED]" if value else None
+        else:
+            safe_settings[key] = value
     diagnostics = {
         "generated_at": iso(utcnow()),
         "version": settings.version,
@@ -764,7 +962,7 @@ def system_health_detail(
         "storage": {
             "backend": settings.storage_backend,
             "healthy": storage_ok,
-            "info": str(storage_info),
+            "info": safe_storage_info,
             "used_bytes": used_bytes,
             "quota_bytes": quota_bytes,
             "file_count": file_count,
@@ -818,7 +1016,7 @@ def system_health_detail(
         "storage": {
             "backend": settings.storage_backend,
             "healthy": storage_ok,
-            "info": str(storage_info),
+            "info": safe_storage_info,
             "used_bytes": used_bytes,
             "quota_bytes": quota_bytes,
             "file_count": file_count,
@@ -835,6 +1033,9 @@ def system_health_detail(
     if download:
         return JSONResponse(
             content=payload,
-            headers={"Content-Disposition": 'attachment; filename="pdfchat-diagnostics.json"'},
+            headers={
+                "Content-Disposition": 'attachment; filename="pdfchat-diagnostics.json"',
+                "Cache-Control": "no-store",
+            },
         )
-    return JSONResponse(content=payload)
+    return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})

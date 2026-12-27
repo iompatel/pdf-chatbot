@@ -57,7 +57,7 @@ def configure_logging(level: str, *, json_logs: bool | None = None) -> None:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.basicConfig(level=getattr(logging, level.upper(), logging.INFO), handlers=[handler], force=True)
     # Keep noisy third-party loggers quiet so document text never ends up in logs.
-    for noisy in ("httpx", "httpcore", "openai", "botocore", "pdfminer", "pdfplumber", "uvicorn.access"):
+    for noisy in ("httpx", "httpcore", "openai", "botocore", "pdfminer", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -94,19 +94,6 @@ async def lifespan(app: FastAPI):
             logger.info("Re-queued %d interrupted ingestion job(s)", recovered)
     except Exception:
         logger.exception("Could not recover pending ingestion jobs")
-    if settings.seed_demo_on_startup and not settings.is_production:
-        try:
-            from app.seed import seed_demo
-
-            result = seed_demo()
-            if result.get("created"):
-                logger.info(
-                    "Demo workspace seeded (%s documents, %s conversations)",
-                    result.get("documents_ready"),
-                    result.get("conversations"),
-                )
-        except Exception:
-            logger.exception("Demo seeding failed; continuing with an empty workspace")
     logger.info(
         "API ready · ai_mode=%s · embedding_mode=%s · db=%s",
         settings.ai_mode,
@@ -129,17 +116,36 @@ def create_app() -> FastAPI:
         openapi_url=None if settings.is_production else "/openapi.json",
     )
 
+    cors_origins = settings.cors_origin_list
+    if "*" in cors_origins:
+        raise RuntimeError(
+            "CORS_ORIGINS must not contain '*' when credentialed CORS (allow_credentials=True) is enabled."
+        )
+
     app.add_middleware(RuntimeConfigMiddleware)
-    app.add_middleware(SecurityMiddleware)
-    app.add_middleware(ObservabilityMiddleware)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origin_list,
+        allow_origins=cors_origins,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-        expose_headers=["Content-Disposition"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-CSRF-Token",
+            "X-Request-ID",
+            "X-API-Key",
+            "X-Share-Password",
+            "Accept",
+        ],
+        expose_headers=[
+            "Content-Disposition",
+            "X-Request-ID",
+            "X-MFA-Required",
+            "X-Share-Password-Required",
+        ],
     )
+    app.add_middleware(SecurityMiddleware)
+    app.add_middleware(ObservabilityMiddleware)
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -165,7 +171,7 @@ def create_app() -> FastAPI:
             content={"detail": "Something went wrong on our side. Please try again."},
         )
 
-    def _health_payload() -> dict:
+    def _health_payload() -> tuple[dict, bool]:
         current = get_settings()
         db_kind = "postgresql" if current.is_postgres else "sqlite"
         db_ok = True
@@ -178,24 +184,39 @@ def create_app() -> FastAPI:
             storage_ok, _info = get_storage().health()
         except Exception:
             storage_ok = False
+        is_ok = db_ok and storage_ok
+        if current.is_production:
+            return (
+                {
+                    "status": "ok" if is_ok else "degraded",
+                    "version": current.version,
+                    "database": "ok" if db_ok else "unavailable",
+                    "storage": "ok" if storage_ok else "unavailable",
+                },
+                is_ok,
+            )
         embedding_model = (
             current.embedding_model
             if current.provider_embedding_enabled
             else f"local-hash-v1 ({current.embedding_dim}d)"
         )
-        return {
-            "status": "ok" if (db_ok and storage_ok) else "degraded",
-            "version": current.version,
-            "environment": current.environment,
-            "database": db_kind if db_ok else "unavailable",
-            "storage": "ok" if storage_ok else "unavailable",
-            "ai_mode": current.ai_mode,
-            "llm_model": current.llm_model if current.llm_enabled else None,
-            "embedding_mode": current.embedding_mode,
-            "embedding_model": embedding_model,
-            "ocr_enabled": ocr_available(),
-            "demo_enabled": not current.is_production,
-        }
+        return (
+            {
+                "status": "ok" if is_ok else "degraded",
+                "version": current.version,
+                "environment": current.environment,
+                "database": db_kind if db_ok else "unavailable",
+                "storage": "ok" if storage_ok else "unavailable",
+                "ai_mode": current.ai_mode,
+                "llm_model": current.llm_model if current.llm_enabled else None,
+                "embedding_mode": current.embedding_mode,
+                "embedding_model": embedding_model,
+                "ocr_enabled": ocr_available(),
+                "max_upload_mb": current.max_file_mb,
+                "max_files_per_batch": current.max_files_per_batch,
+            },
+            is_ok,
+        )
 
     @app.get("/metrics", tags=["ops"])
     @app.get(f"{settings.api_prefix}/metrics", tags=["ops"])
@@ -207,18 +228,28 @@ def create_app() -> FastAPI:
         if not token and current.is_production:
             raise HTTPException(status_code=404, detail="Metrics are disabled.")
         if token:
-            supplied = request.query_params.get("token", "")
             auth = request.headers.get("authorization", "")
-            if auth.lower().startswith("bearer "):
-                supplied = auth[7:].strip()
-            if not hmac.compare_digest(supplied, token):
+            supplied = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+            if not supplied or not hmac.compare_digest(
+                supplied.encode("utf-8"),
+                token.encode("utf-8"),
+            ):
                 raise HTTPException(status_code=403, detail="Invalid metrics token.")
-        return PlainTextResponse(render_prometheus(), media_type="text/plain; version=0.0.4")
+        return PlainTextResponse(
+            render_prometheus(),
+            media_type="text/plain; version=0.0.4",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/health", tags=["ops"])
     @app.get(f"{settings.api_prefix}/health", tags=["ops"])
-    def health() -> dict:
-        return _health_payload()
+    def health() -> JSONResponse:
+        payload, is_ok = _health_payload()
+        return JSONResponse(
+            status_code=200 if is_ok else 503,
+            content=payload,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/", tags=["ops"])
     def root() -> dict:

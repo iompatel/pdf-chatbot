@@ -10,6 +10,7 @@ API_DIR = Path(__file__).resolve().parents[2]
 ROOT_DIR = API_DIR.parent  # repository root (backend/ and frontend/ live here)
 
 DEFAULT_SECRET_KEY = "dev-only-change-me-in-production-7f3b4c1e9a2d"
+DEV_OR_TEST_ENVIRONMENTS = frozenset({"development", "dev", "local", "test"})
 
 
 class Settings(BaseSettings):
@@ -66,6 +67,9 @@ class Settings(BaseSettings):
 
     # Database / storage
     database_url: str = f"sqlite:///{(API_DIR / 'data' / 'pdfchat.db').as_posix()}"
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_pool_recycle_s: int = 1800
     data_dir: str = str(API_DIR / "data")
     storage_backend: str = "local"  # local | s3
     s3_endpoint_url: str | None = None
@@ -126,15 +130,20 @@ class Settings(BaseSettings):
     firebase_service_account_file: str = ""
     firebase_service_account_json: str = ""
 
-    # Demo / seeding
-    seed_demo_on_startup: bool = True
-    demo_email: str = "demo@pdfchat.app"
-    demo_password: str = "Demo1234!"
     version: str = "1.0.0"
 
     @property
+    def normalized_environment(self) -> str:
+        return (self.environment or "").strip().lower()
+
+    @property
+    def is_dev_or_test(self) -> bool:
+        return self.normalized_environment in DEV_OR_TEST_ENVIRONMENTS
+
+    @property
     def is_production(self) -> bool:
-        return self.environment.lower() in {"production", "prod"}
+        """Default-safe: any environment outside dev/local/test gets strict production guardrails."""
+        return not self.is_dev_or_test
 
     @property
     def is_postgres(self) -> bool:
@@ -165,19 +174,30 @@ class Settings(BaseSettings):
 
     @property
     def llm_enabled(self) -> bool:
-        return bool(self.llm_base_url and self.llm_api_key and self.llm_model)
+        return bool(self.llm_base_url.strip() and self.llm_api_key.strip() and self.llm_model.strip())
 
     @property
     def provider_embedding_enabled(self) -> bool:
-        base = self.embedding_base_url or self.llm_base_url
-        key = self.embedding_api_key or self.llm_api_key
-        return bool(base and key and self.embedding_model)
+        if self.embedding_base_url.strip():
+            base = self.embedding_base_url.strip()
+            key = self.embedding_api_key.strip()
+        else:
+            base = self.llm_base_url.strip()
+            key = self.embedding_api_key.strip() or self.llm_api_key.strip()
+        return bool(base and key and self.embedding_model.strip())
 
     @property
     def ocr_provider_enabled(self) -> bool:
-        base = self.ocr_base_url or self.llm_base_url or self.embedding_base_url
-        key = self.ocr_api_key or self.llm_api_key or self.embedding_api_key
-        return bool(base and key and self.ocr_model)
+        if self.ocr_base_url.strip():
+            base = self.ocr_base_url.strip()
+            key = self.ocr_api_key.strip()
+        elif self.llm_base_url.strip():
+            base = self.llm_base_url.strip()
+            key = self.ocr_api_key.strip() or self.llm_api_key.strip()
+        else:
+            base = self.embedding_base_url.strip()
+            key = self.ocr_api_key.strip() or self.embedding_api_key.strip()
+        return bool(base and key and self.ocr_model.strip())
 
     @property
     def firebase_configured(self) -> bool:
@@ -199,11 +219,15 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
+    if "*" in settings.cors_origin_list:
+        raise RuntimeError(
+            "CORS_ORIGINS must not contain '*' when credentialed CORS (allow_credentials=True) is enabled."
+        )
     if settings.is_production:
         if settings.secret_key == DEFAULT_SECRET_KEY or len(settings.secret_key.strip()) < 32:
             raise RuntimeError(
-                "SECRET_KEY must be set to a strong value (32+ characters) when ENVIRONMENT=production."
+                "SECRET_KEY must be set to a strong value (32+ characters) in non-development environments."
             )
         if not settings.cookie_secure:
-            raise RuntimeError("COOKIE_SECURE must be true when ENVIRONMENT=production.")
+            raise RuntimeError("COOKIE_SECURE must be true in non-development environments.")
     return settings

@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { motion } from "framer-motion";
+import { motion } from "motion/react";
 import { FileText, ChevronRight } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { MultiPdfDropzone } from "@/components/pdf/MultiPdfDropzone";
@@ -18,6 +18,7 @@ export default function DashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [startingDocId, setStartingDocId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -31,10 +32,12 @@ export default function DashboardPage() {
   }, [toast]);
 
   useEffect(() => {
-    load();
+    void load();
   }, [load]);
 
   const startChatWithDocs = async (docIds: string[], title?: string) => {
+    if (startingDocId) return;
+    setStartingDocId(docIds[0] || "all");
     try {
       const res = await createConversation({
         title,
@@ -44,6 +47,8 @@ export default function DashboardPage() {
       router.push(`/chat/${res.conversation.id}`);
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setStartingDocId(null);
     }
   };
 
@@ -147,8 +152,8 @@ export default function DashboardPage() {
               {(data?.recent_documents || []).slice(0, 4).map((doc) => (
                 <button
                   key={doc.id}
-                  onClick={() => startChatWithDocs([doc.id], doc.title)}
-                  disabled={doc.status !== "ready"}
+                  onClick={() => void startChatWithDocs([doc.id], doc.title)}
+                  disabled={doc.status !== "ready" || startingDocId !== null}
                   className="ios-card apple-card-hover flex items-start gap-3.5 p-4 text-left disabled:opacity-55"
                 >
                   <div className="flex h-12 w-10 shrink-0 flex-col items-center justify-center rounded-xl bg-[var(--bg-secondary)] border border-[var(--separator)]">

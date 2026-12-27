@@ -26,16 +26,29 @@ from app.core.config import get_settings  # noqa: E402
 from app.core.db import engine  # noqa: E402
 
 HNSW_INDEX = "idx_chunks_embedding_hnsw"
+PGVECTOR_HNSW_MAX_DIM = 2000
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dimension", type=int, required=True, help="Target embedding dimension, e.g. 1024 or 2048.")
+    parser.add_argument(
+        "--dimension",
+        type=int,
+        required=True,
+        help="Target embedding dimension, e.g. 768, 1024, or 1536 (max 2000 for pgvector HNSW).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print SQL without executing it.")
+    parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="Confirm destructive clearing of all stored embeddings without interactive prompt.",
+    )
     args = parser.parse_args(argv)
     dim = args.dimension
-    if dim < 8 or dim > 16000:
-        parser.error("--dimension must be between 8 and 16000.")
+    if dim < 8 or dim > PGVECTOR_HNSW_MAX_DIM:
+        parser.error(
+            f"--dimension must be between 8 and {PGVECTOR_HNSW_MAX_DIM} (pgvector HNSW index limit)."
+        )
 
     settings = get_settings()
     if settings.embedding_dim != dim:
@@ -61,6 +74,19 @@ def main(argv: list[str] | None = None) -> int:
         print(("DRY RUN: " if args.dry_run else "") + statement)
     if args.dry_run:
         return 0
+
+    if not args.confirm:
+        print(
+            "WARNING: This permanently clears ALL stored embeddings and resets embedding_model "
+            "for every document. Ensure you have a database backup before proceeding."
+        )
+        if not sys.stdin.isatty():
+            print("Aborted: pass --confirm to execute non-interactively.", file=sys.stderr)
+            return 1
+        answer = input("Type 'yes' to continue: ").strip().lower()
+        if answer != "yes":
+            print("Aborted.", file=sys.stderr)
+            return 1
 
     with engine.begin() as conn:
         for statement in statements:

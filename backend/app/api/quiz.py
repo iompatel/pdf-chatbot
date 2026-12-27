@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from datetime import timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session, load_only
 
 from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.config import get_settings
@@ -24,8 +25,9 @@ from app.schemas import (
     QuizStats,
     QuizSubmitRequest,
 )
-from app.services.limits import enforce_daily_limit
+from app.services.limits import enforce_daily_limit, refund_daily_limit
 from app.services.llm import get_llm
+from app.services.webhooks import dispatch_event_async
 from app.serializers import iso
 from app.services.quiz_generator import (
     SourceChunk,
@@ -38,6 +40,47 @@ router = APIRouter(prefix="/quiz", tags=["quiz"])
 
 _PASS_THRESHOLD = 70.0
 _CONFIG_FIELDS = set(QuizConfig.model_fields.keys())
+_MAX_QUIZ_CHUNKS = 600
+_MAX_ANSWER_BYTES = 32_768
+_MAX_ANSWER_VALUE_CHARS = 2_000
+
+
+def _validate_answers_payload(raw_answers: dict[str, Any] | None, known_ids: set[str]) -> dict[str, Any]:
+    if not raw_answers:
+        return {}
+    if len(raw_answers) > max(100, len(known_ids) + 20):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Too many answers submitted for this quiz.",
+        )
+    cleaned: dict[str, Any] = {}
+    for qid, value in raw_answers.items():
+        if qid not in known_ids:
+            continue
+        if isinstance(value, str) and len(value) > _MAX_ANSWER_VALUE_CHARS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="An answer exceeds the maximum allowed length.",
+            )
+        if not isinstance(value, (str, int, float, bool, type(None))):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Unsupported answer format.",
+            )
+        cleaned[qid] = value
+    try:
+        encoded = json.dumps(cleaned, allow_nan=False)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid answer payload.",
+        )
+    if len(encoded.encode("utf-8")) > _MAX_ANSWER_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Answer payload is too large.",
+        )
+    return cleaned
 
 
 # --------------------------------------------------------------------------- helpers
@@ -153,7 +196,7 @@ def _resolve_documents(db: Session, user: User, payload: QuizConfig) -> list[Doc
         docs.sort(key=lambda d: order.get(d.id, 10**9))
     elif payload.source_scope == "single_pdf":
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Select at least one PDF to generate a quiz from.",
         )
     elif payload.source_scope == "collection" and payload.collection_id:
@@ -178,10 +221,33 @@ def _load_chunks(
 ) -> tuple[list[SourceChunk], list[dict[str, str]]]:
     doc_ids = [d.id for d in docs]
     title_by_id = {d.id: _display_title(d) for d in docs}
+    per_doc = max(20, _MAX_QUIZ_CHUNKS // max(1, len(doc_ids)))
+    ranked = (
+        select(
+            DocumentChunk.id.label("cid"),
+            func.row_number()
+            .over(partition_by=DocumentChunk.document_id, order_by=DocumentChunk.chunk_index.asc())
+            .label("rn"),
+        )
+        .where(DocumentChunk.document_id.in_(doc_ids))
+        .subquery()
+    )
     rows = db.execute(
         select(DocumentChunk)
-        .where(DocumentChunk.document_id.in_(doc_ids))
+        .join(ranked, ranked.c.cid == DocumentChunk.id)
+        .options(
+            load_only(
+                DocumentChunk.id,
+                DocumentChunk.document_id,
+                DocumentChunk.chunk_index,
+                DocumentChunk.page_number,
+                DocumentChunk.section_title,
+                DocumentChunk.content,
+            )
+        )
+        .where(ranked.c.rn <= per_doc)
         .order_by(DocumentChunk.document_id.asc(), DocumentChunk.chunk_index.asc())
+        .limit(_MAX_QUIZ_CHUNKS)
     ).scalars().all()
     by_doc: dict[str, list[DocumentChunk]] = {doc_id: [] for doc_id in doc_ids}
     for row in rows:
@@ -230,30 +296,35 @@ def generate_quiz_endpoint(
     chunks, sources = _load_chunks(db, user.id, docs)
     if not chunks:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="The selected PDFs have no indexed text yet. Wait for indexing to finish and try again.",
         )
 
+    enforce_daily_limit(db, user, "quiz")
     settings = get_settings()
     llm = get_llm() if settings.llm_enabled else None
-    questions = generate_quiz(
-        chunks,
-        question_count=payload.question_count,
-        difficulty=payload.difficulty,
-        question_type=payload.question_type,
-        llm=llm,
-        llm_question_count=max(1, payload.question_count // 3) if llm else 0,
-    )
+    try:
+        questions = generate_quiz(
+            chunks,
+            question_count=payload.question_count,
+            difficulty=payload.difficulty,
+            question_type=payload.question_type,
+            llm=llm,
+            llm_question_count=max(1, payload.question_count // 3) if llm else 0,
+        )
+    except Exception:
+        refund_daily_limit(db, user.id, "quiz")
+        raise
     if not questions:
+        refund_daily_limit(db, user.id, "quiz")
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
                 "Could not build questions from this selection. "
                 "Try a different question type or include more pages."
             ),
         )
 
-    enforce_daily_limit(db, user, "quiz")
     titles = [s["title"] for s in sources]
     stored_config = payload.model_dump()
     stored_config["source_documents"] = sources
@@ -326,20 +397,23 @@ def quiz_stats(
     user: User = Depends(get_current_user),
 ) -> QuizStats:
     """Aggregate performance across completed quizzes."""
-    attempts = list(
-        db.scalars(
-            select(QuizAttempt).where(QuizAttempt.user_id == user.id, QuizAttempt.status == "completed")
-        ).all()
-    )
-    if not attempts:
+    row = db.execute(
+        select(
+            func.count(QuizAttempt.id),
+            func.coalesce(func.avg(QuizAttempt.percentage), 0.0),
+            func.coalesce(func.max(QuizAttempt.percentage), 0.0),
+            func.coalesce(func.sum(func.coalesce(QuizAttempt.total, 0)), 0),
+            func.coalesce(func.sum(func.coalesce(QuizAttempt.score, 0)), 0),
+        ).where(QuizAttempt.user_id == user.id, QuizAttempt.status == "completed")
+    ).one()
+    if not row[0]:
         return QuizStats()
-    percentages = [float(a.percentage or 0.0) for a in attempts]
     return QuizStats(
-        quizzes_taken=len(attempts),
-        average_score=round(sum(percentages) / len(percentages), 1),
-        best_score=round(max(percentages), 1),
-        questions_answered=sum(int(a.total or len(a.questions or [])) for a in attempts),
-        correct_answers=sum(int(a.score or 0) for a in attempts),
+        quizzes_taken=int(row[0]),
+        average_score=round(float(row[1] or 0.0), 1),
+        best_score=round(float(row[2] or 0.0), 1),
+        questions_answered=int(row[3] or 0),
+        correct_answers=int(row[4] or 0),
     )
 
 
@@ -350,19 +424,36 @@ def save_quiz_progress(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> QuizAttemptOut:
-    """Persist in-progress answers and deadline so a quiz can resume on another device."""
+    """Persist in-progress answers for resume."""
     attempt = _get_attempt(db, user.id, attempt_id)
     if attempt.status == "completed":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This quiz has already been submitted.")
+    now = utcnow()
+    if attempt.deadline_at is not None and now > attempt.deadline_at + timedelta(seconds=30):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The timer for this quiz has expired. Start a new quiz to try again.",
+        )
     known_ids = {str(q.get("id", "")) for q in (attempt.questions or [])}
+    validated = _validate_answers_payload(payload.answers, known_ids)
     merged = dict(attempt.answers or {})
-    for qid, value in (payload.answers or {}).items():
-        if qid in known_ids:
-            if value is None:
-                merged.pop(qid, None)
-            else:
-                merged[qid] = value
-    attempt.answers = merged
+    for qid, value in validated.items():
+        if value is None:
+            merged.pop(qid, None)
+        else:
+            merged[qid] = value
+    result = db.execute(
+        update(QuizAttempt)
+        .where(
+            QuizAttempt.id == attempt.id,
+            QuizAttempt.user_id == user.id,
+            QuizAttempt.status == "in_progress",
+        )
+        .values(answers=merged)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This quiz has already been submitted.")
     db.commit()
     db.refresh(attempt)
     return _attempt_out(attempt)
@@ -405,6 +496,11 @@ def generate_weak_areas_quiz(
             select(Document).where(accessible_documents_clause(user.id), Document.status == "ready")
         ).all()
     )
+    if not docs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No ready PDFs found to drill weak areas.",
+        )
     chunks_all, sources = _load_chunks(db, user.id, docs)
     weak_terms = [w.lower() for topic in weak_topics for w in topic.replace("/", " ").split() if len(w) > 2]
     filtered = [
@@ -416,10 +512,15 @@ def generate_weak_areas_quiz(
         filtered = chunks_all
     if not filtered:
         raise HTTPException(status_code=422, detail="No indexed content available to drill weak areas.")
-    questions = generate_quiz(filtered, question_count=10, difficulty="medium", question_type="mcq")
-    if not questions:
-        raise HTTPException(status_code=422, detail="Could not build questions for your weak areas.")
     enforce_daily_limit(db, user, "quiz")
+    try:
+        questions = generate_quiz(filtered, question_count=10, difficulty="medium", question_type="mcq")
+    except Exception:
+        refund_daily_limit(db, user.id, "quiz")
+        raise
+    if not questions:
+        refund_daily_limit(db, user.id, "quiz")
+        raise HTTPException(status_code=422, detail="Could not build questions for your weak areas.")
     started = utcnow()
     config = QuizConfig(question_count=max(5, min(10, len(questions))), source_scope="all_pdfs")
     stored_config = config.model_dump()
@@ -538,17 +639,14 @@ def submit_quiz(
     questions = attempt.questions or []
     if not questions:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="This quiz has no questions to grade.",
         )
 
     # Keep only responses for questions that belong to this attempt.
     known_ids = {str(q.get("id", "")) for q in questions}
-    raw_answers = payload.answers or {}
-    answers: dict[str, Any] = {}
-    for qid, value in raw_answers.items():
-        if qid in known_ids and value is not None:
-            answers[qid] = value
+    validated = _validate_answers_payload(payload.answers, known_ids)
+    answers: dict[str, Any] = {qid: value for qid, value in validated.items() if value is not None}
 
     now = utcnow()
     if attempt.deadline_at is not None and now > attempt.deadline_at + timedelta(seconds=30):
@@ -559,13 +657,39 @@ def submit_quiz(
     elapsed = max(0, int((now - attempt.started_at).total_seconds())) if attempt.started_at else 0
     result = build_result(attempt.id, questions, answers, elapsed)
 
-    attempt.answers = answers
-    attempt.score = int(result["score"])
-    attempt.total = int(result["total"])
-    attempt.percentage = float(result["percentage"])
-    attempt.completed_at = now
-    attempt.status = "completed"
+    updated = db.execute(
+        update(QuizAttempt)
+        .where(
+            QuizAttempt.id == attempt.id,
+            QuizAttempt.user_id == user.id,
+            QuizAttempt.status == "in_progress",
+        )
+        .values(
+            answers=answers,
+            score=int(result["score"]),
+            total=int(result["total"]),
+            percentage=float(result["percentage"]),
+            completed_at=now,
+            status="completed",
+        )
+    )
+    if updated.rowcount != 1:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This quiz has already been submitted.",
+        )
     db.commit()
+    dispatch_event_async(
+        user.id,
+        "quiz.completed",
+        {
+            "quiz_id": attempt.id,
+            "score": int(result["score"]),
+            "total": int(result["total"]),
+            "percentage": float(result["percentage"]),
+        },
+    )
 
     result["passed"] = result["percentage"] >= _PASS_THRESHOLD
     return QuizResult(**result)

@@ -4,7 +4,7 @@ export default defineConfig({
   worker: defineWorker({
     name: "pdf-chatbot-web",
     entrypoint: "vinext/server/fetch-handler",
-    compatibilityDate: "2026-12-25",
+    compatibilityDate: "2026-12-26",
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",
@@ -19,6 +19,7 @@ export default defineConfig({
       },
       traces: {
         enabled: true,
+        headSamplingRate: 0.05,
       },
     },
     env: {

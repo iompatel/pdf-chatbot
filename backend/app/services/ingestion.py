@@ -5,7 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 
 from app.core.config import get_settings
 from app.core.db import session_scope
@@ -34,21 +34,9 @@ class JobCanceled(Exception):
 
 
 def _notify_document_event(user_id: str, event: str, payload: dict) -> None:
-    def deliver() -> None:
-        try:
-            from app.core.db import SessionLocal
-            from app.services.webhooks import dispatch_event
+    from app.services.webhooks import dispatch_event_async
 
-            db = SessionLocal()
-            try:
-                dispatch_event(db, user_id=user_id, event=event, payload=payload)
-                db.commit()
-            finally:
-                db.close()
-        except Exception:
-            logger.debug("Document event dispatch skipped", exc_info=True)
-
-    threading.Thread(target=deliver, name="pdfchat-webhook", daemon=True).start()
+    dispatch_event_async(user_id, event, payload)
 
 
 def _is_stale_job(db, job: IngestionJob) -> bool:
@@ -58,7 +46,13 @@ def _is_stale_job(db, job: IngestionJob) -> bool:
         .where(
             IngestionJob.document_id == job.document_id,
             IngestionJob.id != job.id,
-            IngestionJob.created_at >= job.created_at,
+            or_(
+                IngestionJob.created_at > job.created_at,
+                and_(
+                    IngestionJob.created_at == job.created_at,
+                    IngestionJob.id > job.id,
+                ),
+            ),
             IngestionJob.status.in_(("queued", "running", "succeeded")),
         )
         .limit(1)
@@ -80,19 +74,38 @@ class IngestionManager:
         self._redis_thread: threading.Thread | None = None
         self._redis_stop = threading.Event()
         self._redis_warned = False
+        self._redis: object | None = None
+        self._redis_url: str = ""
+        self._redis_disabled_until = 0.0
 
     def _redis_client(self):
         settings = get_settings()
-        if not settings.redis_url:
+        url = settings.redis_url or ""
+        if not url:
             return None
+        with self._lock:
+            if self._redis is not None and self._redis_url == url:
+                return self._redis
+            if self._redis_url == url and time.monotonic() < self._redis_disabled_until:
+                return None
         try:
             import redis  # type: ignore[import-not-found]
 
-            return redis.Redis.from_url(settings.redis_url, socket_connect_timeout=1.0, socket_timeout=5.0, decode_responses=True)
+            client = redis.Redis.from_url(url, socket_connect_timeout=1.0, socket_timeout=5.0, decode_responses=True)
+            with self._lock:
+                self._redis = client
+                self._redis_url = url
+                self._redis_disabled_until = 0.0
+            return client
         except Exception as exc:  # pragma: no cover - optional dependency
-            if not self._redis_warned:
-                logger.warning("Redis ingestion queue unavailable; falling back to thread pool: %s", exc)
+            with self._lock:
+                self._redis = None
+                self._redis_url = url
+                self._redis_disabled_until = time.monotonic() + 30.0
+                should_warn = not self._redis_warned
                 self._redis_warned = True
+            if should_warn:
+                logger.warning("Redis ingestion queue unavailable; falling back to thread pool: %s", exc)
             return None
 
     def _ensure_redis_worker(self, client) -> None:
@@ -145,7 +158,7 @@ class IngestionManager:
         settings = get_settings()
         with session_scope() as db:
             doc = db.get(Document, document_id)
-            if doc is None:
+            if doc is None or doc.status == "deleted":
                 return None
             job = IngestionJob(
                 document_id=doc.id,
@@ -159,8 +172,6 @@ class IngestionManager:
             doc.progress_pct = 0
             doc.stage_message = "Queued for indexing"
             doc.error_message = None
-            if password:
-                doc.requires_password = False
             db.flush()
             job_id = job.id
             db.commit()
@@ -213,12 +224,26 @@ class IngestionManager:
     def shutdown(self) -> None:
         self._redis_stop.set()
         with self._lock:
-            if self._executor is not None:
-                self._executor.shutdown(wait=False, cancel_futures=True)
-                self._executor = None
+            executor = self._executor
+            self._executor = None
+            redis_thread = self._redis_thread
             self._redis_thread = None
+            redis_client = self._redis
+            self._redis = None
+            self._redis_url = ""
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
+        if redis_thread is not None and redis_thread is not threading.current_thread():
+            redis_thread.join(timeout=2.0)
+        close_fn = getattr(redis_client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
     def _run_job(self, job_id: str, password: str | None) -> None:
+        # Phase 1: claim the job in a short transaction and release the DB session before I/O.
         with session_scope() as db:
             job = db.get(IngestionJob, job_id)
             doc = db.get(Document, job.document_id) if job else None
@@ -242,61 +267,85 @@ class IngestionManager:
             doc.progress_pct = 5
             doc.stage_message = "Reading document structure"
             doc.error_message = None
-            db.commit()
 
             document_id = doc.id
             user_id = doc.user_id
             title = doc.title
+            original_name = doc.original_name
             storage_key = doc.storage_key
-            try:
-                embedder = get_embedder()
-                if get_settings().is_postgres:
-                    stored_dim = stored_vector_dimension(db)
-                    if stored_dim is not None and stored_dim != int(embedder.dim):
-                        raise EmbeddingProviderError(
-                            f"The database stores vector({stored_dim}) embeddings but the active embedder produces "
-                            f"{embedder.dim}-dimension vectors. Run scripts/reembed_with_new_dimension.py "
-                            f"--dimension {embedder.dim} and reindex your documents."
-                        )
-                data = get_storage().read(storage_key)
-                last_progress = {"at": 0.0}
+            previous_ocr_pages = int(doc.ocr_pages or 0)
+            requires_password_before = bool(doc.requires_password)
+            owner = db.get(User, user_id)
+            user_limits = resolve_user_limits(db, owner) if owner is not None else {}
+            max_pages = user_limits.get("max_pages")
+            stored_dim = stored_vector_dimension(db) if get_settings().is_postgres else None
+            db.commit()
 
-                def progress(stage: str, pct: int) -> None:
-                    now = time.monotonic()
-                    if now - last_progress["at"] < 0.4:
-                        return
-                    last_progress["at"] = now
-                    labels = {
-                        "parsing": "Extracting text, headings & tables",
-                        "ocr": "Running OCR on scanned pages",
-                        "indexing": "Generating embeddings",
-                    }
-                    db.refresh(job)
-                    if job.status == "canceled":
-                        raise JobCanceled()
-                    job.stage = stage
-                    job.progress_pct = pct
-                    doc.status = stage
-                    doc.progress_pct = pct
-                    doc.stage_message = labels.get(stage, stage.title())
-                    db.commit()
+        last_progress = {"at": 0.0}
 
-                owner = db.get(User, user_id)
-                user_limits = resolve_user_limits(db, owner) if owner is not None else {}
-                max_pages = user_limits.get("max_pages")
-                parsed = parse_file(
-                    data,
-                    filename=doc.original_name,
-                    password=password,
-                    progress_callback=progress,
-                    max_pages=max_pages,
+        def progress(stage: str, pct: int) -> None:
+            now = time.monotonic()
+            if now - last_progress["at"] < 0.4:
+                return
+            last_progress["at"] = now
+            labels = {
+                "parsing": "Extracting text, headings & tables",
+                "ocr": "Running OCR on scanned pages",
+                "indexing": "Generating embeddings",
+            }
+            with session_scope() as p_db:
+                cur_job = p_db.get(IngestionJob, job_id)
+                cur_doc = p_db.get(Document, document_id)
+                if cur_job is None or cur_job.status == "canceled" or cur_doc is None or cur_doc.status == "deleted":
+                    raise JobCanceled()
+                cur_job.stage = stage
+                cur_job.progress_pct = pct
+                cur_doc.status = stage
+                cur_doc.progress_pct = pct
+                cur_doc.stage_message = labels.get(stage, stage.title())
+                p_db.commit()
+
+        try:
+            # Phase 2: validate embedder, read storage, and parse/OCR with no DB session held.
+            embedder = get_embedder()
+            if get_settings().is_postgres and stored_dim is not None and stored_dim != int(embedder.dim):
+                raise EmbeddingProviderError(
+                    f"The database stores vector({stored_dim}) embeddings but the active embedder produces "
+                    f"{embedder.dim}-dimension vectors. Run scripts/reembed_with_new_dimension.py "
+                    f"--dimension {embedder.dim} and reindex your documents."
                 )
-                if max_pages is not None and parsed.page_count > int(max_pages):
-                    raise PdfParseError(f"This document exceeds the {max_pages}-page limit for your plan.")
-                if password:
-                    doc.requires_password = False
-                    doc.error_message = None
+            data = get_storage().read(storage_key)
+            parsed = parse_file(
+                data,
+                filename=original_name,
+                password=password,
+                progress_callback=progress,
+                max_pages=max_pages,
+            )
+            if max_pages is not None and parsed.page_count > int(max_pages):
+                raise PdfParseError(f"This document exceeds the {max_pages}-page limit for your plan.")
 
+            chunks = chunk_document(parsed)
+            if not chunks:
+                raise PdfParseError("No readable text could be extracted from this document.")
+            insights = build_insights(chunks, title=title)
+
+            # Phase 3: record parsed metadata & clear requires_password now that parsing succeeded.
+            with session_scope() as db:
+                job = db.get(IngestionJob, job_id)
+                doc = db.get(Document, document_id)
+                if job is None or job.status == "canceled" or doc is None or doc.status == "deleted":
+                    raise JobCanceled()
+                if _is_stale_job(db, job):
+                    job.status = "canceled"
+                    job.stage = "canceled"
+                    job.finished_at = utcnow()
+                    job.error_log = "Superseded by a newer indexing job"
+                    db.commit()
+                    return
+                doc.requires_password = False
+                requires_password_before = False
+                doc.error_message = None
                 job.stage = "indexing"
                 job.progress_pct = 58
                 doc.status = "indexing"
@@ -305,37 +354,48 @@ class IngestionManager:
                 doc.page_count = parsed.page_count
                 doc.is_scanned = parsed.is_scanned
                 doc.ocr_pages = parsed.ocr_pages
-                db.commit()
-
-                chunks = chunk_document(parsed)
-                if not chunks:
-                    raise PdfParseError("No readable text could be extracted from this document.")
-                insights = build_insights(chunks, title=title)
                 doc.summary_text = insights["summary_text"]
                 doc.insights_json = insights["insights_json"]
                 doc.starter_questions = insights["starter_questions"]
+                db.commit()
 
-                texts = [
-                    _embedding_text(title, chunk.section_title, chunk.page_number, chunk.content)
-                    for chunk in chunks
-                ]
-                vectors: list[list[float]] = []
-                batch_size = 32
-                for start in range(0, len(texts), batch_size):
-                    vectors.extend(embedder.embed_documents(texts[start : start + batch_size]))
-                    done = min(len(texts), start + batch_size)
-                    pct = 60 + int(done / max(1, len(texts)) * 32)
-                    db.refresh(job)
-                    if job.status == "canceled":
+            # Phase 4: embed chunks with no DB session held across provider HTTP calls.
+            texts = [
+                _embedding_text(title, chunk.section_title, chunk.page_number, chunk.content)
+                for chunk in chunks
+            ]
+            vectors: list[list[float]] = []
+            batch_size = 32
+            for start in range(0, len(texts), batch_size):
+                batch_texts = texts[start : start + batch_size]
+                batch_vectors = embedder.embed_documents(batch_texts)
+                if len(batch_vectors) != len(batch_texts):
+                    raise EmbeddingProviderError(
+                        f"Embedding provider returned {len(batch_vectors)} vectors for {len(batch_texts)} chunks."
+                    )
+                vectors.extend(batch_vectors)
+                done = min(len(texts), start + batch_size)
+                pct = 60 + int(done / max(1, len(texts)) * 32)
+                with session_scope() as p_db:
+                    cur_job = p_db.get(IngestionJob, job_id)
+                    cur_doc = p_db.get(Document, document_id)
+                    if cur_job is None or cur_job.status == "canceled" or cur_doc is None or cur_doc.status == "deleted":
                         raise JobCanceled()
-                    job.progress_pct = pct
-                    doc.progress_pct = pct
-                    doc.stage_message = f"Embedding passages {done}/{len(texts)}"
-                    db.commit()
+                    cur_job.progress_pct = pct
+                    cur_doc.progress_pct = pct
+                    cur_doc.stage_message = f"Embedding passages {done}/{len(texts)}"
+                    p_db.commit()
 
-                # Replace chunks only after parsing + embedding succeeded.
-                db.refresh(job)
-                if job.status == "canceled":
+            if len(vectors) != len(chunks):
+                raise EmbeddingProviderError(
+                    f"Embedding provider returned {len(vectors)} vectors for {len(chunks)} chunks."
+                )
+
+            # Phase 5: atomically replace chunks only after parsing + embedding succeeded.
+            with session_scope() as db:
+                job = db.get(IngestionJob, job_id)
+                doc = db.get(Document, document_id)
+                if job is None or job.status == "canceled" or doc is None or doc.status == "deleted":
                     raise JobCanceled()
                 if _is_stale_job(db, job):
                     job.status = "canceled"
@@ -375,55 +435,79 @@ class IngestionManager:
                 job.progress_pct = 100
                 job.finished_at = now
                 job.error_log = None
-                increment_usage(db, user_id, ocr_pages=int(parsed.ocr_pages or 0))
+                ocr_delta = max(0, int(parsed.ocr_pages or 0) - previous_ocr_pages)
+                if ocr_delta > 0:
+                    increment_usage(db, user_id, ocr_pages=ocr_delta)
                 db.commit()
-                _notify_document_event(
-                    user_id,
-                    "document.ready",
-                    {"document_id": document_id, "title": title, "status": "ready", "chunk_count": len(chunks)},
-                )
-            except JobCanceled:
-                now = utcnow()
-                if not _is_stale_job(db, job):
-                    doc.status = "failed"
-                    doc.stage_message = "Canceled"
-                    doc.error_message = "Indexing was canceled by an administrator."
-                    doc.updated_at = now
+            _notify_document_event(
+                user_id,
+                "document.ingested",
+                {"document_id": document_id, "title": title, "status": "ready", "chunk_count": len(chunks)},
+            )
+        except JobCanceled:
+            now = utcnow()
+            with session_scope() as db:
+                job = db.get(IngestionJob, job_id)
+                doc = db.get(Document, document_id)
+                if job is not None:
+                    stale = _is_stale_job(db, job)
+                    job.status = "canceled"
+                    job.stage = "canceled"
+                    job.finished_at = now
+                    job.error_log = "Document deleted during indexing" if (doc is None or doc.status == "deleted") else "Canceled by administrator"
+                    if doc is not None and doc.status != "deleted" and not stale:
+                        doc.status = "failed"
+                        doc.stage_message = "Canceled"
+                        doc.error_message = "Indexing was canceled by an administrator."
+                        doc.updated_at = now
+                    db.commit()
+        except (PdfPasswordRequired, PdfInvalidPassword) as exc:
+            self._fail_by_id(job_id, document_id, str(exc), requires_password=True)
+        except (PdfOcrRequired, PdfError, EmbeddingProviderError) as exc:
+            self._fail_by_id(job_id, document_id, str(exc), requires_password=requires_password_before)
+        except Exception:
+            logger.exception("Unexpected ingestion failure for document %s", document_id)
+            self._fail_by_id(
+                job_id,
+                document_id,
+                "Indexing failed unexpectedly. Please retry. If the problem persists, try re-uploading the PDF.",
+                requires_password=requires_password_before,
+            )
+
+    @classmethod
+    def _fail_by_id(cls, job_id: str, document_id: str, message: str, *, requires_password: bool) -> None:
+        with session_scope() as db:
+            job = db.get(IngestionJob, job_id)
+            doc = db.get(Document, document_id)
+            if job is None:
+                return
+            if doc is None or doc.status == "deleted":
                 job.status = "canceled"
                 job.stage = "canceled"
-                job.finished_at = now
-                job.error_log = "Canceled by administrator"
+                job.finished_at = utcnow()
+                job.error_log = "Document deleted during indexing"
                 db.commit()
-            except PdfPasswordRequired as exc:
-                self._fail(db, doc, job, str(exc), requires_password=True)
-            except PdfInvalidPassword as exc:
-                self._fail(db, doc, job, str(exc), requires_password=True)
-            except PdfOcrRequired as exc:
-                self._fail(db, doc, job, str(exc), requires_password=bool(doc.requires_password))
-            except PdfError as exc:
-                self._fail(db, doc, job, str(exc), requires_password=bool(doc.requires_password))
-            except EmbeddingProviderError as exc:
-                self._fail(db, doc, job, str(exc), requires_password=bool(doc.requires_password))
-            except Exception:
-                logger.exception("Unexpected ingestion failure for document %s", document_id)
-                self._fail(
-                    db,
-                    doc,
-                    job,
-                    "Indexing failed unexpectedly. Please retry. If the problem persists, try re-uploading the PDF.",
-                    requires_password=bool(doc.requires_password),
-                )
+                return
+            cls._fail(db, doc, job, message, requires_password=requires_password)
 
     @staticmethod
     def _fail(db, doc: Document, job: IngestionJob, message: str, *, requires_password: bool) -> None:
         now = utcnow()
+        current_doc = db.get(Document, doc.id)
+        if current_doc is None or current_doc.status == "deleted":
+            job.status = "canceled"
+            job.stage = "canceled"
+            job.finished_at = now
+            job.error_log = "Document deleted during indexing"
+            db.commit()
+            return
         stale = _is_stale_job(db, job)
         if not stale:
-            doc.status = "failed"
-            doc.stage_message = "Password required" if requires_password else "Indexing failed"
-            doc.error_message = message
-            doc.requires_password = requires_password
-            doc.updated_at = now
+            current_doc.status = "failed"
+            current_doc.stage_message = "Password required" if requires_password else "Indexing failed"
+            current_doc.error_message = message
+            current_doc.requires_password = requires_password
+            current_doc.updated_at = now
         job.status = "failed"
         job.stage = "failed"
         job.finished_at = now
@@ -436,18 +520,18 @@ class IngestionManager:
         try:
             from app.services.email import send_ingestion_failure_email
 
-            owner = db.get(User, doc.user_id)
+            owner = db.get(User, current_doc.user_id)
             send_ingestion_failure_email(
                 user_email=owner.email if owner is not None else None,
-                document_title=doc.title,
+                document_title=current_doc.title,
                 error=message,
             )
         except Exception:
             logger.debug("Failure email skipped", exc_info=True)
         _notify_document_event(
-            doc.user_id,
+            current_doc.user_id,
             "document.failed",
-            {"document_id": doc.id, "title": doc.title, "status": "failed", "error": message},
+            {"document_id": current_doc.id, "title": current_doc.title, "status": "failed", "error": message},
         )
 
 

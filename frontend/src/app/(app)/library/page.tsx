@@ -1,8 +1,8 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Check,
   FileText,
@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { MultiPdfDropzone } from "@/components/pdf/MultiPdfDropzone";
-import { EmptyState, ModalSheet, StatusBadge } from "@/components/ui/primitives";
+import { EmptyState, ModalSheet, PromptDialog, StatusBadge } from "@/components/ui/primitives";
 import SaveButton from "@/components/kokonutui/save-button";
 import {
   createCollection,
@@ -42,6 +42,9 @@ function LibraryInner() {
   const [collections, setCollections] = useState<Collection[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
+  const [unlockDoc, setUnlockDoc] = useState<PdfDocument | null>(null);
+  const [renameDoc, setRenameDoc] = useState<PdfDocument | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const [query, setQuery] = useState("");
   const [collFilter, setCollFilter] = useState(params.get("collection") || "all");
@@ -52,8 +55,24 @@ function LibraryInner() {
   const [uploadOpen, setUploadOpen] = useState(params.get("upload") === "1");
   const [newCollOpen, setNewCollOpen] = useState(params.get("newCollection") === "1");
   const [newCollName, setNewCollName] = useState("");
+  const loadReqIdRef = useRef(0);
+  const pollDelayRef = useRef(2000);
+
+  const paramCollection = params.get("collection");
+  const paramUpload = params.get("upload");
+  const paramNewCollection = params.get("newCollection");
+  useEffect(() => {
+    setCollFilter(paramCollection || "all");
+  }, [paramCollection]);
+  useEffect(() => {
+    if (paramUpload === "1") setUploadOpen(true);
+  }, [paramUpload]);
+  useEffect(() => {
+    if (paramNewCollection === "1") setNewCollOpen(true);
+  }, [paramNewCollection]);
 
   const loadAll = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
     try {
       const [dRes, cRes] = await Promise.all([
         listDocuments({
@@ -63,17 +82,19 @@ function LibraryInner() {
         }),
         listCollections(),
       ]);
+      if (reqId !== loadReqIdRef.current) return;
       setDocs(dRes.documents);
       setCollections(cRes.collections);
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       toast((err as Error).message || "Failed to load library", "error");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) setLoading(false);
     }
   }, [query, collFilter, sort, toast]);
 
   useEffect(() => {
-    const t = setTimeout(loadAll, 120);
+    const t = setTimeout(() => void loadAll(), 120);
     return () => clearTimeout(t);
   }, [loadAll]);
 
@@ -81,53 +102,117 @@ function LibraryInner() {
     ["queued", "parsing", "ocr", "indexing"].includes(doc.status),
   );
   useEffect(() => {
-    if (!hasProcessing) return;
-    const timer = window.setInterval(() => void loadAll(), 2000);
-    return () => window.clearInterval(timer);
+    if (!hasProcessing) {
+      pollDelayRef.current = 2000;
+      return;
+    }
+    let stopped = false;
+    let timerId: number | null = null;
+
+    const scheduleNext = () => {
+      if (stopped) return;
+      if (timerId !== null) window.clearTimeout(timerId);
+      const delay = pollDelayRef.current;
+      timerId = window.setTimeout(async () => {
+        if (stopped) return;
+        if (!document.hidden) {
+          await loadAll();
+          pollDelayRef.current = Math.min(15000, Math.round(pollDelayRef.current * 1.5));
+        }
+        scheduleNext();
+      }, delay);
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden && !stopped) {
+        pollDelayRef.current = 2000;
+        void loadAll();
+        scheduleNext();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    scheduleNext();
+    return () => {
+      stopped = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [hasProcessing, loadAll]);
 
-  const handleUnlock = async (doc: PdfDocument) => {
-    const password = window.prompt(`Enter the password for “${doc.original_name}”`);
-    if (!password) return;
+  const handleUnlock = (doc: PdfDocument) => {
+    setUnlockDoc(doc);
+  };
+
+  const unlockWithPassword = async (doc: PdfDocument, password: string) => {
+    if (!password || busyAction) return;
+    setBusyAction(true);
     try {
       await unlockDocument(doc.id, password);
+      setUnlockDoc(null);
+      pollDelayRef.current = 2000;
       toast("Document unlocked and queued for indexing", "success");
-      loadAll();
+      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
-  const handleRename = async (doc: PdfDocument) => {
-    const title = window.prompt("New document title", doc.title);
-    if (!title || !title.trim() || title.trim() === doc.title) return;
+  const handleRename = (doc: PdfDocument) => {
+    setRenameDoc(doc);
+  };
+
+  const renameDocumentTo = async (doc: PdfDocument, title: string) => {
+    const trimmed = title.trim();
+    if (!trimmed || trimmed === doc.title) {
+      setRenameDoc(null);
+      return;
+    }
+    if (busyAction) return;
+    setBusyAction(true);
     try {
-      await updateDocument(doc.id, { title: title.trim() });
-      loadAll();
+      await updateDocument(doc.id, { title: trimmed });
+      setRenameDoc(null);
+      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
-  const handleImportUrl = async () => {
-    const url = window.prompt("Paste a public document URL");
-    if (!url || !url.trim()) return;
+  const handleImportUrl = () => {
+    setImportOpen(true);
+  };
+
+  const importFromUrl = async (url: string) => {
+    if (!url.trim() || busyAction) return;
+    setBusyAction(true);
     try {
       await importDocumentFromUrl(url.trim(), collFilter !== "all" ? collFilter : null);
+      setImportOpen(false);
+      pollDelayRef.current = 2000;
       toast("Import started", "success");
-      loadAll();
+      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleZip = async () => {
-    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 0 || busyAction) return;
+    setBusyAction(true);
     try {
       await downloadDocumentsZip(selectedIds);
       toast("ZIP download started", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -135,7 +220,17 @@ function LibraryInner() {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const handleCardKeyDown = (e: React.KeyboardEvent, id: string) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleSelect(id);
+    }
+  };
+
   const handleStartChat = async (ids: string[], compare = false) => {
+    if (busyAction) return;
+    setBusyAction(true);
     try {
       const res = await createConversation({
         title: compare ? `Compare ${ids.length} PDFs` : undefined,
@@ -145,10 +240,13 @@ function LibraryInner() {
       router.push(`/chat/${res.conversation.id}${compare ? "?prompt=compare" : ""}`);
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleExtractAllQA = async (ids: string[]) => {
+    if (busyAction) return;
     setBusyAction(true);
     try {
       const res = await generateQABank(ids, "detailed", 36);
@@ -162,6 +260,7 @@ function LibraryInner() {
   };
 
   const handleCreateQuiz = async (ids: string[]) => {
+    if (busyAction) return;
     setBusyAction(true);
     try {
       const res = await generateQuiz({
@@ -180,66 +279,75 @@ function LibraryInner() {
   };
 
   const handleBatchDelete = async () => {
-    if (!confirm(`Delete ${selectedIds.length} selected PDF(s)?`)) return;
+    if (busyAction || !window.confirm(`Delete ${selectedIds.length} selected PDF(s)?`)) return;
+    setBusyAction(true);
     try {
       await deleteDocuments(selectedIds);
       toast(`Deleted ${selectedIds.length} PDF(s)`, "info");
       setSelectedIds([]);
-      loadAll();
+      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleCreateCollection = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCollName.trim()) return;
+    if (busyAction || !newCollName.trim()) return;
+    setBusyAction(true);
     try {
       await createCollection({ name: newCollName.trim(), color: "#0071E3" });
       toast("Collection created", "success");
       setNewCollName("");
       setNewCollOpen(false);
-      loadAll();
+      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const pendingCollectionName = useRef("");
 
   const handleAssignCollection = async (doc: PdfDocument, collectionId: string | null) => {
-    let targetId = collectionId;
-    if (targetId && !collections.some((c) => c.id === targetId)) {
-      const name = pendingCollectionName.current.trim();
-      pendingCollectionName.current = "";
-      if (!name) {
-        toast("Create the collection from the Library toolbar first.", "info");
-        return;
-      }
-      try {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      let targetId = collectionId;
+      if (targetId && !collections.some((c) => c.id === targetId)) {
+        const name = pendingCollectionName.current.trim();
+        pendingCollectionName.current = "";
+        if (!name) {
+          toast("Create the collection from the Library toolbar first.", "info");
+          return;
+        }
         const created = await createCollection({ name, color: "#0071E3" });
         targetId = created.collection.id;
-      } catch (err) {
-        toast((err as Error).message, "error");
-        return;
       }
-    }
-    try {
       await updateDocument(doc.id, { collection_id: targetId });
       toast(targetId ? "Saved to collection" : "Removed from collection", "success");
-      loadAll();
+      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const readyCount = docs.filter((d) => d.status === "ready").length;
-  const saveCollections = collections.map((c) => ({
-    id: c.id,
-    name: c.name,
-    count: c.doc_count,
-    color: "bg-[var(--bg-secondary)]",
-  }));
+  const saveCollections = useMemo(
+    () =>
+      collections.map((c) => ({
+        id: c.id,
+        name: c.name,
+        count: c.doc_count,
+        color: "bg-[var(--bg-secondary)]",
+      })),
+    [collections],
+  );
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 lg:px-8 space-y-5">
@@ -279,6 +387,7 @@ function LibraryInner() {
             onClick={() => setNewCollOpen(true)}
             className="rounded-full bg-[var(--bg-secondary)] p-1.5 text-[var(--text-secondary)] hover:text-[var(--accent)]"
             title="New collection"
+            aria-label="New collection"
           >
             <FolderPlus className="h-4 w-4" />
           </button>
@@ -304,10 +413,10 @@ function LibraryInner() {
             <option value="pages">Pages</option>
           </select>
           <div className="flex rounded-full bg-[var(--bg-secondary)] p-0.5">
-            <button onClick={() => setViewMode("grid")} className={cn("rounded-full p-1.5", viewMode === "grid" && "bg-[var(--bg-surface)] shadow-sm text-[var(--accent)]")}>
+            <button aria-label="Grid view" onClick={() => setViewMode("grid")} className={cn("rounded-full p-1.5", viewMode === "grid" && "bg-[var(--bg-surface)] shadow-sm text-[var(--accent)]")}>
               <Grid2x2 className="h-3.5 w-3.5" />
             </button>
-            <button onClick={() => setViewMode("list")} className={cn("rounded-full p-1.5", viewMode === "list" && "bg-[var(--bg-surface)] shadow-sm text-[var(--accent)]")}>
+            <button aria-label="List view" onClick={() => setViewMode("list")} className={cn("rounded-full p-1.5", viewMode === "list" && "bg-[var(--bg-surface)] shadow-sm text-[var(--accent)]")}>
               <List className="h-3.5 w-3.5" />
             </button>
           </div>
@@ -378,9 +487,13 @@ function LibraryInner() {
             return (
               <div
                 key={doc.id}
+                role="checkbox"
+                aria-checked={selected}
+                tabIndex={0}
                 onClick={() => toggleSelect(doc.id)}
+                onKeyDown={(e) => handleCardKeyDown(e, doc.id)}
                 className={cn(
-                  "ios-card relative flex cursor-pointer items-start gap-3.5 p-4 transition-all",
+                  "ios-card relative flex cursor-pointer items-start gap-3.5 p-4 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]",
                   selected && "ring-2 ring-[var(--accent)] border-[var(--accent)]",
                 )}
               >
@@ -453,15 +566,36 @@ function LibraryInner() {
             return (
               <div
                 key={doc.id}
+                role="checkbox"
+                aria-checked={selected}
+                tabIndex={0}
                 onClick={() => toggleSelect(doc.id)}
-                className="flex cursor-pointer items-center gap-3 px-4 py-3 hover:bg-[var(--bg-secondary)]/55"
+                onKeyDown={(e) => handleCardKeyDown(e, doc.id)}
+                className="flex cursor-pointer items-center gap-3 px-4 py-3 hover:bg-[var(--bg-secondary)]/55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
               >
                 <div className={cn("flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] border", selected ? "bg-[var(--accent)] border-[var(--accent)] text-white" : "border-[var(--separator)]")}>
                   {selected && <Check className="h-3.5 w-3.5 stroke-[3]" />}
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-[14px] font-semibold">{doc.title}</p>
-                  <p className="text-[12px] text-[var(--text-tertiary)] tabular-nums">{doc.page_count} pages · {formatBytes(doc.size_bytes)}</p>
+                  <p className="text-[12px] text-[var(--text-tertiary)] tabular-nums">{doc.page_count} pages · {doc.collection_name || "General"} · {formatBytes(doc.size_bytes)}</p>
+                </div>
+                <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                  {saveCollections.length > 0 ? (
+                    <SaveButton
+                      key={`list-${doc.id}-${saveCollections.length}`}
+                      collections={saveCollections}
+                      defaultCollection={doc.collection_id || undefined}
+                      defaultSaved={Boolean(doc.collection_id)}
+                      onSave={(id) => void handleAssignCollection(doc, id)}
+                      onMove={(id) => void handleAssignCollection(doc, id)}
+                      onRemove={() => void handleAssignCollection(doc, null)}
+                      onCollectionCreate={(name) => {
+                        pendingCollectionName.current = name;
+                      }}
+                      className="origin-right scale-[0.78]"
+                    />
+                  ) : null}
                 </div>
                 <StatusBadge status={doc.status} isScanned={doc.is_scanned} />
                 {doc.requires_password ? (
@@ -527,15 +661,47 @@ function LibraryInner() {
       </AnimatePresence>
 
       <ModalSheet open={uploadOpen} onClose={() => setUploadOpen(false)} title="Upload Multiple PDFs" maxWidth="max-w-xl">
-        <MultiPdfDropzone collections={collections} defaultCollectionId={collFilter !== "all" ? collFilter : undefined} maxFileSizeMb={system?.max_upload_mb || 50} onUploaded={() => loadAll()} />
+        <MultiPdfDropzone collections={collections} defaultCollectionId={collFilter !== "all" ? collFilter : undefined} maxFileSizeMb={system?.max_upload_mb || 50} onUploaded={() => { pollDelayRef.current = 2000; void loadAll(); }} />
       </ModalSheet>
 
       <ModalSheet open={newCollOpen} onClose={() => setNewCollOpen(false)} title="New Collection" maxWidth="max-w-md">
         <form onSubmit={handleCreateCollection} className="space-y-4">
           <input required autoFocus value={newCollName} onChange={(e) => setNewCollName(e.target.value)} placeholder="e.g., Research, Contracts, Study Notes" className="ios-input w-full px-3.5 py-2.5 text-[14.5px]" />
-          <button type="submit" className="ios-btn-primary w-full rounded-full py-2.5 text-[14.5px]">Create Collection</button>
+          <button type="submit" disabled={busyAction} className="ios-btn-primary w-full rounded-full py-2.5 text-[14.5px] disabled:opacity-50">{busyAction ? "Creating…" : "Create Collection"}</button>
         </form>
       </ModalSheet>
+
+      <PromptDialog
+        open={!!unlockDoc}
+        onClose={() => setUnlockDoc(null)}
+        title={`Unlock “${unlockDoc?.original_name || "document"}”`}
+        description="Enter the PDF password to unlock and index it."
+        inputType="password"
+        placeholder="PDF password"
+        required
+        confirmLabel="Unlock"
+        onSubmit={(value) => (unlockDoc ? unlockWithPassword(unlockDoc, value) : undefined)}
+      />
+      <PromptDialog
+        open={!!renameDoc}
+        onClose={() => setRenameDoc(null)}
+        title="Rename document"
+        defaultValue={renameDoc?.title || ""}
+        required
+        confirmLabel="Save"
+        onSubmit={(value) => (renameDoc ? renameDocumentTo(renameDoc, value) : undefined)}
+      />
+      <PromptDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Import from URL"
+        description="Paste a public PDF or document URL."
+        inputType="url"
+        placeholder="https://example.com/document.pdf"
+        required
+        confirmLabel="Import"
+        onSubmit={(value) => importFromUrl(value)}
+      />
     </div>
   );
 }

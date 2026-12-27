@@ -21,9 +21,9 @@ It runs without API keys: local embeddings and extractive answers work on your m
 
 | Layer | Stack |
 | --- | --- |
-| Frontend | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS v4, framer-motion, react-pdf |
-| Backend | FastAPI, SQLAlchemy 2, Alembic, SQLite (PostgreSQL + pgvector optional), PyMuPDF, pdfplumber, argon2-cffi, PyJWT, optional Redis |
-| Deployment | Docker Compose (web + api + PostgreSQL/pgvector + Redis), see [DEPLOYMENT.md](DEPLOYMENT.md) |
+| Frontend | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS v4, motion, react-pdf |
+| Backend | FastAPI, SQLAlchemy 2, Alembic, SQLite (PostgreSQL + pgvector optional), PyMuPDF, argon2-cffi, PyJWT, optional Redis |
+| Deployment | Docker Compose (web + api + PostgreSQL/pgvector + Redis) or Cloudflare Workers (`vinext`) for web, see [DEPLOYMENT.md](DEPLOYMENT.md) |
 | Retrieval | Local dense embeddings + BM25 keyword search, reciprocal-rank fusion; optional OpenAI-compatible LLM / embeddings / reranker; optional Tesseract or vision-model OCR |
 
 ## Project structure
@@ -52,7 +52,7 @@ It runs without API keys: local embeddings and extractive answers work on your m
 ### Prerequisites
 
 - Python 3.12+
-- Node.js 20+ and npm
+- Node.js 24.12+ and npm (required by Firebase SDK and CI/Docker images)
 
 ### 1. Backend (API)
 
@@ -66,7 +66,6 @@ python run.py
 ```
 
 - API: <http://127.0.0.1:8000> · Swagger docs: <http://127.0.0.1:8000/docs>
-- On first start the demo workspace is seeded automatically (sample PDFs, collections, conversations and a demo account).
 
 ### 2. Frontend (Web)
 
@@ -79,27 +78,17 @@ npm run dev
 - App: <http://localhost:3000>
 - `/api/*` is proxied to `http://127.0.0.1:8000` (override with `API_PROXY_TARGET`).
 
-### Demo account
-
-| Email | Password |
-| --- | --- |
-| `demo@pdfchat.app` | `Demo1234!` |
-
-On the login page, click **Try the demo workspace** to sign in with this account.
-
 ## Configuration
 
 Settings are read from environment variables or `.env` files at the repository root / `backend/.env`. Every setting has a sensible local default.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ENVIRONMENT` | `development` | Set to `production` to disable demo seeding |
+| `ENVIRONMENT` | `development` | Set to `production` to enforce strict production guardrails |
 | `SECRET_KEY` | dev placeholder | JWT signing key — change in production |
 | `DATABASE_URL` | SQLite `backend/data/pdfchat.db` | SQLAlchemy database URL |
 | `DATA_DIR` | `backend/data` | Uploaded files and storage root |
 | `CORS_ORIGINS` / `FRONTEND_URL` | `http://localhost:3000` | Frontend origin(s) |
-| `SEED_DEMO_ON_STARTUP` | `true` | Seed the sample workspace on startup |
-| `DEMO_EMAIL` / `DEMO_PASSWORD` | `demo@pdfchat.app` / `Demo1234!` | Demo account credentials |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | empty | Optional OpenAI-compatible chat model (empty = local extractive mode) |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | empty | Optional embeddings endpoint |
 | `RERANKER_ENABLED` / `RERANKER_BACKEND` / `RERANKER_MODEL` | `false` / `local` / empty | Optional reranking (local cross-encoder or provider `/ranking` endpoint) |
@@ -112,10 +101,12 @@ Settings are read from environment variables or `.env` files at the repository r
 
 The `frontend/` directory contains the Next.js UI backed by this repo's FastAPI API:
 - Auth pages: login (password, Google OAuth, optional Firebase Google sign-in), signup with invite support, forgot/reset password, email verification.
-- Workspace pages: dashboard, library (multi-format upload, processing polling, password-protected PDF unlock, OCR for scanned PDFs), chat (SSE streaming + PDF viewer + citations), global search, compare, All Q&A extraction, quiz, flashcards, study analytics, history, saved notes/share links, workspaces, developer API keys/webhooks, settings (change password, preferences, sessions, delete account).
+- Workspace pages: dashboard, library (multi-format upload, processing polling, password-protected PDF unlock, OCR for scanned PDFs), chat (SSE streaming + PDF viewer + citations), global search, compare, All Q&A extraction, quiz, flashcards, study analytics, history, saved notes/share links, workspaces (incoming/outgoing invites, role management, document sharing), developer API keys/webhooks, settings (change password, 2FA/recovery codes, preferences, sessions, delete account).
 - Admin console: overview, users & quotas (roles, limits), content moderation, ingestion jobs, AI & Plans (provider tests, feedback, templates, announcements, plans), RAG Playground (retrieval tuning), security/audit logs, and RAG Engine & Audit (system limits, storage/embedding diagnostics, OCR status + test, feature flags).
 
-Firebase Authentication is wired in code. See [docs/FIREBASE_AUTH_SETUP.md](docs/FIREBASE_AUTH_SETUP.md) for the keys it needs in `frontend/.env.local` and `backend/.env`.
+Firebase Authentication (including TOTP/recovery-code MFA challenges) is wired in code. See [docs/FIREBASE_AUTH_SETUP.md](docs/FIREBASE_AUTH_SETUP.md) for the keys it needs in `frontend/.env.local` and `backend/.env`, and replace the sample project placeholders in `.firebaserc` / `firebase.json` before deploying.
+
+For Docker Compose, `docker-compose.yml` defaults to `ENVIRONMENT=production` with `COOKIE_SECURE=true` (HTTPS required); for local plain-HTTP testing at `http://localhost:3000`, set `ENVIRONMENT=development` and `COOKIE_SECURE=false` in `.env` (see [DEPLOYMENT.md](DEPLOYMENT.md)).
 
 ## Quiz generator
 
@@ -135,8 +126,10 @@ cd backend
 
 # Frontend typecheck and build
 cd frontend
-npx tsc --noEmit --incremental false
+npm run typecheck
 npm run build
+# Optional Cloudflare Workers (vinext) bundle check:
+# npm run build:vinext
 ```
 
 See [docs/PROJECT_SKILLS_AND_MCP.md](docs/PROJECT_SKILLS_AND_MCP.md) for project skills and MCP setup. For NVIDIA NIM, set `LLM_*`, `EMBEDDING_*`, and `RERANKER_*`. For Redis, set `REDIS_URL` and `INGESTION_MODE=redis` (shared queue, rate limits, and cache). Both are covered in [DEPLOYMENT.md](DEPLOYMENT.md).

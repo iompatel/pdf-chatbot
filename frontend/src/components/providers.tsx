@@ -1,11 +1,34 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { ApiError, apiFetch, setForbiddenHandler, setSessionExpiredHandler } from "@/lib/api";
-import { getMe, getSystemInfo, normalizePreferences } from "@/lib/backend";
-import type { SystemInfo, User } from "@/lib/types";
+import {
+  clearStoredQuizIds,
+  getMeWithMeta,
+  getSystemInfo,
+  normalizePreferences,
+  setActiveUserScope,
+  stopImpersonation as stopImpersonationApi,
+} from "@/lib/backend";
+import type { ImpersonationInfo, SystemInfo, User } from "@/lib/types";
+
+function readStorage(key: string): string | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    if (typeof window !== "undefined") window.localStorage.setItem(key, value);
+  } catch {
+    // ignore storage errors (e.g. private browsing / quota exceeded)
+  }
+}
 
 // --- Theme Context ---
 type ThemeMode = "light" | "dark" | "system";
@@ -47,19 +70,23 @@ export function useToast() {
 // --- Auth Context ---
 interface AuthCtx {
   user: User | null;
+  impersonating: ImpersonationInfo | null;
   system: SystemInfo | null;
   loading: boolean;
   refreshUser: () => Promise<User | null>;
   setUser: React.Dispatch<React.SetStateAction<User | null>>;
+  stopImpersonating: () => Promise<User | null>;
   logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthCtx>({
   user: null,
+  impersonating: null,
   system: null,
   loading: true,
   refreshUser: async () => null,
   setUser: () => {},
+  stopImpersonating: async () => null,
   logout: async () => {},
 });
 
@@ -67,13 +94,37 @@ export function useAuth() {
   return useContext(AuthContext);
 }
 
+function userSnapshotsEqual(a: User | null, b: User): boolean {
+  if (!a) return false;
+  return (
+    a.id === b.id &&
+    a.email === b.email &&
+    a.full_name === b.full_name &&
+    a.avatar_url === b.avatar_url &&
+    a.auth_provider === b.auth_provider &&
+    a.role === b.role &&
+    a.status === b.status &&
+    a.has_password === b.has_password &&
+    a.force_password_reset === b.force_password_reset &&
+    a.email_verified === b.email_verified &&
+    a.storage_quota_b === b.storage_quota_b &&
+    JSON.stringify(a.preferences) === JSON.stringify(b.preferences)
+  );
+}
+
 export function AppProviders({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<ThemeMode>("system");
   const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [user, setUser] = useState<User | null>(null);
+  const [impersonating, setImpersonating] = useState<ImpersonationInfo | null>(null);
   const [system, setSystem] = useState<SystemInfo | null>(null);
   const [loading, setLoading] = useState(true);
+
+  const refreshReqIdRef = useRef(0);
+  const lastForbiddenRefreshRef = useRef(0);
+  const userRef = useRef<User | null>(null);
+  userRef.current = user;
 
   const applyTheme = useCallback((mode: ThemeMode) => {
     const prefersDark =
@@ -85,13 +136,13 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const saved = (localStorage.getItem("pdfchat_theme") as ThemeMode | null) || "system";
+    const saved = (readStorage("pdfchat_theme") as ThemeMode | null) || "system";
     setThemeState(saved);
     applyTheme(saved);
 
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = () => {
-      const current = (localStorage.getItem("pdfchat_theme") as ThemeMode | null) || "system";
+      const current = (readStorage("pdfchat_theme") as ThemeMode | null) || "system";
       if (current === "system") applyTheme("system");
     };
     mq.addEventListener("change", listener);
@@ -101,7 +152,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   const setTheme = useCallback(
     (mode: ThemeMode) => {
       setThemeState(mode);
-      localStorage.setItem("pdfchat_theme", mode);
+      writeStorage("pdfchat_theme", mode);
       applyTheme(mode);
     },
     [applyTheme],
@@ -116,49 +167,71 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshUser = useCallback(async () => {
+    const reqId = ++refreshReqIdRef.current;
     try {
-      const [meUser, systemInfo] = await Promise.all([
-        getMe(),
+      const [meRes, systemInfo] = await Promise.all([
+        getMeWithMeta(),
         getSystemInfo().catch(() => null),
       ]);
+      if (reqId !== refreshReqIdRef.current) return null;
       const normalized = {
-        ...meUser,
-        preferences: normalizePreferences(meUser.preferences as unknown as Record<string, unknown>),
+        ...meRes.user,
+        preferences: normalizePreferences(meRes.user.preferences as unknown as Record<string, unknown>),
       };
-      setUser(normalized);
+      setActiveUserScope(normalized.id, normalized.role ?? "user");
+      setImpersonating(meRes.impersonating);
+      setUser((prev) => (userSnapshotsEqual(prev, normalized) ? prev : normalized));
       if (systemInfo) setSystem(systemInfo);
       if (normalized.preferences?.theme) {
         const pref = normalized.preferences.theme;
         setThemeState(pref);
-        localStorage.setItem("pdfchat_theme", pref);
+        writeStorage("pdfchat_theme", pref);
         applyTheme(pref);
       }
       return normalized;
     } catch (err) {
+      if (reqId !== refreshReqIdRef.current) return null;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setActiveUserScope(null, null);
+        setImpersonating(null);
         setUser(null);
       }
       return null;
     } finally {
-      setLoading(false);
+      if (reqId === refreshReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [applyTheme]);
 
   useEffect(() => {
     setSessionExpiredHandler(() => {
+      refreshReqIdRef.current += 1;
+      setActiveUserScope(null, null);
+      setImpersonating(null);
       setUser(null);
     });
     setForbiddenHandler(() => {
+      const now = Date.now();
+      if (now - lastForbiddenRefreshRef.current < 5000) return;
+      lastForbiddenRefreshRef.current = now;
       void refreshUser();
     });
-    refreshUser();
+    void refreshUser();
     return () => {
       setSessionExpiredHandler(null);
       setForbiddenHandler(null);
     };
   }, [refreshUser]);
 
+  const stopImpersonating = useCallback(async () => {
+    await stopImpersonationApi();
+    return refreshUser();
+  }, [refreshUser]);
+
   const logout = useCallback(async () => {
+    refreshReqIdRef.current += 1;
+    const prevUserId = userRef.current?.id ?? null;
     try {
       await apiFetch("/api/v1/auth/logout", { method: "POST" });
     } catch {
@@ -170,13 +243,18 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    clearStoredQuizIds(prevUserId);
+    setActiveUserScope(null, null);
+    setImpersonating(null);
     setUser(null);
   }, []);
 
   return (
     <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme }}>
       <ToastContext.Provider value={{ toast }}>
-        <AuthContext.Provider value={{ user, system, loading, refreshUser, setUser, logout }}>
+        <AuthContext.Provider
+          value={{ user, impersonating, system, loading, refreshUser, setUser, stopImpersonating, logout }}
+        >
           {children}
           {/* Floating iOS-style toast stack */}
           <div className="pointer-events-none fixed top-4 left-1/2 z-[100] flex -translate-x-1/2 flex-col items-center gap-2 px-4 w-full max-w-sm">

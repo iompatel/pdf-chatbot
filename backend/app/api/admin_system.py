@@ -11,7 +11,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import ensure_can_manage_user, get_current_user, require_admin, require_moderator
+from app.api.deps import (
+    enforce_rate_limit,
+    ensure_can_manage_user,
+    manageable_owner_clause,
+    require_admin,
+    require_moderator,
+)
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.core.security import clear_auth_cookies
@@ -30,6 +36,7 @@ from app.models import (
 )
 from app.serializers import iso
 from app.services.audit import audit_out, record_audit
+from app.services.export import sanitize_csv_cell
 from app.core.sql_utils import like_pattern
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -160,7 +167,7 @@ def admin_overview(
     system = {
         "status": "ok" if storage_ok else "degraded",
         "database": "postgresql" if settings.is_postgres else "sqlite",
-        "storage": "ok" if storage_ok else str(storage_info),
+        "storage": "ok" if storage_ok else ("error" if actor.role != "super_admin" else str(storage_info)),
         "ai_mode": settings.ai_mode,
         "embedding_mode": settings.embedding_mode,
         "llm_model": settings.llm_model if settings.llm_enabled else None,
@@ -252,6 +259,16 @@ def _audit_filters(
     return stmt
 
 
+def _audit_visibility_clause(actor: User):
+    if (actor.role or "user") == "super_admin":
+        return None
+    super_admin_ids = select(User.id).where(User.role == "super_admin")
+    return or_(
+        AuditLog.actor_user_id.is_(None),
+        AuditLog.actor_user_id.not_in(super_admin_ids),
+    )
+
+
 @router.get("/audit-logs")
 def list_audit_logs(
     actor_user_id: str | None = Query(default=None),
@@ -264,7 +281,7 @@ def list_audit_logs(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
-    actor: User = Depends(require_moderator),
+    actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     base = _audit_filters(
         select(AuditLog),
@@ -276,6 +293,9 @@ def list_audit_logs(
         date_from=date_from,
         date_to=date_to,
     )
+    visibility = _audit_visibility_clause(actor)
+    if visibility is not None:
+        base = base.where(visibility)
     total = int(db.scalar(select(func.count()).select_from(base.subquery())) or 0)
     rows = db.scalars(
         base.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(limit).offset(offset)
@@ -290,6 +310,7 @@ def list_audit_logs(
 
 @router.get("/audit-logs/export")
 def export_audit_logs(
+    request: Request,
     format: Literal["csv", "json"] = Query(default="csv"),
     actor_user_id: str | None = Query(default=None),
     action: str | None = Query(default=None, max_length=100),
@@ -299,8 +320,9 @@ def export_audit_logs(
     date_from: date | None = Query(default=None),
     date_to: date | None = Query(default=None),
     db: Session = Depends(get_db),
-    actor: User = Depends(require_moderator),
+    actor: User = Depends(require_admin),
 ) -> Response:
+    enforce_rate_limit(request, "admin:audit:export", 20, 3600, suffix=actor.id)
     stmt = _audit_filters(
         select(AuditLog),
         actor_user_id=actor_user_id,
@@ -311,12 +333,18 @@ def export_audit_logs(
         date_from=date_from,
         date_to=date_to,
     )
+    visibility = _audit_visibility_clause(actor)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     rows = db.scalars(stmt.order_by(AuditLog.created_at.desc()).limit(10000)).all()
     items = [audit_out(entry) for entry in rows]
     if format == "json":
         return JSONResponse(
             content={"exported_at": iso(utcnow()), "items": items},
-            headers={"Content-Disposition": 'attachment; filename="pdfchat-audit-logs.json"'},
+            headers={
+                "Content-Disposition": 'attachment; filename="pdfchat-audit-logs.json"',
+                "Cache-Control": "no-store",
+            },
         )
     buffer = io.StringIO()
     fieldnames = [
@@ -337,7 +365,7 @@ def export_audit_logs(
     for item in items:
         writer.writerow(
             {
-                key: (
+                key: sanitize_csv_cell(
                     json.dumps(item.get(key), ensure_ascii=False)
                     if key in {"before_json", "after_json"} and item.get(key) is not None
                     else ("" if item.get(key) is None else item.get(key))
@@ -373,6 +401,9 @@ def list_admin_sessions(
         .join(User, User.id == UserSession.user_id)
         .where(UserSession.revoked_at.is_(None), UserSession.expires_at > now)
     )
+    visibility = manageable_owner_clause(actor, UserSession.user_id)
+    if visibility is not None:
+        stmt = stmt.where(visibility)
     if user_id:
         stmt = stmt.where(UserSession.user_id == user_id)
     if search and search.strip():

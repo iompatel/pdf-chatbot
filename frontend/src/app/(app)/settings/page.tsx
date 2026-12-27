@@ -3,25 +3,36 @@
 import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth, useTheme, useToast } from "@/components/providers";
-import { ModalSheet, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
-import AvatarPicker from "@/components/kokonutui/avatar-picker";
+import { ModalSheet, PromptDialog, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
 import UndoButton from "@/components/kokonutui/undo-button";
+import { apiFetch } from "@/lib/api";
 import {
   changePassword,
   deleteAccount,
   downloadAccountExport,
   listSessions,
+  listShares,
   mfaDisable,
   mfaEnable,
-  mfaSetup,
   mfaStatus,
   requestEmailVerification,
   revokeSession as revokeSessionApi,
+  revokeShare,
   updatePreferences,
   updateProfile,
 } from "@/lib/backend";
-import type { SessionInfo, User } from "@/lib/types";
+import type { SessionInfo, ShareLinkInfo } from "@/lib/types";
 import { formatRelativeTime, getInitials } from "@/lib/utils";
+
+function safeHttpUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
 
 export default function SettingsPage() {
   const { user, system, setUser, refreshUser, logout } = useAuth();
@@ -29,46 +40,122 @@ export default function SettingsPage() {
   const { toast } = useToast();
   const router = useRouter();
 
-  const [strictGrounding, setStrictGrounding] = useState(user?.preferences?.strict_grounding ?? true);
-  const [inlineCitations, setInlineCitations] = useState(user?.preferences?.inline_citations ?? true);
-  const [topK, setTopK] = useState(user?.preferences?.top_k ?? 6);
+  const userId = user?.id;
+  const userFullName = user?.full_name || "";
+  const userStrictGrounding = user?.preferences?.strict_grounding ?? true;
+  const userInlineCitations = user?.preferences?.inline_citations ?? true;
+  const userTopK = user?.preferences?.top_k ?? 6;
+  const userAvatarUrl = safeHttpUrl(user?.avatar_url);
+
+  const [strictGrounding, setStrictGrounding] = useState(userStrictGrounding);
+  const [inlineCitations, setInlineCitations] = useState(userInlineCitations);
+  const [topK, setTopK] = useState(userTopK);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [shares, setShares] = useState<ShareLinkInfo[]>([]);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwBusy, setPwBusy] = useState(false);
-  const [displayName, setDisplayName] = useState(user?.full_name || "");
+  const [displayName, setDisplayName] = useState(userFullName);
   const [nameBusy, setNameBusy] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
+  const [avatarUrlInput, setAvatarUrlInput] = useState(user?.avatar_url || "");
   const [avatarBusy, setAvatarBusy] = useState(false);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
   const [verifyUrl, setVerifyUrl] = useState("");
+  const [verifyingEmail, setVerifyingEmail] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
   const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [mfaRemainingCodes, setMfaRemainingCodes] = useState<number | null>(null);
   const [mfaPending, setMfaPending] = useState<{ secret: string; otpauth_url: string; recovery_codes: string[] } | null>(null);
+  const [mfaNewRecoveryCodes, setMfaNewRecoveryCodes] = useState<string[] | null>(null);
   const [mfaCode, setMfaCode] = useState("");
   const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaSetupOpen, setMfaSetupOpen] = useState(false);
+  const [mfaSetupPassword, setMfaSetupPassword] = useState("");
+  const [mfaSetupError, setMfaSetupError] = useState<string | null>(null);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [mfaDisableOpen, setMfaDisableOpen] = useState(false);
+  const [mfaDisablePassword, setMfaDisablePassword] = useState("");
+  const [mfaDisableMethod, setMfaDisableMethod] = useState<"code" | "recovery">("code");
+  const [mfaDisableInput, setMfaDisableInput] = useState("");
+  const [mfaDisableError, setMfaDisableError] = useState<string | null>(null);
+  const [mfaRegenOpen, setMfaRegenOpen] = useState(false);
+  const [mfaRegenPassword, setMfaRegenPassword] = useState("");
+  const [mfaRegenMethod, setMfaRegenMethod] = useState<"code" | "recovery">("code");
+  const [mfaRegenInput, setMfaRegenInput] = useState("");
+  const [mfaRegenError, setMfaRegenError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (user) {
-      setStrictGrounding(user.preferences?.strict_grounding ?? true);
-      setInlineCitations(user.preferences?.inline_citations ?? true);
-      setTopK(user.preferences?.top_k ?? 6);
-      setDisplayName(user.full_name);
-    }
-    listSessions()
-      .then((items) => setSessions(items))
-      .catch(() => {});
-    mfaStatus()
-      .then((data) => setMfaEnabled(Boolean(data.enabled)))
-      .catch(() => {});
-  }, [user]);
+    setStrictGrounding(userStrictGrounding);
+    setInlineCitations(userInlineCitations);
+    setTopK(userTopK);
+  }, [userStrictGrounding, userInlineCitations, userTopK]);
 
-  const savePrefs = async (patch: Record<string, unknown>) => {
+  useEffect(() => {
+    setDisplayName(userFullName);
+  }, [userFullName]);
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [userAvatarUrl]);
+
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    listSessions()
+      .then((items) => {
+        if (!cancelled) setSessions(items);
+      })
+      .catch((err) => {
+        if (!cancelled) toast((err as Error).message || "Failed to load active devices", "error");
+      });
+    listShares()
+      .then((items) => {
+        if (!cancelled) setShares(items);
+      })
+      .catch((err) => {
+        if (!cancelled) toast((err as Error).message || "Failed to load shared links", "error");
+      });
+    mfaStatus()
+      .then((data) => {
+        if (cancelled) return;
+        setMfaEnabled(Boolean(data.enabled));
+        setMfaRequired(Boolean(data.required));
+        setMfaRemainingCodes(
+          typeof data.remaining_recovery_codes === "number" ? data.remaining_recovery_codes : null,
+        );
+      })
+      .catch((err) => {
+        if (!cancelled) toast((err as Error).message || "Failed to load 2FA status", "error");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, toast]);
+
+  const copyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast(`${label} copied`, "success");
+    } catch {
+      toast("Clipboard access unavailable", "error");
+    }
+  };
+
+  const savePrefs = async (
+    patch: Record<string, unknown>,
+    rollback?: () => void,
+  ) => {
     try {
       const updated = await updatePreferences(patch);
       setUser(updated);
       toast("Preferences saved", "success");
     } catch (err) {
+      rollback?.();
       toast((err as Error).message, "error");
     }
   };
@@ -83,19 +170,50 @@ export default function SettingsPage() {
     }
   };
 
-  const handleDeleteAccount = async () => {
-    if (!confirm("Delete your account, all PDFs, vectors, and chat history permanently?")) return;
+  const handleRevokeShare = async (id: string) => {
+    if (revokingShareId) return;
+    if (!window.confirm("Revoke this share link?")) return;
+    setRevokingShareId(id);
     try {
-      const password = user?.has_password
-        ? window.prompt("Confirm your password to delete your account") || ""
-        : undefined;
-      if (user?.has_password && !password) return;
-      await deleteAccount(password);
+      await revokeShare(id);
+      setShares((prev) =>
+        prev.map((item) =>
+          item.id === id ? { ...item, active: false, revoked_at: new Date().toISOString() } : item,
+        ),
+      );
+      toast("Share link revoked", "info");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setRevokingShareId(null);
+    }
+  };
+
+  const performDeleteAccount = async (confirmation: string) => {
+    const value = user?.has_password ? confirmation : confirmation.trim();
+    if (!value) {
+      toast(
+        user?.has_password
+          ? "Enter your password to confirm account deletion."
+          : "Type your account email to confirm account deletion.",
+        "error",
+      );
+      return;
+    }
+    try {
+      await deleteAccount(value);
+      setDeleteOpen(false);
+      await logout().catch(() => {});
       setUser(null);
       router.replace("/login");
     } catch (err) {
       toast((err as Error).message, "error");
     }
+  };
+
+  const handleDeleteAccount = () => {
+    if (!window.confirm("Delete your account, all PDFs, vectors, and chat history permanently?")) return;
+    setDeleteOpen(true);
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -131,10 +249,15 @@ export default function SettingsPage() {
 
   const handleSaveName = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (nameBusy || displayName.trim().length < 2) return;
+    if (nameBusy) return;
+    const trimmed = displayName.trim();
+    if (trimmed.length < 2) {
+      toast("Display name must be at least 2 characters.", "error");
+      return;
+    }
     setNameBusy(true);
     try {
-      const updated = await updateProfile(displayName.trim());
+      const updated = await updateProfile(trimmed);
       setUser(updated);
       toast("Profile updated", "success");
     } catch (err) {
@@ -144,15 +267,21 @@ export default function SettingsPage() {
     }
   };
 
-  const handleSaveAvatar = async (value: { seed: string; displayName: string }) => {
+  const handleSaveAvatarUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (avatarBusy) return;
+    const trimmed = avatarUrlInput.trim();
+    if (trimmed && !safeHttpUrl(trimmed)) {
+      toast("Avatar URL must be a valid http:// or https:// URL.", "error");
+      return;
+    }
     setAvatarBusy(true);
     try {
-      const url = `https://api.dicebear.com/9.x/notionists/svg?seed=${encodeURIComponent(value.seed)}&backgroundColor=e5e5e5`;
-      const updated = await updateProfile((user?.full_name || displayName || value.displayName).trim(), url);
+      const updated = await updateProfile((user?.full_name || displayName || "User").trim(), trimmed || null);
       setUser(updated);
+      setAvatarLoadFailed(false);
       setAvatarOpen(false);
-      toast("Avatar updated", "success");
+      toast(trimmed ? "Avatar updated" : "Avatar removed", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -160,40 +289,104 @@ export default function SettingsPage() {
     }
   };
 
+  const handleRemoveAvatar = async () => {
+    if (avatarBusy) return;
+    setAvatarBusy(true);
+    try {
+      const updated = await updateProfile((user?.full_name || displayName || "User").trim(), null);
+      setUser(updated);
+      setAvatarUrlInput("");
+      setAvatarLoadFailed(false);
+      setAvatarOpen(false);
+      toast("Avatar removed", "info");
+    } catch (err) {
+      toast((err as Error).message, "error");
+    } finally {
+      setAvatarBusy(false);
+    }
+  };
+
+  const handleExportData = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      await downloadAccountExport();
+      toast("Account export downloaded", "success");
+    } catch (err) {
+      toast((err as Error).message || "Export failed", "error");
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleVerifyRequest = async () => {
+    if (verifyingEmail) return;
+    setVerifyingEmail(true);
     try {
       const res = await requestEmailVerification();
       const localUrl =
         res.verify_token && typeof window !== "undefined"
           ? `${window.location.origin}/verify-email?token=${encodeURIComponent(res.verify_token)}`
           : "";
-      setVerifyUrl(localUrl || res.verify_url || "");
+      setVerifyUrl(safeHttpUrl(localUrl || res.verify_url || "") || "");
       toast(res.message || "Verification email sent", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setVerifyingEmail(false);
     }
   };
 
-  const handleMfaSetup = async () => {
+  const startMfaSetupFlow = () => {
+    if (user?.has_password) {
+      setMfaSetupPassword("");
+      setMfaSetupError(null);
+      setMfaSetupOpen(true);
+      return;
+    }
+    void runMfaSetup();
+  };
+
+  const runMfaSetup = async (password?: string) => {
+    if (mfaBusy) return;
+    if (user?.has_password && !password) {
+      setMfaSetupError("Enter your current password to begin 2FA setup.");
+      return;
+    }
     setMfaBusy(true);
+    setMfaSetupError(null);
     try {
-      const data = await mfaSetup();
+      const data = await apiFetch<{ secret: string; otpauth_url: string; recovery_codes: string[] }>(
+        "/api/v1/mfa/setup",
+        {
+          method: "POST",
+          body: JSON.stringify(password ? { password } : {}),
+        },
+      );
       setMfaPending(data);
+      setMfaSetupOpen(false);
+      setMfaSetupPassword("");
     } catch (err) {
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Could not start 2FA setup.";
+      setMfaSetupError(msg);
+      toast(msg, "error");
     } finally {
       setMfaBusy(false);
     }
   };
 
   const handleMfaEnable = async () => {
-    if (!mfaCode.trim()) return;
+    if (!mfaCode.trim() || mfaBusy) return;
     setMfaBusy(true);
     try {
       await mfaEnable(mfaCode.trim());
       setMfaEnabled(true);
       setMfaPending(null);
       setMfaCode("");
+      const statusData = await mfaStatus().catch(() => null);
+      if (statusData && typeof statusData.remaining_recovery_codes === "number") {
+        setMfaRemainingCodes(statusData.remaining_recovery_codes);
+      }
       toast("Two-factor authentication enabled", "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -202,20 +395,105 @@ export default function SettingsPage() {
     }
   };
 
-  const handleMfaDisable = async () => {
-    const code = window.prompt("Enter an authenticator code or password to disable 2FA") || "";
-    if (!code) return;
+  const handleMfaDisable = () => {
+    setMfaDisablePassword("");
+    setMfaDisableMethod("code");
+    setMfaDisableInput("");
+    setMfaDisableError(null);
+    setMfaDisableOpen(true);
+  };
+
+  const disableMfaWithFactors = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mfaBusy) return;
+    const secondFactor = mfaDisableInput.trim();
+    if (user?.has_password && !mfaDisablePassword) {
+      setMfaDisableError("Enter your current password.");
+      return;
+    }
+    if (!secondFactor) {
+      setMfaDisableError(
+        mfaDisableMethod === "code" ? "Enter your 6-digit authenticator code." : "Enter a recovery code.",
+      );
+      return;
+    }
     setMfaBusy(true);
+    setMfaDisableError(null);
     try {
-      await mfaDisable(/^\d{6}$/.test(code.trim()) ? { code: code.trim() } : { password: code });
+      const payload: { password?: string; code?: string; recovery_code?: string } = {};
+      if (user?.has_password) payload.password = mfaDisablePassword;
+      if (mfaDisableMethod === "recovery") payload.recovery_code = secondFactor;
+      else payload.code = secondFactor;
+      await mfaDisable(payload);
       setMfaEnabled(false);
+      setMfaRemainingCodes(0);
+      setMfaDisableOpen(false);
+      setMfaDisablePassword("");
+      setMfaDisableInput("");
       toast("Two-factor authentication disabled", "info");
     } catch (err) {
-      toast((err as Error).message, "error");
+      const message = (err as Error).message || "Could not disable two-factor authentication.";
+      setMfaDisableError(message);
+      toast(message, "error");
     } finally {
       setMfaBusy(false);
     }
   };
+
+  const handleMfaRegenOpen = () => {
+    setMfaRegenPassword("");
+    setMfaRegenMethod("code");
+    setMfaRegenInput("");
+    setMfaRegenError(null);
+    setMfaRegenOpen(true);
+  };
+
+  const regenerateRecoveryCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mfaBusy) return;
+    const secondFactor = mfaRegenInput.trim();
+    if (user?.has_password && !mfaRegenPassword) {
+      setMfaRegenError("Enter your current password.");
+      return;
+    }
+    if (!secondFactor) {
+      setMfaRegenError(
+        mfaRegenMethod === "code" ? "Enter your 6-digit authenticator code." : "Enter a recovery code.",
+      );
+      return;
+    }
+    setMfaBusy(true);
+    setMfaRegenError(null);
+    try {
+      const payload: { password?: string; code?: string; recovery_code?: string } = {};
+      if (user?.has_password) payload.password = mfaRegenPassword;
+      if (mfaRegenMethod === "recovery") payload.recovery_code = secondFactor;
+      else payload.code = secondFactor;
+      const res = await apiFetch<{ recovery_codes: string[] }>("/api/v1/mfa/recovery-codes", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      setMfaNewRecoveryCodes(res.recovery_codes || []);
+      setMfaRemainingCodes((res.recovery_codes || []).length);
+      setMfaRegenOpen(false);
+      setMfaRegenPassword("");
+      setMfaRegenInput("");
+      toast("Recovery codes regenerated", "success");
+    } catch (err) {
+      const msg = (err as Error).message || "Could not regenerate recovery codes.";
+      setMfaRegenError(msg);
+      toast(msg, "error");
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const providerLabel =
+    user?.auth_provider === "google"
+      ? "Google OAuth 2.0"
+      : user?.auth_provider === "firebase"
+        ? "Firebase Auth"
+        : "Email & Password";
 
   return (
     <div className="mx-auto w-full max-w-5xl px-4 py-6 sm:px-7 lg:px-8 space-y-6">
@@ -234,16 +512,21 @@ export default function SettingsPage() {
           <div className="ios-card flex items-center gap-4 p-5">
             <button
               type="button"
-              onClick={() => setAvatarOpen(true)}
+              onClick={() => {
+                setAvatarUrlInput(user?.avatar_url || "");
+                setAvatarOpen(true);
+              }}
               className="relative flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[var(--accent)] text-[22px] font-semibold text-white transition hover:opacity-90"
               aria-label="Change avatar"
             >
               {user ? getInitials(user.full_name) : "U"}
-              {user?.avatar_url && (
-                <span
-                  aria-hidden
-                  className="absolute inset-0 bg-cover bg-center"
-                  style={{ backgroundImage: `url("${user.avatar_url}")` }}
+              {userAvatarUrl && !avatarLoadFailed && (
+                <img
+                  src={userAvatarUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  onError={() => setAvatarLoadFailed(true)}
+                  className="absolute inset-0 h-full w-full object-cover"
                 />
               )}
             </button>
@@ -262,7 +545,10 @@ export default function SettingsPage() {
             </div>
             <button
               type="button"
-              onClick={() => setAvatarOpen(true)}
+              onClick={() => {
+                setAvatarUrlInput(user?.avatar_url || "");
+                setAvatarOpen(true);
+              }}
               className="ios-btn-secondary shrink-0 px-3.5 py-2 text-[12px] font-medium"
             >
               Change avatar
@@ -279,8 +565,9 @@ export default function SettingsPage() {
                 layoutId="settings-theme-match"
                 value={theme}
                 onChange={(m) => {
+                  const prevTheme = theme;
                   setTheme(m);
-                  savePrefs({ theme: m });
+                  void savePrefs({ theme: m }, () => setTheme(prevTheme));
                 }}
                 options={[
                   { value: "light", label: "Light" },
@@ -303,7 +590,11 @@ export default function SettingsPage() {
                 </div>
                 <ToggleSwitch
                   checked={strictGrounding}
-                  onChange={(v) => { setStrictGrounding(v); savePrefs({ strict_grounding: v }); }}
+                  onChange={(v) => {
+                    const prev = strictGrounding;
+                    setStrictGrounding(v);
+                    void savePrefs({ strict_grounding: v }, () => setStrictGrounding(prev));
+                  }}
                 />
               </div>
 
@@ -314,7 +605,13 @@ export default function SettingsPage() {
                 </div>
                 <select
                   value={topK}
-                  onChange={(e) => { const n = Number(e.target.value); setTopK(n); savePrefs({ top_k: n }); }}
+                  aria-label="Top-K chunks"
+                  onChange={(e) => {
+                    const prev = topK;
+                    const n = Number(e.target.value);
+                    setTopK(n);
+                    void savePrefs({ top_k: n }, () => setTopK(prev));
+                  }}
                   className="rounded-lg bg-transparent text-[14px] font-semibold text-[var(--accent)] outline-none cursor-pointer"
                 >
                   {[4, 6, 8, 10].map((n) => <option key={n} value={n}>{n}</option>)}
@@ -328,7 +625,11 @@ export default function SettingsPage() {
                 </div>
                 <ToggleSwitch
                   checked={inlineCitations}
-                  onChange={(v) => { setInlineCitations(v); savePrefs({ inline_citations: v }); }}
+                  onChange={(v) => {
+                    const prev = inlineCitations;
+                    setInlineCitations(v);
+                    void savePrefs({ inline_citations: v }, () => setInlineCitations(prev));
+                  }}
                 />
               </div>
             </div>
@@ -344,18 +645,22 @@ export default function SettingsPage() {
             <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
               <div className="flex items-center justify-between px-4 py-3.5">
                 <div>
-                  <p className="text-[14.5px] font-semibold">Google Account</p>
+                  <p className="text-[14.5px] font-semibold">{providerLabel}</p>
                   <p className="text-[12px] text-[var(--text-tertiary)]">{user?.email}</p>
                 </div>
-                <span className={system?.google_oauth_configured || system?.firebase_auth_configured ? "rounded-full bg-[var(--success-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--success)]" : "rounded-full bg-[var(--warning-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--warning)]"}>
-                  {system?.firebase_auth_configured ? "Firebase Ready" : system?.google_oauth_configured ? "Connected" : "Setup Pending"}
-                </span>
+                {user?.auth_provider === "google" || user?.auth_provider === "firebase" ? (
+                  <span className={system?.google_oauth_configured || system?.firebase_auth_configured ? "rounded-full bg-[var(--success-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--success)]" : "rounded-full bg-[var(--warning-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--warning)]"}>
+                    {system?.firebase_auth_configured ? "Firebase Ready" : system?.google_oauth_configured ? "Connected" : "Setup Pending"}
+                  </span>
+                ) : (
+                  <span className={user?.email_verified ? "rounded-full bg-[var(--success-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--success)]" : "rounded-full bg-[var(--warning-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--warning)]"}>
+                    {user?.email_verified ? "Verified" : "Unverified"}
+                  </span>
+                )}
               </div>
               <div className="flex items-center justify-between px-4 py-3.5 text-[14px]">
                 <span className="font-semibold">Sign-in method</span>
-                <span className="text-[var(--text-secondary)]">
-                  {user?.auth_provider === "google" ? "Google OAuth 2.0" : user?.auth_provider === "firebase" ? "Firebase Auth" : "Email & Password"}
-                </span>
+                <span className="text-[var(--text-secondary)]">{providerLabel}</span>
               </div>
             </div>
           </section>
@@ -370,13 +675,17 @@ export default function SettingsPage() {
             <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">Profile</p>
             <div className="flex gap-2">
               <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} className="ios-input flex-1 min-w-0 px-3 py-2 text-[13.5px]" placeholder="Display name" />
-              <button type="submit" disabled={nameBusy} className="ios-btn-secondary rounded-full px-3.5 py-2 text-[12.5px] font-semibold">Save</button>
+              <button type="submit" disabled={nameBusy} className="ios-btn-secondary rounded-full px-3.5 py-2 text-[12.5px] font-semibold disabled:opacity-50">{nameBusy ? "Saving…" : "Save"}</button>
             </div>
             <div className="flex flex-wrap gap-2 pt-1">
               {!user?.email_verified ? (
-                <button type="button" onClick={() => void handleVerifyRequest()} className="rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent)]">Resend verification email</button>
+                <button type="button" disabled={verifyingEmail} onClick={() => void handleVerifyRequest()} className="rounded-full bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent)] disabled:opacity-50">
+                  {verifyingEmail ? "Sending…" : "Resend verification email"}
+                </button>
               ) : null}
-              <button type="button" onClick={() => void downloadAccountExport()} className="rounded-full bg-[var(--bg-secondary)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)]">Export my data</button>
+              <button type="button" disabled={exporting} onClick={() => void handleExportData()} className="rounded-full bg-[var(--bg-secondary)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-secondary)] disabled:opacity-50">
+                {exporting ? "Exporting…" : "Export my data"}
+              </button>
             </div>
             {verifyUrl ? (
               <a href={verifyUrl} target="_blank" rel="noreferrer" className="block break-all rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-[11.5px] font-medium text-[var(--accent)] hover:underline">
@@ -418,7 +727,7 @@ export default function SettingsPage() {
                 className="ios-input w-full px-3.5 py-2.5 text-[14px]"
               />
               {pwError && <p className="text-[12.5px] font-medium text-[var(--danger)]">{pwError}</p>}
-              <button type="submit" disabled={pwBusy} className="ios-btn-primary w-full rounded-full py-2.5 text-[13.5px]">
+              <button type="submit" disabled={pwBusy} className="ios-btn-primary w-full rounded-full py-2.5 text-[13.5px] disabled:opacity-50">
                 {pwBusy ? "Updating…" : "Update Password"}
               </button>
             </form>
@@ -429,23 +738,83 @@ export default function SettingsPage() {
               Two-Factor Authentication
             </p>
             <div className="ios-card space-y-3 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-[13.5px] font-semibold">{mfaEnabled ? "Enabled" : mfaPending ? "Finish setup" : "Disabled"}</p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="text-[13.5px] font-semibold">
+                    {mfaEnabled ? "Enabled" : mfaPending ? "Finish setup" : "Disabled"}
+                    {mfaRequired ? (
+                      <span className="ml-2 rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--warning)]">
+                        Required for your role
+                      </span>
+                    ) : null}
+                  </p>
+                  {mfaEnabled && mfaRemainingCodes !== null ? (
+                    <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                      {mfaRemainingCodes} recovery code{mfaRemainingCodes === 1 ? "" : "s"} remaining
+                    </p>
+                  ) : null}
+                </div>
                 {mfaEnabled ? (
-                  <button onClick={() => void handleMfaDisable()} disabled={mfaBusy} className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--danger)]">Disable</button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button onClick={handleMfaRegenOpen} disabled={mfaBusy} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[11.5px] font-semibold disabled:opacity-50">
+                      Regenerate codes
+                    </button>
+                    {!mfaRequired ? (
+                      <button onClick={handleMfaDisable} disabled={mfaBusy} className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--danger)] disabled:opacity-50">
+                        Disable
+                      </button>
+                    ) : null}
+                  </div>
                 ) : !mfaPending ? (
-                  <button onClick={() => void handleMfaSetup()} disabled={mfaBusy} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[11.5px] font-semibold">Set up 2FA</button>
+                  <button onClick={startMfaSetupFlow} disabled={mfaBusy} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[11.5px] font-semibold disabled:opacity-50">
+                    Set up 2FA
+                  </button>
                 ) : null}
               </div>
               {mfaPending ? (
-                <>
-                  <p className="break-all rounded-xl bg-[var(--bg-secondary)] px-3 py-2 text-[11.5px] font-mono">Secret: {mfaPending.secret}</p>
-                  <p className="break-all text-[11.5px] text-[var(--text-secondary)]">Recovery codes: {mfaPending.recovery_codes.join(", ")}</p>
-                  <div className="flex gap-2">
-                    <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit code" className="ios-input flex-1 min-w-0 px-3 py-2 text-[13px]" />
-                    <button onClick={() => void handleMfaEnable()} disabled={mfaBusy} className="ios-btn-primary rounded-full px-3.5 py-2 text-[12px]">Verify & Enable</button>
+                <div className="space-y-2.5">
+                  <div className="space-y-1 rounded-xl bg-[var(--bg-secondary)] px-3 py-2 text-[11.5px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text-secondary)]">Authenticator secret</span>
+                      <button type="button" onClick={() => void copyText(mfaPending.secret, "Secret")} className="font-semibold text-[var(--accent)] hover:underline">Copy</button>
+                    </div>
+                    <p className="break-all font-mono">{mfaPending.secret}</p>
                   </div>
-                </>
+                  {mfaPending.otpauth_url ? (
+                    <div className="space-y-1 rounded-xl bg-[var(--bg-secondary)] px-3 py-2 text-[11.5px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--text-secondary)]">otpauth URI</span>
+                        <button type="button" onClick={() => void copyText(mfaPending.otpauth_url, "otpauth URI")} className="font-semibold text-[var(--accent)] hover:underline">Copy</button>
+                      </div>
+                      <p className="break-all font-mono text-[10.5px] text-[var(--text-secondary)]">{mfaPending.otpauth_url}</p>
+                    </div>
+                  ) : null}
+                  <div className="space-y-1 rounded-xl bg-[var(--bg-secondary)] px-3 py-2 text-[11.5px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[var(--text-secondary)]">Recovery codes (save now)</span>
+                      <button type="button" onClick={() => void copyText(mfaPending.recovery_codes.join("\n"), "Recovery codes")} className="font-semibold text-[var(--accent)] hover:underline">Copy all</button>
+                    </div>
+                    <p className="break-all font-mono text-[var(--text-secondary)]">{mfaPending.recovery_codes.join(", ")}</p>
+                  </div>
+                  <div className="flex gap-2">
+                    <input value={mfaCode} onChange={(e) => setMfaCode(e.target.value)} placeholder="6-digit code" inputMode="numeric" className="ios-input flex-1 min-w-0 px-3 py-2 text-[13px]" />
+                    <button onClick={() => void handleMfaEnable()} disabled={mfaBusy || !mfaCode.trim()} className="ios-btn-primary rounded-full px-3.5 py-2 text-[12px] disabled:opacity-50">
+                      Verify &amp; Enable
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+              {mfaNewRecoveryCodes ? (
+                <div className="space-y-1 rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-[11.5px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--accent)]">New recovery codes (copy now)</span>
+                    <div className="flex items-center gap-2">
+                      <button type="button" onClick={() => void copyText(mfaNewRecoveryCodes.join("\n"), "Recovery codes")} className="font-semibold text-[var(--accent)] hover:underline">Copy all</button>
+                      <button type="button" onClick={() => setMfaNewRecoveryCodes(null)} className="text-[var(--text-secondary)] hover:underline">Dismiss</button>
+                    </div>
+                  </div>
+                  <p className="break-all font-mono text-[var(--text-primary)]">{mfaNewRecoveryCodes.join(", ")}</p>
+                </div>
               ) : null}
             </div>
           </section>
@@ -455,7 +824,9 @@ export default function SettingsPage() {
               Active Devices
             </p>
             <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
-              {sessions.map((s) => (
+              {sessions.length === 0 ? (
+                <p className="px-4 py-3.5 text-[12.5px] text-[var(--text-tertiary)]">No active sessions found.</p>
+              ) : sessions.map((s) => (
                 <div key={s.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
                   <div className="min-w-0">
                     <p className="truncate text-[14px] font-semibold">{s.device_label}</p>
@@ -485,6 +856,46 @@ export default function SettingsPage() {
             </div>
           </section>
 
+          <section className="space-y-2">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+              Shared links
+            </p>
+            <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
+              {shares.length === 0 ? (
+                <p className="px-4 py-3.5 text-[12.5px] text-[var(--text-tertiary)]">
+                  No share links yet. Links you create from chats, notes, quizzes, or documents appear here.
+                </p>
+              ) : (
+                shares.map((s) => (
+                  <div key={s.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
+                    <div className="min-w-0">
+                      <p className="text-[13.5px] font-semibold capitalize">{s.resource_type.replace("_", " ")}</p>
+                      <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                        {s.active
+                          ? `Active · ${s.view_count} view${s.view_count === 1 ? "" : "s"}${
+                              s.expires_at
+                                ? ` · expires ${new Date(s.expires_at).toLocaleDateString()}`
+                                : " · no expiry"
+                            }`
+                          : "Revoked or expired"}
+                      </p>
+                    </div>
+                    {s.active ? (
+                      <button
+                        type="button"
+                        disabled={revokingShareId === s.id}
+                        onClick={() => void handleRevokeShare(s.id)}
+                        className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--danger)] disabled:opacity-50"
+                      >
+                        {revokingShareId === s.id ? "Revoking…" : "Revoke"}
+                      </button>
+                    ) : null}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+
           <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
             <button
               onClick={async () => { await logout(); router.replace("/login"); }}
@@ -508,17 +919,258 @@ export default function SettingsPage() {
       <ModalSheet
         open={avatarOpen}
         onClose={() => setAvatarOpen(false)}
-        title="Choose your avatar"
-        subtitle="Drag the coin or shuffle to pick a face for your profile."
-        maxWidth="max-w-xl"
+        title="Profile avatar"
+        subtitle="Provide a direct https:// image URL, or clear your avatar to use initials."
+        maxWidth="max-w-md"
       >
-        <AvatarPicker
-          defaultValue={{ displayName: user?.full_name || "User", variant: 0 }}
-          title="Notionist avatar"
-          description="A generated face from your display name. Drag to flip or shuffle."
-          submitLabel={avatarBusy ? "Saving…" : "Use this avatar"}
-          onComplete={(value) => void handleSaveAvatar(value)}
-        />
+        <form onSubmit={handleSaveAvatarUrl} className="space-y-4">
+          <input
+            type="url"
+            value={avatarUrlInput}
+            onChange={(e) => setAvatarUrlInput(e.target.value)}
+            placeholder="https://example.com/avatar.png"
+            className="ios-input w-full px-3.5 py-2.5 text-[14px]"
+          />
+          <div className="flex flex-wrap justify-between gap-2">
+            {userAvatarUrl ? (
+              <button
+                type="button"
+                disabled={avatarBusy}
+                onClick={() => void handleRemoveAvatar()}
+                className="rounded-full bg-[var(--danger-soft)] px-4 py-2 text-[13px] font-semibold text-[var(--danger)] disabled:opacity-50"
+              >
+                Remove avatar
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setAvatarOpen(false)}
+                className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={avatarBusy}
+                className="ios-btn-primary rounded-full px-4 py-2 text-[13px] disabled:opacity-50"
+              >
+                {avatarBusy ? "Saving…" : "Save avatar"}
+              </button>
+            </div>
+          </div>
+        </form>
+      </ModalSheet>
+
+      <PromptDialog
+        open={deleteOpen}
+        onClose={() => setDeleteOpen(false)}
+        title="Delete account"
+        description={
+          user?.has_password
+            ? "Enter your password to permanently delete your account and all data."
+            : "Type your account email to permanently delete your account and all data."
+        }
+        inputType={user?.has_password ? "password" : "email"}
+        placeholder={user?.has_password ? "Your password" : user?.email || "Your account email"}
+        required
+        confirmLabel="Delete account"
+        onSubmit={(value) => performDeleteAccount(value)}
+      />
+
+      <ModalSheet
+        open={mfaSetupOpen}
+        onClose={() => {
+          setMfaSetupOpen(false);
+          setMfaSetupError(null);
+        }}
+        title="Confirm password to set up 2FA"
+        subtitle="Enter your current account password before generating a new authenticator secret."
+        maxWidth="max-w-md"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runMfaSetup(mfaSetupPassword);
+          }}
+          className="space-y-4"
+        >
+          <input
+            autoFocus
+            type="password"
+            autoComplete="current-password"
+            value={mfaSetupPassword}
+            onChange={(e) => setMfaSetupPassword(e.target.value)}
+            placeholder="Current password"
+            className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+          />
+          {mfaSetupError && (
+            <div className="rounded-2xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--danger)]">
+              {mfaSetupError}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setMfaSetupOpen(false)} className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]">
+              Cancel
+            </button>
+            <button type="submit" disabled={mfaBusy || !mfaSetupPassword} className="ios-btn-primary rounded-full px-4 py-2 text-[13px] disabled:opacity-50">
+              {mfaBusy ? "Starting…" : "Continue"}
+            </button>
+          </div>
+        </form>
+      </ModalSheet>
+
+      <ModalSheet
+        open={mfaDisableOpen}
+        onClose={() => {
+          setMfaDisableOpen(false);
+          setMfaDisableError(null);
+        }}
+        title="Disable two-factor authentication"
+        subtitle={
+          user?.has_password
+            ? "Confirm with your password AND a 6-digit authenticator code or recovery code."
+            : "Confirm with a 6-digit authenticator code or recovery code."
+        }
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={disableMfaWithFactors} className="space-y-4">
+          {user?.has_password ? (
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={mfaDisablePassword}
+              onChange={(e) => setMfaDisablePassword(e.target.value)}
+              placeholder="Current password"
+              className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+            />
+          ) : null}
+          <SegmentedControl
+            className="w-full"
+            layoutId="mfa-disable-method"
+            value={mfaDisableMethod}
+            onChange={(next) => {
+              setMfaDisableMethod(next);
+              setMfaDisableInput("");
+              setMfaDisableError(null);
+            }}
+            options={[
+              { value: "code", label: "6-digit code" },
+              { value: "recovery", label: "Recovery code" },
+            ]}
+          />
+          <input
+            type="text"
+            inputMode={mfaDisableMethod === "code" ? "numeric" : "text"}
+            autoComplete="one-time-code"
+            value={mfaDisableInput}
+            onChange={(e) => setMfaDisableInput(e.target.value)}
+            placeholder={
+              mfaDisableMethod === "code"
+                ? "6-digit authenticator code"
+                : "8–10 char or hyphenated recovery code"
+            }
+            className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+          />
+          {mfaDisableError && (
+            <div className="rounded-2xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--danger)]">
+              {mfaDisableError}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setMfaDisableOpen(false);
+                setMfaDisableError(null);
+              }}
+              className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={mfaBusy || !mfaDisableInput.trim() || (Boolean(user?.has_password) && !mfaDisablePassword)}
+              className="ios-btn-primary rounded-full px-4 py-2 text-[13px] disabled:opacity-50"
+            >
+              {mfaBusy ? "Working…" : "Disable 2FA"}
+            </button>
+          </div>
+        </form>
+      </ModalSheet>
+
+      <ModalSheet
+        open={mfaRegenOpen}
+        onClose={() => {
+          setMfaRegenOpen(false);
+          setMfaRegenError(null);
+        }}
+        title="Regenerate recovery codes"
+        subtitle={
+          user?.has_password
+            ? "Confirm with your password AND a 6-digit authenticator code or recovery code. Existing recovery codes will stop working."
+            : "Confirm with a 6-digit authenticator code or recovery code. Existing recovery codes will stop working."
+        }
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={regenerateRecoveryCodes} className="space-y-4">
+          {user?.has_password ? (
+            <input
+              type="password"
+              autoComplete="current-password"
+              value={mfaRegenPassword}
+              onChange={(e) => setMfaRegenPassword(e.target.value)}
+              placeholder="Current password"
+              className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+            />
+          ) : null}
+          <SegmentedControl
+            className="w-full"
+            layoutId="mfa-regen-method"
+            value={mfaRegenMethod}
+            onChange={(next) => {
+              setMfaRegenMethod(next);
+              setMfaRegenInput("");
+              setMfaRegenError(null);
+            }}
+            options={[
+              { value: "code", label: "6-digit code" },
+              { value: "recovery", label: "Recovery code" },
+            ]}
+          />
+          <input
+            type="text"
+            inputMode={mfaRegenMethod === "code" ? "numeric" : "text"}
+            autoComplete="one-time-code"
+            value={mfaRegenInput}
+            onChange={(e) => setMfaRegenInput(e.target.value)}
+            placeholder={
+              mfaRegenMethod === "code"
+                ? "6-digit authenticator code"
+                : "8–10 char or hyphenated recovery code"
+            }
+            className="ios-input w-full px-3.5 py-2.5 text-[14.5px]"
+          />
+          {mfaRegenError && (
+            <div className="rounded-2xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--danger)]">
+              {mfaRegenError}
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setMfaRegenOpen(false)} className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={mfaBusy || !mfaRegenInput.trim() || (Boolean(user?.has_password) && !mfaRegenPassword)}
+              className="ios-btn-primary rounded-full px-4 py-2 text-[13px] disabled:opacity-50"
+            >
+              {mfaBusy ? "Working…" : "Generate new codes"}
+            </button>
+          </div>
+        </form>
       </ModalSheet>
     </div>
   );

@@ -1,24 +1,39 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import delete, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.deps import (
+    client_ip,
+    device_label,
     enforce_last_super_admin,
     enforce_rate_limit,
     get_current_user,
+    reject_impersonation,
+    validate_avatar_url,
 )
+from app.core.config import get_settings
 from app.core.db import get_db
-from app.core.security import clear_auth_cookies, hash_password, verify_password
+from app.core.security import (
+    clear_auth_cookies,
+    create_access_token,
+    generate_token,
+    hash_password,
+    hash_token,
+    set_auth_cookies,
+    verify_password,
+)
 from app.core.storage import get_storage
 from app.models import (
+    ApiKey,
     Collection,
     Conversation,
     ConversationDocument,
@@ -26,7 +41,6 @@ from app.models import (
     Flashcard,
     FlashcardDeck,
     Message,
-    MessageCitation,
     QuizAttempt,
     SavedNote,
     User,
@@ -46,8 +60,10 @@ from app.serializers import (
     storage_used_bytes,
     user_out,
 )
-from app.services.rag import get_scope_documents
+from app.services.access import accessible_documents_clause
+from app.services.audit import record_audit
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/me", tags=["me"])
 
 
@@ -82,21 +98,27 @@ def get_me(request: Request, db: Session = Depends(get_db), user: User = Depends
 @router.patch("")
 def update_me(
     payload: UserUpdateRequest,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
+    reject_impersonation(request)
     db_user = _load_user(db, user.id)
     fields = payload.model_fields_set
     if "full_name" in fields and payload.full_name is not None:
         db_user.full_name = payload.full_name
     if "avatar_url" in fields:
-        avatar = (payload.avatar_url or "").strip()
-        if avatar and not (avatar.startswith("https://") or avatar.startswith("http://")):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Avatar URL must start with http:// or https://.",
-            )
-        db_user.avatar_url = avatar or None
+        raw_avatar = (payload.avatar_url or "").strip()
+        if raw_avatar:
+            safe_avatar = validate_avatar_url(raw_avatar)
+            if safe_avatar is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Avatar URL must be a valid http:// or https:// URL.",
+                )
+            db_user.avatar_url = safe_avatar
+        else:
+            db_user.avatar_url = None
     if payload.preferences is not None:
         merged = merged_preferences(db_user)
         merged.update({k: v for k, v in payload.preferences.items() if k in merged})
@@ -107,13 +129,13 @@ def update_me(
             field = ".".join(str(p) for p in first.get("loc", []))
             message = str(first.get("msg", "Invalid value.")).replace("Value error, ", "")
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"{field}: {message}" if field else message,
             )
         stored_extra = {
             key: value
             for key, value in (db_user.preferences or {}).items()
-            if key == "oauth_provider"
+            if key in {"oauth_provider", "firebase_uid", "google_sub"}
         }
         saved_prefs = validated_prefs.model_dump()
         saved_prefs.update(stored_extra)
@@ -147,21 +169,51 @@ def change_password(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Your new password must be different from your current password.",
             )
+    now = utcnow()
     db_user.password_hash = hash_password(payload.new_password)
     db_user.force_password_reset = False
-    db_user.updated_at = utcnow()
-    current_sid = getattr(request.state, "session_id", None)
-    others = db.scalars(
-        select(UserSession).where(
-            UserSession.user_id == user.id,
-            UserSession.revoked_at.is_(None),
-            UserSession.id != current_sid if current_sid else UserSession.id.is_not(None),
-        )
-    ).all()
-    for session in others:
-        session.revoked_at = utcnow()
+    db_user.updated_at = now
+    # Revoke every existing session (including the current one) and API key, then rotate
+    # into a fresh session and CSRF token for this browser.
+    db.execute(
+        update(UserSession)
+        .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    db.execute(
+        update(ApiKey)
+        .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    settings = get_settings()
+    raw_refresh = generate_token(48)
+    expires_at = now + timedelta(days=settings.refresh_token_expire_days)
+    ua = request.headers.get("user-agent", "")
+    new_session = UserSession(
+        user_id=db_user.id,
+        refresh_token_hash=hash_token(raw_refresh),
+        device_label=device_label(ua),
+        user_agent=ua,
+        ip_address=client_ip(request),
+        expires_at=expires_at,
+        last_used_at=now,
+        created_at=now,
+    )
+    db.add(new_session)
+    db.flush()
+    access_token = create_access_token(db_user.id, new_session.id, settings)
     db.commit()
-    return {"message": "Password updated. Other devices have been signed out."}
+    csrf = set_auth_cookies(
+        response,
+        access_token=access_token,
+        refresh_token=raw_refresh,
+        refresh_expires_at=expires_at,
+        settings=settings,
+    )
+    return {
+        "message": "Password updated. Other devices have been signed out.",
+        "csrf_token": csrf,
+    }
 
 
 @router.get("/sessions")
@@ -189,6 +241,7 @@ def revoke_session(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
+    reject_impersonation(request)
     session = db.get(UserSession, session_id)
     if session is None or session.user_id != user.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found.")
@@ -202,7 +255,12 @@ def revoke_session(
 
 
 @router.delete("/chats")
-def delete_all_chats(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
+def delete_all_chats(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    reject_impersonation(request)
     conversation_ids = [
         row for row in db.scalars(select(Conversation.id).where(Conversation.user_id == user.id)).all()
     ]
@@ -215,25 +273,79 @@ def delete_all_chats(db: Session = Depends(get_db), user: User = Depends(get_cur
 
 
 @router.get("/export")
-def export_account(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> JSONResponse:
+def export_account(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> JSONResponse:
+    enforce_rate_limit(request, "me:export", 10, 3600, suffix=user.id)
     db_user = _load_user(db, user.id)
+    impersonator_id = getattr(request.state, "impersonator_id", None)
+    if impersonator_id:
+        actor = db.get(User, impersonator_id)
+        record_audit(
+            db,
+            actor=actor,
+            action="user.export",
+            target_type="user",
+            target_id=db_user.id,
+            after={"impersonated_email": db_user.email},
+            request=request,
+        )
+        db.commit()
     collections = db.scalars(select(Collection).where(Collection.user_id == user.id).order_by(Collection.created_at)).all()
     documents = db.scalars(select(Document).where(Document.user_id == user.id).order_by(Document.created_at)).all()
     docs_available = {d.id for d in documents}
     conversations = db.scalars(
         select(Conversation).where(Conversation.user_id == user.id).order_by(Conversation.last_msg_at.desc())
     ).all()
+    conv_ids = [c.id for c in conversations]
+    messages_by_conv: dict[str, list[Message]] = {}
+    selected_docs_by_conv: dict[str, set[str]] = {}
+    ready_doc_ids: set[str] = set()
+    ready_docs_by_collection: dict[str, int] = {}
+    if conversations:
+        all_messages = db.scalars(
+            select(Message)
+            .options(selectinload(Message.citations))
+            .where(Message.conversation_id.in_(conv_ids))
+            .order_by(Message.created_at, Message.id)
+        ).all()
+        for msg in all_messages:
+            messages_by_conv.setdefault(msg.conversation_id, []).append(msg)
+        ready_rows = db.execute(
+            select(Document.id, Document.collection_id).where(
+                Document.status == "ready",
+                accessible_documents_clause(user.id),
+            )
+        ).all()
+        for doc_id, col_id in ready_rows:
+            ready_doc_ids.add(doc_id)
+            if col_id:
+                ready_docs_by_collection[col_id] = ready_docs_by_collection.get(col_id, 0) + 1
+        cd_rows = db.execute(
+            select(ConversationDocument.conversation_id, ConversationDocument.document_id).where(
+                ConversationDocument.conversation_id.in_(conv_ids)
+            )
+        ).all()
+        for cid, did in cd_rows:
+            if did in ready_doc_ids:
+                selected_docs_by_conv.setdefault(cid, set()).add(did)
     conv_out: list[dict] = []
     for conv in conversations:
-        messages = db.scalars(
-            select(Message).where(Message.conversation_id == conv.id).order_by(Message.created_at, Message.id)
-        ).all()
+        messages = messages_by_conv.get(conv.id, [])
+        if conv.scope_mode == "all":
+            doc_count = len(ready_doc_ids)
+        elif conv.scope_mode == "collection":
+            doc_count = ready_docs_by_collection.get(conv.collection_id, 0) if conv.collection_id else 0
+        else:
+            doc_count = len(selected_docs_by_conv.get(conv.id, set()))
         msg_out = [message_out(m, available_doc_ids=docs_available) for m in messages]
         conv_out.append(
             conversation_out(
                 conv,
                 message_count=len(messages),
-                doc_count=len(get_scope_documents(db, user.id, conv)),
+                doc_count=doc_count,
                 last_message=(messages[-1].content[:160] if messages else None),
                 documents=None,
             )
@@ -303,7 +415,10 @@ def export_account(db: Session = Depends(get_db), user: User = Depends(get_curre
     filename = f"pdfchat-export-{datetime.now(timezone.utc).strftime('%Y%m%d')}.json"
     return JSONResponse(
         content=json.loads(body),
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -364,6 +479,12 @@ def delete_account(
     if db_user.password_hash:
         if not payload.password or not verify_password(payload.password, db_user.password_hash):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Your password is incorrect.")
+    else:
+        if not payload.password or payload.password.strip().lower() != (db_user.email or "").strip().lower():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Type your account email to confirm account deletion.",
+            )
     enforce_last_super_admin(db, db_user, new_status="deleted")
     storage_keys = list(db.scalars(select(Document.storage_key).where(Document.user_id == user.id)).all())
     # ORM-level cascade removes conversations/messages/citations/notes/sessions; DB FKs cascade
@@ -375,6 +496,6 @@ def delete_account(
         try:
             storage.delete(key)
         except Exception:
-            pass
+            logger.warning("Failed to delete storage object %s during account deletion", key, exc_info=True)
     clear_auth_cookies(response)
     return {"ok": True}

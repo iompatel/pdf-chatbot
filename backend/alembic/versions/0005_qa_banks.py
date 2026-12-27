@@ -7,7 +7,7 @@ Create Date: 2026-12-24
 
 from __future__ import annotations
 
-from alembic import op
+from alembic import context, op
 import sqlalchemy as sa
 
 revision = "0005_qa_banks"
@@ -17,8 +17,11 @@ depends_on = None
 
 
 def upgrade() -> None:
-    inspector = sa.inspect(op.get_bind())
-    tables = set(inspector.get_table_names())
+    if context.is_offline_mode():
+        tables: set[str] = set()
+    else:
+        inspector = sa.inspect(op.get_bind())
+        tables = set(inspector.get_table_names())
     if "qa_banks" not in tables:
         op.create_table(
             "qa_banks",
@@ -56,6 +59,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if context.is_offline_mode():
+        op.drop_table("qa_items")
+        op.drop_table("qa_banks")
+        return
     inspector = sa.inspect(op.get_bind())
     tables = set(inspector.get_table_names())
     if "qa_items" in tables:

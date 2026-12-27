@@ -63,7 +63,7 @@ def test_dashboard_summary_and_health(client):
     assert health["status"] == "ok"
     assert health["ai_mode"] == "local" and health["embedding_mode"] == "local"
     assert health["database"] == "sqlite" and health["storage"] == "ok"
-    assert health["demo_enabled"] is True
+    assert "demo_enabled" not in health
     assert client.get("/").json()["api"] == "/api/v1"
 
 

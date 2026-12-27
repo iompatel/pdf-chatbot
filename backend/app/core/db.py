@@ -18,12 +18,22 @@ settings = get_settings()
 
 _is_sqlite = settings.database_url.startswith("sqlite")
 
-engine = create_engine(
-    settings.database_url,
-    connect_args={"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
-    pool_pre_ping=True,
-    future=True,
-)
+_engine_kwargs: dict = {
+    "connect_args": {"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
+    "pool_pre_ping": True,
+    "future": True,
+}
+if not _is_sqlite:
+    _engine_kwargs.update(
+        {
+            "pool_size": settings.db_pool_size,
+            "max_overflow": settings.db_max_overflow,
+            "pool_recycle": settings.db_pool_recycle_s,
+            "pool_timeout": 30,
+        }
+    )
+
+engine = create_engine(settings.database_url, **_engine_kwargs)
 
 if _is_sqlite:
 
@@ -71,17 +81,11 @@ def alembic_config():
     return cfg
 
 
-def run_migrations() -> None:
-    """Upgrade the database to the latest Alembic revision.
-
-    Databases created by an older release with ``create_all`` (no ``alembic_version`` table
-    but existing tables) are adopted by stamping the baseline revision first.
-    """
+def _run_migrations_unlocked(cfg) -> None:  # type: ignore[no-untyped-def]
     from alembic import command
     from alembic.runtime.migration import MigrationContext
     from sqlalchemy import inspect
 
-    cfg = alembic_config()
     with engine.connect() as conn:
         current = MigrationContext.configure(conn).get_current_revision()
         inspector = inspect(conn)
@@ -92,24 +96,64 @@ def run_migrations() -> None:
             existing_tables = set(inspector.get_table_names())
             all_tables_match = set(Base.metadata.tables).issubset(existing_tables)
             all_columns_match = all_tables_match
+            all_indexes_match = all_tables_match
             if all_columns_match:
                 for table_name, table in Base.metadata.tables.items():
                     existing_columns = {c["name"] for c in inspector.get_columns(table_name)}
                     if not {c.name for c in table.columns}.issubset(existing_columns):
                         all_columns_match = False
                         break
-            # A create_all database already containing the current schema is stamped at head;
-            # an older baseline database is stamped at 0001 so later migrations can run.
-            command.stamp(cfg, "head" if all_columns_match else "0001_baseline")
+            if all_columns_match:
+                for table_name, table in Base.metadata.tables.items():
+                    expected_indexes = {idx.name for idx in table.indexes if idx.name}
+                    if not expected_indexes:
+                        continue
+                    existing_indexes = {
+                        idx.get("name") for idx in inspector.get_indexes(table_name)
+                    }
+                    if not expected_indexes.issubset(existing_indexes):
+                        all_indexes_match = False
+                        break
+            # A create_all database already containing the current schema is stamped at head.
+            # Otherwise stamp the latest migration milestone its tables prove it reached, so
+            # the remaining (idempotent) migrations upgrade partially-current schemas.
+            if all_tables_match and all_columns_match and all_indexes_match:
+                stamp_revision = "head"
+            elif "storage_quota_custom" in {
+                c["name"] for c in inspector.get_columns("users")
+            }:
+                stamp_revision = "0007_user_quota_override"
+            elif "qa_banks" in existing_tables:
+                stamp_revision = "0005_qa_banks"
+            elif "workspaces" in existing_tables:
+                stamp_revision = "0003_platform_features"
+            elif "audit_logs" in existing_tables:
+                stamp_revision = "0002_admin_core"
+            else:
+                stamp_revision = "0001_baseline"
+            command.stamp(cfg, stamp_revision)
+    command.upgrade(cfg, "head")
+
+
+def run_migrations() -> None:
+    """Upgrade the database to the latest Alembic revision.
+
+    Databases created by an older release with ``create_all`` (no ``alembic_version`` table
+    but existing tables) are adopted by stamping the baseline revision first.
+    """
+    cfg = alembic_config()
     if settings.is_postgres:
-        with engine.connect() as lock_conn:
-            lock_conn.execute(text("SELECT pg_advisory_lock(948213774)"))
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock_conn:
+            lock_acquired = False
             try:
-                command.upgrade(cfg, "head")
+                lock_conn.execute(text("SELECT pg_advisory_lock(948213774)"))
+                lock_acquired = True
+                _run_migrations_unlocked(cfg)
             finally:
-                lock_conn.execute(text("SELECT pg_advisory_unlock(948213774)"))
+                if lock_acquired:
+                    lock_conn.execute(text("SELECT pg_advisory_unlock(948213774)"))
     else:
-        command.upgrade(cfg, "head")
+        _run_migrations_unlocked(cfg)
 
 
 def init_db() -> None:
@@ -128,7 +172,7 @@ def init_db() -> None:
             conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
             conn.execute(text('CREATE EXTENSION IF NOT EXISTS "vector"'))
 
-    if settings.environment.lower() == "test":
+    if settings.normalized_environment == "test":
         # Fast schema creation for the isolated SQLite test database.
         Base.metadata.create_all(bind=engine)
     else:
@@ -151,7 +195,3 @@ def init_db() -> None:
                 )
             )
 
-
-def reset_engine_for_tests() -> None:  # pragma: no cover - helper for local experiments
-    Base.metadata.drop_all(bind=engine)
-    init_db()

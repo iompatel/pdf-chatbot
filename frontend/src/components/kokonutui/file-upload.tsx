@@ -468,10 +468,15 @@ const QueueRow = ({
         {/* The row's hairline divider doubles as its progress bar. */}
         <div className="absolute inset-x-1 bottom-0 h-px bg-zinc-100 dark:bg-zinc-800/80">
           <div
-            aria-label={`Uploading ${name}`}
-            aria-valuemax={100}
-            aria-valuemin={0}
-            aria-valuenow={Math.round(item.progress)}
+            {...(inFlight
+              ? {
+                  role: "progressbar" as const,
+                  "aria-label": `Uploading ${name}`,
+                  "aria-valuemax": 100,
+                  "aria-valuemin": 0,
+                  "aria-valuenow": Math.round(item.progress),
+                }
+              : { "aria-hidden": true })}
             className={cn(
               "h-full origin-left transition-[transform,opacity,background-color] duration-200 ease-linear",
               // A retry starts from zero at once instead of rewinding.
@@ -481,7 +486,6 @@ const QueueRow = ({
               failed && "bg-red-500 dark:bg-red-400",
               inFlight && "bg-zinc-900 dark:bg-zinc-100"
             )}
-            role="progressbar"
             style={{ transform: `scaleX(${item.progress / 100})` }}
           />
         </div>
@@ -513,8 +517,11 @@ export default function FileUpload({
   const reduceMotion = useReducedMotion();
   const baseId = useId();
   const hintId = `${baseId}-hint`;
+  const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const zoneRef = useRef<HTMLButtonElement>(null);
+  const itemsRef = useRef<QueueItem[]>(items);
+  itemsRef.current = items;
   const nextIndex = useRef(0);
   const controllers = useRef(new Map<string, AbortController>());
   const previewUrls = useRef(new Map<string, string>());
@@ -658,10 +665,11 @@ export default function FileUpload({
     };
   }, []);
 
-  // A file dragged anywhere over the window wakes the drop zone, and a drop
-  // that misses it does not make the browser navigate away to the file.
+  // Scope drag/drop prevention to this component so unrelated drop targets are not hijacked.
   useEffect(() => {
     let depth = 0;
+    const isInside = (e: globalThis.DragEvent) =>
+      Boolean(rootRef.current && e.target instanceof Node && rootRef.current.contains(e.target));
     const onEnter = (e: globalThis.DragEvent) => {
       if (!isFileDrag(e)) {
         return;
@@ -679,12 +687,12 @@ export default function FileUpload({
       }
     };
     const onOver = (e: globalThis.DragEvent) => {
-      if (isFileDrag(e)) {
+      if (isFileDrag(e) && isInside(e)) {
         e.preventDefault();
       }
     };
     const onEnd = (e: globalThis.DragEvent) => {
-      if (isFileDrag(e)) {
+      if (isFileDrag(e) && isInside(e)) {
         e.preventDefault();
       }
       depth = 0;
@@ -733,8 +741,9 @@ export default function FileUpload({
       if (!files.length) {
         return;
       }
+      const liveCounted = itemsRef.current.filter((item) => item.status !== "rejected").length;
       const { added, skipped } = buildItems(files, {
-        room: Math.max(0, limit - counted),
+        room: Math.max(0, limit - liveCounted),
         validate,
         nextId: () => {
           const index = nextIndex.current;
@@ -756,10 +765,12 @@ export default function FileUpload({
           : null
       );
       if (added.length) {
-        setItems((prev) => [...prev, ...added]);
+        const nextItems = [...itemsRef.current, ...added];
+        itemsRef.current = nextItems;
+        setItems(nextItems);
       }
     },
-    [baseId, counted, limit, onUploadError, validate]
+    [baseId, limit, onUploadError, validate]
   );
 
   const removeItem = useCallback(
@@ -771,14 +782,16 @@ export default function FileUpload({
         URL.revokeObjectURL(url);
         previewUrls.current.delete(id);
       }
-      const item = items.find((i) => i.id === id);
-      setItems((prev) => prev.filter((i) => i.id !== id));
+      const item = itemsRef.current.find((i) => i.id === id);
+      const nextItems = itemsRef.current.filter((i) => i.id !== id);
+      itemsRef.current = nextItems;
+      setItems(nextItems);
       setNotice(null);
       if (item) {
         onFileRemove?.(item.file);
       }
     },
-    [items, onFileRemove]
+    [onFileRemove]
   );
 
   // The clicked button leaves with its row, so focus returns to the drop
@@ -792,11 +805,12 @@ export default function FileUpload({
   );
 
   const clearAll = useCallback(() => {
-    for (const item of items) {
+    const snapshot = [...itemsRef.current];
+    for (const item of snapshot) {
       removeItem(item.id);
     }
     zoneRef.current?.focus({ preventScroll: true });
-  }, [items, removeItem]);
+  }, [removeItem]);
 
   const retryItem = useCallback(
     (id: string) =>
@@ -846,7 +860,10 @@ export default function FileUpload({
   const handlePaste = (e: ClipboardEvent<HTMLButtonElement>) => {
     if (e.clipboardData.files.length) {
       e.preventDefault();
-      addFiles(e.clipboardData.files);
+      const liveCounted = itemsRef.current.filter((item) => item.status !== "rejected").length;
+      if (liveCounted < limit) {
+        addFiles(e.clipboardData.files);
+      }
     }
   };
 
@@ -871,6 +888,7 @@ export default function FileUpload({
         "mx-auto w-full max-w-sm rounded-xl border border-zinc-200 bg-white p-2 shadow-xs dark:border-zinc-800 dark:bg-zinc-950",
         className
       )}
+      ref={rootRef}
     >
       <button
         aria-describedby={hintId}

@@ -1,4 +1,5 @@
 import { apiDownload, apiFetch, ApiError } from "@/lib/api";
+import { canAccessAdminPath } from "@/lib/permissions";
 import type {
   AdminEmbeddingStatus,
   AdminOverview,
@@ -12,6 +13,7 @@ import type {
   ConversationDetail,
   ConversationSummary,
   DashboardSummary,
+  ImpersonationInfo,
   PdfDocument,
   QABank,
   QuizAttempt,
@@ -19,13 +21,30 @@ import type {
   QuizSummary,
   SavedNote,
   SessionInfo,
+  ShareLinkInfo,
   SystemInfo,
   User,
   UserPreferences,
   UserRole,
+  UserStatus,
 } from "@/lib/types";
 
 const API = "/api/v1";
+const VALID_USER_STATUSES: readonly UserStatus[] = ["active", "pending_verification", "suspended", "deleted"];
+const VALID_DOC_STATUSES: readonly PdfDocument["status"][] = ["queued", "parsing", "ocr", "indexing", "ready", "failed"];
+
+let activeUserId: string | null = null;
+let activeUserRole: UserRole | null = null;
+
+export function setActiveUserScope(userId: string | null, role: UserRole | null): void {
+  activeUserId = userId;
+  activeUserRole = role;
+}
+
+function normalizeUserStatus(raw: unknown): UserStatus {
+  const s = String(raw || "active");
+  return VALID_USER_STATUSES.includes(s as UserStatus) ? (s as UserStatus) : "active";
+}
 
 /* ------------------------------------------------------------------ auth / user */
 
@@ -61,24 +80,41 @@ export function normalizeUser(raw: Record<string, unknown>): User {
     avatar_url: (raw.avatar_url as string | null) ?? null,
     auth_provider: provider,
     role,
-    status: raw.status === "suspended" ? "suspended" : "active",
+    status: normalizeUserStatus(raw.status),
     has_password: raw.has_password === undefined ? true : Boolean(raw.has_password),
     force_password_reset: Boolean(raw.force_password_reset),
     email_verified: raw.email_verified === undefined ? true : Boolean(raw.email_verified),
     preferences: normalizePreferences(prefsRaw),
-    storage_quota_b: quota,
+    storage_quota_b: Number.isFinite(quota) ? quota : 0,
     created_at: String(raw.created_at || new Date().toISOString()),
   };
 }
 
+export async function getMeWithMeta(): Promise<{ user: User; impersonating: ImpersonationInfo | null }> {
+  const data = await apiFetch<{
+    user: Record<string, unknown>;
+    impersonating?: Record<string, unknown> | null;
+  }>(`${API}/me`);
+  const imp = data.impersonating;
+  const impersonating: ImpersonationInfo | null =
+    imp && typeof imp === "object" && typeof imp.impersonator_id === "string"
+      ? {
+          impersonator_id: imp.impersonator_id,
+          impersonator_email: typeof imp.impersonator_email === "string" ? imp.impersonator_email : null,
+          impersonator_name: typeof imp.impersonator_name === "string" ? imp.impersonator_name : null,
+        }
+      : null;
+  return { user: normalizeUser(data.user), impersonating };
+}
+
 export async function getMe(): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/me`);
-  return normalizeUser(data.user);
+  const { user } = await getMeWithMeta();
+  return user;
 }
 
 export async function getSystemInfo(): Promise<SystemInfo> {
   const [providersRes, healthRes] = await Promise.allSettled([
-    apiFetch<{ google: boolean; firebase?: boolean; apple: boolean; demo: boolean }>(`${API}/auth/providers`),
+    apiFetch<{ google: boolean; firebase?: boolean; apple: boolean }>(`${API}/auth/providers`),
     apiFetch<Record<string, unknown>>(`${API}/health`),
   ]);
   const configured = providersRes.status === "fulfilled" ? Boolean(providersRes.value.google) : false;
@@ -91,8 +127,8 @@ export async function getSystemInfo(): Promise<SystemInfo> {
       typeof window !== "undefined" ? `${window.location.origin}/auth/callback/google` : "",
     llm_provider: String(health.llm_model || (health.ai_mode === "provider" ? "provider" : "local-hybrid-rag")),
     embedding_backend: String(health.embedding_model || health.embedding_mode || "local"),
-    max_upload_mb: 50,
-    max_files_per_batch: 10,
+    max_upload_mb: Number(health.max_upload_mb) || 50,
+    max_files_per_batch: Number(health.max_files_per_batch) || 10,
   };
 }
 
@@ -118,10 +154,36 @@ export async function startGoogleOAuth(): Promise<string | null> {
   return res.oauth_url || null;
 }
 
-export async function completeGoogleOAuth(code: string, state: string): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(
+export type AuthFlowResult =
+  | { mfa_required: false; user: User }
+  | { mfa_required: true; mfa_token: string };
+
+function normalizeAuthResult(data: Record<string, unknown>): AuthFlowResult {
+  if (data.mfa_required && typeof data.mfa_token === "string" && data.mfa_token) {
+    return { mfa_required: true, mfa_token: data.mfa_token };
+  }
+  return {
+    mfa_required: false,
+    user: normalizeUser((data.user as Record<string, unknown>) || {}),
+  };
+}
+
+export async function completeGoogleOAuth(code: string, state: string): Promise<AuthFlowResult> {
+  const data = await apiFetch<Record<string, unknown>>(
     `${API}/auth/callback/google?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
   );
+  return normalizeAuthResult(data);
+}
+
+export async function completeMfaChallenge(payload: {
+  mfa_token: string;
+  mfa_code?: string;
+  recovery_code?: string;
+}): Promise<User> {
+  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/auth/mfa/challenge`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
   return normalizeUser(data.user);
 }
 
@@ -165,19 +227,16 @@ export async function requestEmailVerification(): Promise<{ message: string; ver
   });
 }
 
-export async function verifyEmailToken(token: string): Promise<{ message: string }> {
-  return apiFetch<{ message: string }>(`${API}/auth/verify-email`, {
+export async function firebaseLogin(
+  idToken: string,
+  inviteToken?: string | null,
+  remember = true,
+): Promise<AuthFlowResult> {
+  const data = await apiFetch<Record<string, unknown>>(`${API}/auth/firebase`, {
     method: "POST",
-    body: JSON.stringify({ token }),
+    body: JSON.stringify({ id_token: idToken, remember, invite_token: inviteToken || null }),
   });
-}
-
-export async function firebaseLogin(idToken: string, inviteToken?: string | null): Promise<User> {
-  const data = await apiFetch<{ user: Record<string, unknown> }>(`${API}/auth/firebase`, {
-    method: "POST",
-    body: JSON.stringify({ id_token: idToken, remember: true, invite_token: inviteToken || null }),
-  });
-  return normalizeUser(data.user);
+  return normalizeAuthResult(data);
 }
 
 export async function listActivities(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -189,6 +248,15 @@ export async function acceptWorkspaceInvite(token: string): Promise<void> {
     method: "POST",
     body: JSON.stringify({ token }),
   });
+}
+
+export async function acceptWorkspaceInviteById(
+  inviteId: string,
+): Promise<{ workspace: Record<string, unknown> }> {
+  return apiFetch<{ workspace: Record<string, unknown> }>(
+    `${API}/workspaces/invites/${encodeURIComponent(inviteId)}/accept`,
+    { method: "POST" },
+  );
 }
 
 export async function globalSearch(q: string, scope = "all"): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -234,22 +302,22 @@ export async function createFlashcardDeck(payload: { title: string; description?
 }
 
 export async function deleteFlashcardDeck(id: string): Promise<void> {
-  await apiFetch(`${API}/flashcards/decks/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/flashcards/decks/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function generateFlashcards(deckId: string, source: "document" | "saved_note" | "quiz_mistakes", sourceId: string, limit = 12) {
-  return apiFetch<{ deck: Record<string, unknown>; created: number }>(`${API}/flashcards/decks/${deckId}/generate`, {
+  return apiFetch<{ deck: Record<string, unknown>; created: number }>(`${API}/flashcards/decks/${encodeURIComponent(deckId)}/generate`, {
     method: "POST",
     body: JSON.stringify({ source, source_id: sourceId, limit }),
   });
 }
 
 export async function listFlashcards(deckId: string): Promise<{ cards: Array<Record<string, unknown>> }> {
-  return apiFetch<{ cards: Array<Record<string, unknown>> }>(`${API}/flashcards/decks/${deckId}/cards?limit=200`);
+  return apiFetch<{ cards: Array<Record<string, unknown>> }>(`${API}/flashcards/decks/${encodeURIComponent(deckId)}/cards?limit=200`);
 }
 
 export async function reviewFlashcard(cardId: string, quality: number): Promise<{ card: Record<string, unknown> }> {
-  return apiFetch<{ card: Record<string, unknown> }>(`${API}/flashcards/cards/${cardId}/review`, {
+  return apiFetch<{ card: Record<string, unknown> }>(`${API}/flashcards/cards/${encodeURIComponent(cardId)}/review`, {
     method: "POST",
     body: JSON.stringify({ quality }),
   });
@@ -267,18 +335,36 @@ export async function createWorkspace(name: string): Promise<{ workspace: Record
 }
 
 export async function getWorkspace(id: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${id}`);
+  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${encodeURIComponent(id)}`);
 }
 
 export async function createWorkspaceInvite(workspaceId: string, email: string, role: "editor" | "viewer" = "viewer"): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${workspaceId}/invites`, {
+  return apiFetch<Record<string, unknown>>(`${API}/workspaces/${encodeURIComponent(workspaceId)}/invites`, {
     method: "POST",
     body: JSON.stringify({ email, role, expires_in_days: 7 }),
   });
 }
 
+export async function listWorkspaceInvites(): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/workspaces/invites`);
+}
+
+export async function revokeWorkspaceInvite(workspaceId: string, inviteId: string): Promise<void> {
+  await apiFetch(
+    `${API}/workspaces/${encodeURIComponent(workspaceId)}/invites/${encodeURIComponent(inviteId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function detachWorkspaceDocument(workspaceId: string, documentId: string): Promise<void> {
+  await apiFetch(
+    `${API}/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}`,
+    { method: "DELETE" },
+  );
+}
+
 export async function removeWorkspace(workspaceId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}`, { method: "DELETE" });
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}`, { method: "DELETE" });
 }
 
 export async function listApiKeys(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -293,7 +379,7 @@ export async function createApiKey(name: string, scopes: string[]): Promise<{ ap
 }
 
 export async function revokeApiKey(id: string): Promise<void> {
-  await apiFetch(`${API}/developer/api-keys/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/developer/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listWebhooks(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -308,7 +394,7 @@ export async function createWebhook(url: string, events: string[]): Promise<{ we
 }
 
 export async function deleteWebhook(id: string): Promise<void> {
-  await apiFetch(`${API}/developer/webhooks/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/developer/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listFeatureFlags(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -317,9 +403,9 @@ export async function listFeatureFlags(): Promise<{ items: Array<Record<string, 
 
 export async function setFeatureFlag(key: string, enabled: boolean): Promise<void> {
   try {
-    await apiFetch(`${API}/admin/feature-flags/${key}`, {
+    await apiFetch(`${API}/admin/feature-flags/${encodeURIComponent(key)}`, {
       method: "PATCH",
-      body: JSON.stringify({ enabled, rollout_pct: 100, allowed_roles: [] }),
+      body: JSON.stringify({ enabled }),
     });
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
@@ -345,11 +431,20 @@ export async function createShareLink(payload: {
   });
 }
 
+export async function listShares(): Promise<ShareLinkInfo[]> {
+  const data = await apiFetch<{ items: ShareLinkInfo[] }>(`${API}/shares`);
+  return data.items || [];
+}
+
+export async function revokeShare(id: string): Promise<void> {
+  await apiFetch(`${API}/shares/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
 export async function updateDocument(
   id: string,
   payload: { title?: string; collection_id?: string | null; tags?: string[] },
 ): Promise<PdfDocument> {
-  const res = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${id}`, {
+  const res = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
@@ -372,11 +467,11 @@ export async function downloadDocumentsZip(documentIds: string[]): Promise<void>
 }
 
 export async function deleteCollection(id: string): Promise<void> {
-  await apiFetch(`${API}/collections/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function renameCollection(id: string, name: string): Promise<void> {
-  await apiFetch(`${API}/collections/${id}`, { method: "PATCH", body: JSON.stringify({ name }) });
+  await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
 }
 
 export async function listAdminDocuments(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -386,7 +481,7 @@ export async function listAdminDocuments(search?: string): Promise<{ items: Arra
 }
 
 export async function deleteAdminDocument(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/documents/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listAdminCollections(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -396,7 +491,7 @@ export async function listAdminCollections(search?: string): Promise<{ items: Ar
 }
 
 export async function deleteAdminCollection(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/collections/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listAdminJobs(status = "all"): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -406,7 +501,7 @@ export async function listAdminJobs(status = "all"): Promise<{ items: Array<Reco
 }
 
 export async function adminJobAction(jobId: string, action: "retry" | "cancel"): Promise<void> {
-  await apiFetch(`${API}/admin/jobs/${jobId}/${action}`, { method: "POST" });
+  await apiFetch(`${API}/admin/jobs/${encodeURIComponent(jobId)}/${encodeURIComponent(action)}`, { method: "POST" });
 }
 
 export async function adminRetryFailedJobs(): Promise<{ queued: number }> {
@@ -426,7 +521,7 @@ export async function listAdminSessions(search?: string): Promise<{ items: Array
 }
 
 export async function revokeAdminSession(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/sessions/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function createAdminUser(payload: {
@@ -445,21 +540,29 @@ export async function createAdminUser(payload: {
 }
 
 export async function deleteAdminUser(id: string, password: string, mode: "soft" | "hard" = "soft"): Promise<void> {
-  await apiFetch(`${API}/admin/users/${id}?mode=${mode}`, {
+  await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}?mode=${encodeURIComponent(mode)}`, {
     method: "DELETE",
     body: JSON.stringify({ password }),
   });
 }
 
-export async function resetAdminUserPassword(id: string, forceReset = true): Promise<{ reset_token: string; reset_url: string }> {
-  return apiFetch<{ reset_token: string; reset_url: string }>(`${API}/admin/users/${id}/reset-password`, {
+export async function resetAdminUserPassword(
+  id: string,
+  forceReset = true,
+): Promise<{ reset_token?: string | null; reset_url?: string | null; email_sent?: boolean; message?: string }> {
+  return apiFetch<{
+    reset_token?: string | null;
+    reset_url?: string | null;
+    email_sent?: boolean;
+    message?: string;
+  }>(`${API}/admin/users/${encodeURIComponent(id)}/reset-password`, {
     method: "POST",
     body: JSON.stringify({ force_reset: forceReset }),
   });
 }
 
 export async function impersonateAdminUser(id: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/admin/users/${id}/impersonate`, { method: "POST" });
+  return apiFetch<Record<string, unknown>>(`${API}/admin/users/${encodeURIComponent(id)}/impersonate`, { method: "POST" });
 }
 
 export async function stopImpersonation(): Promise<{ user: Record<string, unknown> }> {
@@ -487,7 +590,7 @@ export async function createAdminAnnouncement(payload: { title: string; body: st
 }
 
 export async function deleteAdminAnnouncement(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/announcements/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/announcements/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function listAdminFeedback(): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -495,7 +598,7 @@ export async function listAdminFeedback(): Promise<{ items: Array<Record<string,
 }
 
 export async function updateAdminFeedback(messageId: string, status: string, adminNote?: string): Promise<void> {
-  await apiFetch(`${API}/admin/feedback/${messageId}`, {
+  await apiFetch(`${API}/admin/feedback/${encodeURIComponent(messageId)}`, {
     method: "PATCH",
     body: JSON.stringify({ status, admin_note: adminNote || null }),
   });
@@ -510,7 +613,7 @@ export async function createPromptTemplate(payload: { slug: string; title: strin
 }
 
 export async function deletePromptTemplate(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/prompt-templates/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/admin/prompt-templates/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function testProvider(kind: "llm" | "embedding" | "ocr"): Promise<Record<string, unknown>> {
@@ -520,12 +623,8 @@ export async function testProvider(kind: "llm" | "embedding" | "ocr"): Promise<R
   });
 }
 
-export async function listDueFlashcards(): Promise<{ cards: Array<Record<string, unknown>> }> {
-  return apiFetch<{ cards: Array<Record<string, unknown>> }>(`${API}/flashcards/due?limit=50`);
-}
-
 export async function downloadFlashcardExport(deckId: string, title: string): Promise<void> {
-  const res = await apiDownload(`${API}/flashcards/decks/${deckId}/export`);
+  const res = await apiDownload(`${API}/flashcards/decks/${encodeURIComponent(deckId)}/export`);
   const url = URL.createObjectURL(res.blob);
   const a = document.createElement("a");
   a.href = url;
@@ -537,39 +636,32 @@ export async function downloadFlashcardExport(deckId: string, title: string): Pr
 }
 
 export async function addWorkspaceMember(workspaceId: string, email: string, role: "editor" | "viewer"): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/members`, {
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}/members`, {
     method: "POST",
     body: JSON.stringify({ email, role }),
   });
 }
 
 export async function removeWorkspaceMember(workspaceId: string, userId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/members/${userId}`, { method: "DELETE" });
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`, { method: "DELETE" });
 }
 
 export async function attachWorkspaceDocument(workspaceId: string, documentId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/documents/${documentId}`, { method: "POST" });
-}
-
-export async function detachWorkspaceDocument(workspaceId: string, documentId: string): Promise<void> {
-  await apiFetch(`${API}/workspaces/${workspaceId}/documents/${documentId}`, { method: "DELETE" });
+  await apiFetch(`${API}/workspaces/${encodeURIComponent(workspaceId)}/documents/${encodeURIComponent(documentId)}`, { method: "POST" });
 }
 
 export async function testWebhook(hookId: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/developer/webhooks/${hookId}/test`, { method: "POST" });
-}
-
-export async function listWebhookDeliveries(hookId: string): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/developer/webhooks/${hookId}/deliveries`);
+  return apiFetch<Record<string, unknown>>(`${API}/developer/webhooks/${encodeURIComponent(hookId)}/test`, { method: "POST" });
 }
 
 export async function mfaStatus(): Promise<Record<string, unknown>> {
   return apiFetch<Record<string, unknown>>(`${API}/mfa/status`);
 }
 
-export async function mfaSetup(): Promise<{ secret: string; otpauth_url: string; recovery_codes: string[] }> {
+export async function mfaSetup(password?: string): Promise<{ secret: string; otpauth_url: string; recovery_codes: string[] }> {
   return apiFetch<{ secret: string; otpauth_url: string; recovery_codes: string[] }>(`${API}/mfa/setup`, {
     method: "POST",
+    body: JSON.stringify(password ? { password } : {}),
   });
 }
 
@@ -579,6 +671,17 @@ export async function mfaEnable(code: string): Promise<void> {
 
 export async function mfaDisable(payload: { password?: string; code?: string; recovery_code?: string }): Promise<void> {
   await apiFetch(`${API}/mfa/disable`, { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function mfaRegenerateRecoveryCodes(payload: {
+  password?: string;
+  code?: string;
+  recovery_code?: string;
+}): Promise<{ recovery_codes: string[] }> {
+  return apiFetch<{ recovery_codes: string[] }>(`${API}/mfa/recovery-codes`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function downloadAccountExport(): Promise<void> {
@@ -607,7 +710,7 @@ export async function listSessions(): Promise<SessionInfo[]> {
 }
 
 export async function revokeSession(id: string): Promise<void> {
-  await apiFetch(`${API}/me/sessions/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/me/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function deleteAccount(password?: string): Promise<void> {
@@ -631,20 +734,28 @@ export function normalizeCollection(raw: Record<string, unknown>): Collection {
 }
 
 export function normalizeDocument(raw: Record<string, unknown>): PdfDocument {
+  const statusRaw = String(raw.status || "queued");
+  const status: PdfDocument["status"] = VALID_DOC_STATUSES.includes(statusRaw as PdfDocument["status"])
+    ? (statusRaw as PdfDocument["status"])
+    : "queued";
+  const size = Number(raw.size_bytes ?? raw.file_size ?? 0);
+  const pages = Number(raw.page_count ?? 0);
+  const chunks = Number(raw.chunk_count ?? 0);
+  const progress = Number(raw.progress_pct ?? 0);
   return {
     id: String(raw.id),
     title: String(raw.title || raw.original_name || "Untitled"),
     original_name: String(raw.original_name || "document.pdf"),
-    size_bytes: Number(raw.size_bytes || 0),
-    page_count: Number(raw.page_count ?? 0),
-    chunk_count: Number(raw.chunk_count ?? 0),
-    word_count: typeof raw.word_count === "number" ? raw.word_count : undefined,
+    size_bytes: Number.isFinite(size) && size >= 0 ? size : 0,
+    page_count: Number.isFinite(pages) && pages >= 0 ? Math.floor(pages) : 0,
+    chunk_count: Number.isFinite(chunks) && chunks >= 0 ? Math.floor(chunks) : 0,
+    word_count: typeof raw.word_count === "number" && Number.isFinite(raw.word_count) ? raw.word_count : undefined,
     is_scanned: Boolean(raw.is_scanned),
     requires_password: Boolean(raw.requires_password),
-    status: (raw.status as PdfDocument["status"]) || "queued",
-    progress_pct: Number(raw.progress_pct ?? 0),
+    status,
+    progress_pct: Number.isFinite(progress) ? Math.min(100, Math.max(0, progress)) : 0,
     error_message: (raw.error_message as string | null) ?? null,
-    tags: Array.isArray(raw.tags) ? (raw.tags as string[]) : [],
+    tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
     collection_id: (raw.collection_id as string | null) ?? null,
     collection_name: (raw.collection_name as string | null) ?? null,
     collection_color: (raw.collection_color as string | null) ?? null,
@@ -667,24 +778,27 @@ export async function createCollection(payload: { name: string; color?: string }
   return { collection: normalizeCollection(data.collection) };
 }
 
-export async function listDocuments(params: {
-  search?: string;
-  status?: string;
-  collection_id?: string | null;
-  sort?: string;
-  limit?: number;
-} = {}): Promise<{ documents: PdfDocument[] }> {
+export async function listDocuments(
+  params: {
+    search?: string;
+    status?: string;
+    collection_id?: string | null;
+    sort?: string;
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<{ documents: PdfDocument[] }> {
   const sp = new URLSearchParams();
   if (params.search?.trim()) sp.set("search", params.search.trim());
   if (params.status && params.status !== "all") sp.set("status", params.status);
   if (params.collection_id && params.collection_id !== "all") sp.set("collection_id", params.collection_id);
   sp.set("sort", params.sort || "newest");
   sp.set("limit", String(params.limit || 200));
-  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/documents?${sp.toString()}`);
+  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/documents?${sp.toString()}`, { signal });
   return { documents: (data.items || []).map(normalizeDocument) };
 }
 
-export async function uploadDocuments(files: File[], collectionId?: string | null) {
+export async function uploadDocuments(files: File[], collectionId?: string | null, signal?: AbortSignal) {
   const form = new FormData();
   files.forEach((file) => form.append("files", file, file.name));
   if (collectionId) form.append("collection_id", collectionId);
@@ -696,7 +810,7 @@ export async function uploadDocuments(files: File[], collectionId?: string | nul
       error: string | null;
       error_code: string | null;
     }>;
-  }>(`${API}/documents/upload`, { method: "POST", body: form });
+  }>(`${API}/documents/upload`, { method: "POST", body: form, signal });
   return {
     results: (data.items || []).map((item) => {
       const doc = item.document ? normalizeDocument(item.document) : undefined;
@@ -730,16 +844,9 @@ export async function deleteDocuments(documentIds: string[]): Promise<void> {
 }
 
 export async function unlockDocument(documentId: string, password: string): Promise<PdfDocument> {
-  const data = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${documentId}/unlock`, {
+  const data = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${encodeURIComponent(documentId)}/unlock`, {
     method: "POST",
     body: JSON.stringify({ password }),
-  });
-  return normalizeDocument(data.document);
-}
-
-export async function reindexDocument(documentId: string): Promise<PdfDocument> {
-  const data = await apiFetch<{ document: Record<string, unknown> }>(`${API}/documents/${documentId}/reindex`, {
-    method: "POST",
   });
   return normalizeDocument(data.document);
 }
@@ -751,22 +858,14 @@ export async function importDocumentFromUrl(url: string, collectionId?: string |
   });
 }
 
-export async function downloadDocument(documentId: string, filename?: string): Promise<void> {
-  const res = await apiDownload(`${API}/documents/${documentId}/file?download=true`);
-  const url = URL.createObjectURL(res.blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = res.filename || filename || "document.pdf";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
-
 /* ------------------------------------------------------------------ dashboard */
 
 export function normalizeCitation(raw: Record<string, unknown>): Citation {
-  const page = Number(raw.page_number ?? raw.page ?? 1) || 1;
+  const rawPage = Number(raw.page_number ?? raw.page ?? 1);
+  const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
+  const rawNum = Number(raw.citation_num ?? raw.num);
+  const citNum = Number.isFinite(rawNum) && rawNum > 0 ? Math.floor(rawNum) : 1;
+  const rawScore = raw.score == null ? null : Number(raw.score);
   return {
     id: raw.id ? String(raw.id) : undefined,
     chunk_id: raw.chunk_id ? String(raw.chunk_id) : null,
@@ -775,25 +874,34 @@ export function normalizeCitation(raw: Record<string, unknown>): Citation {
     page_number: page,
     section_title: (raw.section_title ?? raw.section ?? null) as string | null,
     snippet: String(raw.snippet || ""),
-    citation_num: Number(raw.citation_num ?? raw.num ?? 0) || 1,
-    score: typeof raw.score === "number" ? raw.score : null,
+    citation_num: citNum,
+    score: rawScore !== null && Number.isFinite(rawScore) ? rawScore : null,
   };
 }
 
 export function normalizeMessage(raw: Record<string, unknown>): ChatMessage {
   const citationsRaw = Array.isArray(raw.citations) ? raw.citations : [];
+  const roleRaw = String(raw.role || "assistant");
+  const role: ChatMessage["role"] = roleRaw === "user" || roleRaw === "system" ? roleRaw : "assistant";
+  const rawLatency = raw.latency_ms == null ? null : Number(raw.latency_ms);
+  const rawFeedback = raw.feedback == null ? null : Number(raw.feedback);
   return {
     id: String(raw.id),
-    role: (raw.role as ChatMessage["role"]) || "assistant",
+    role,
     content: String(raw.content || ""),
     mode: (raw.mode as string | null) ?? null,
     model_name: (raw.model_name as string | null) ?? null,
-    latency_ms: typeof raw.latency_ms === "number" ? raw.latency_ms : null,
-    feedback: typeof raw.feedback === "number" ? raw.feedback : null,
+    latency_ms: rawLatency !== null && Number.isFinite(rawLatency) ? rawLatency : null,
+    low_confidence: typeof raw.low_confidence === "boolean" ? raw.low_confidence : undefined,
+    grounding:
+      raw.grounding && typeof raw.grounding === "object"
+        ? (raw.grounding as Record<string, unknown>)
+        : null,
+    feedback: rawFeedback !== null && Number.isFinite(rawFeedback) ? rawFeedback : null,
     followups: Array.isArray(raw.followups)
-      ? (raw.followups as unknown[]).map(String)
+      ? raw.followups.filter((item) => item != null && String(item).trim() !== "").map(String)
       : Array.isArray(raw.suggested_followups)
-        ? (raw.suggested_followups as unknown[]).map(String)
+        ? raw.suggested_followups.filter((item) => item != null && String(item).trim() !== "").map(String)
         : [],
     citations: citationsRaw.map((c) => normalizeCitation(c as Record<string, unknown>)),
     created_at: String(raw.created_at || new Date().toISOString()),
@@ -881,7 +989,10 @@ export async function getDashboard(): Promise<DashboardSummary> {
 
 /* ------------------------------------------------------------------ conversations */
 
-export async function listConversations(params: { search?: string; document_id?: string } = {}): Promise<{
+export async function listConversations(
+  params: { search?: string; document_id?: string } = {},
+  signal?: AbortSignal,
+): Promise<{
   conversations: ConversationSummary[];
 }> {
   const sp = new URLSearchParams();
@@ -889,12 +1000,12 @@ export async function listConversations(params: { search?: string; document_id?:
   if (params.document_id && params.document_id !== "all") sp.set("document_id", params.document_id);
   sp.set("filter", "all");
   sp.set("limit", "200");
-  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/conversations?${sp.toString()}`);
+  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/conversations?${sp.toString()}`, { signal });
   return { conversations: (data.items || []).map((c) => normalizeConversationSummary(c)) };
 }
 
 export async function getConversationDetail(id: string): Promise<{ conversation: ConversationDetail }> {
-  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${id}`);
+  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${encodeURIComponent(id)}`);
   return { conversation: normalizeConversationDetail(data) };
 }
 
@@ -924,7 +1035,7 @@ export async function updateConversation(
     is_archived?: boolean;
   },
 ): Promise<{ conversation: ConversationDetail }> {
-  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${id}`, {
+  const data = await apiFetch<Record<string, unknown>>(`${API}/conversations/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
@@ -932,11 +1043,11 @@ export async function updateConversation(
 }
 
 export async function deleteConversation(id: string): Promise<void> {
-  await apiFetch(`${API}/conversations/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/conversations/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function downloadConversationExport(id: string, format: "md" | "txt" | "pdf", title: string): Promise<void> {
-  const res = await apiDownload(`${API}/conversations/${id}/export`, {
+  const res = await apiDownload(`${API}/conversations/${encodeURIComponent(id)}/export`, {
     method: "POST",
     body: JSON.stringify({ format }),
   });
@@ -988,7 +1099,7 @@ export async function createSavedNote(payload: {
 }
 
 export async function deleteSavedNote(id: string): Promise<void> {
-  await apiFetch(`${API}/saved/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/saved/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 /* ------------------------------------------------------------------ Q&A banks */
@@ -1001,7 +1112,7 @@ export async function listQABanks(search?: string): Promise<{ banks: QABank[] }>
 }
 
 export async function getQABank(id: string): Promise<{ bank: QABank }> {
-  return apiFetch<{ bank: QABank }>(`${API}/qa/${id}`);
+  return apiFetch<{ bank: QABank }>(`${API}/qa/${encodeURIComponent(id)}`);
 }
 
 export async function generateQABank(document_ids: string[], style = "detailed", max_items = 40): Promise<{
@@ -1014,25 +1125,25 @@ export async function generateQABank(document_ids: string[], style = "detailed",
 }
 
 export async function generateQuizFromQABank(bankId: string): Promise<{ quiz: QuizSummary }> {
-  const raw = await apiFetch<Record<string, unknown>>(`${API}/qa/${bankId}/quiz`, { method: "POST" });
+  const raw = await apiFetch<Record<string, unknown>>(`${API}/qa/${encodeURIComponent(bankId)}/quiz`, { method: "POST" });
   const quiz = normalizeQuizSummary(raw);
   rememberQuizId(quiz.id);
   return { quiz };
 }
 
 export async function bookmarkQAItem(itemId: string, bookmarked: boolean): Promise<void> {
-  await apiFetch(`${API}/qa/items/${itemId}`, {
+  await apiFetch(`${API}/qa/items/${encodeURIComponent(itemId)}`, {
     method: "PATCH",
     body: JSON.stringify({ bookmarked }),
   });
 }
 
 export async function deleteQABank(id: string): Promise<void> {
-  await apiFetch(`${API}/qa/${id}`, { method: "DELETE" });
+  await apiFetch(`${API}/qa/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 export async function downloadQABankExport(id: string, format: "md" | "pdf", title: string): Promise<void> {
-  const res = await apiDownload(`${API}/qa/${id}/export`, {
+  const res = await apiDownload(`${API}/qa/${encodeURIComponent(id)}/export`, {
     method: "POST",
     body: JSON.stringify({ format }),
   });
@@ -1093,6 +1204,8 @@ function normalizeQuizSummary(raw: Record<string, unknown>): QuizSummary {
   const config = (raw.config && typeof raw.config === "object" ? raw.config : {}) as Record<string, unknown>;
   const questionsRaw = Array.isArray(raw.questions) ? raw.questions : [];
   const result = raw.result && typeof raw.result === "object" ? (raw.result as Record<string, unknown>) : null;
+  const questionCount = Number(raw.total_questions || questionsRaw.length || 0);
+  const includeTimer = Boolean(config.include_timer);
   return {
     id: String(raw.quiz_id || raw.id || ""),
     title: String(raw.title || "Practice Quiz"),
@@ -1100,8 +1213,9 @@ function normalizeQuizSummary(raw: Record<string, unknown>): QuizSummary {
     document_ids: Array.isArray(config.selected_pdf_ids) ? (config.selected_pdf_ids as string[]) : [],
     difficulty: String(config.difficulty || "medium"),
     quiz_type: String(config.question_type || "mcq"),
-    question_count: Number(raw.total_questions || questionsRaw.length || 0),
-    time_limit_sec: Math.max(60, Number(raw.total_questions || questionsRaw.length || 6) * 60),
+    question_count: questionCount,
+    time_limit_sec: includeTimer ? Math.max(60, (questionCount || 6) * 60) : 0,
+    include_timer: includeTimer,
     is_pinned: false,
     created_at: String(raw.created_at || raw.started_at || new Date().toISOString()),
     status: String(raw.status || "in_progress"),
@@ -1167,13 +1281,52 @@ function resultToAttempt(
 
 const QUIZ_STORE_KEY = "pdfchat_quiz_ids_v2";
 
+function quizStoreKey(userId: string | null = activeUserId): string | null {
+  return userId ? `${QUIZ_STORE_KEY}:${userId}` : null;
+}
+
+export function clearStoredQuizIds(userId?: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(QUIZ_STORE_KEY);
+    const key = quizStoreKey(userId ?? activeUserId);
+    if (key) window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function writeStoredQuizIds(ids: string[]): void {
+  if (typeof window === "undefined") return;
+  const key = quizStoreKey();
+  if (!key) return;
+  try {
+    window.localStorage.setItem(key, JSON.stringify(ids.slice(0, 20)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function rememberQuizId(id: string) {
   if (typeof window === "undefined" || !id) return;
+  const key = quizStoreKey();
+  if (!key) return;
   try {
-    const raw = window.localStorage.getItem(QUIZ_STORE_KEY);
-    const ids: string[] = raw ? (JSON.parse(raw) as string[]) : [];
+    const ids = storedQuizIds();
     if (!ids.includes(id)) ids.unshift(id);
-    window.localStorage.setItem(QUIZ_STORE_KEY, JSON.stringify(ids.slice(0, 20)));
+    writeStoredQuizIds(ids);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function forgetQuizId(id: string) {
+  if (typeof window === "undefined" || !id) return;
+  const key = quizStoreKey();
+  if (!key) return;
+  try {
+    const ids = storedQuizIds().filter((item) => item !== id);
+    writeStoredQuizIds(ids);
   } catch {
     // ignore storage errors
   }
@@ -1181,10 +1334,12 @@ function rememberQuizId(id: string) {
 
 function storedQuizIds(): string[] {
   if (typeof window === "undefined") return [];
+  const key = quizStoreKey();
+  if (!key) return [];
   try {
-    const raw = window.localStorage.getItem(QUIZ_STORE_KEY);
+    const raw = window.localStorage.getItem(key);
     const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    return Array.isArray(parsed) ? parsed.map(String) : [];
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
   } catch {
     return [];
   }
@@ -1218,7 +1373,7 @@ export async function generateQuiz(payload: {
 }
 
 export async function getQuizAttempt(quizId: string): Promise<{ quiz: QuizSummary; attempt: QuizAttempt | null }> {
-  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${quizId}`);
+  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${encodeURIComponent(quizId)}`);
   const quiz = normalizeQuizSummary(raw);
   const result = raw.result && typeof raw.result === "object" ? (raw.result as Record<string, unknown>) : null;
   const attempt = result ? resultToAttempt(result, quiz.id, quiz.title) : null;
@@ -1238,14 +1393,23 @@ export async function submitQuiz(
     const value = answers[q.id];
     if (value === undefined || value === null) continue;
     if (q.question_type === "tf") {
-      converted[q.id] = value === 0 || value === "0" || value === "True" || value === "true";
+      const tfNorm = String(value).trim().toLowerCase();
+      if (!["0", "1", "true", "false"].includes(tfNorm)) {
+        continue;
+      }
+      converted[q.id] = tfNorm === "0" || tfNorm === "true";
     } else if (q.question_type === "short") {
-      converted[q.id] = String(value);
+      const trimmed = String(value).trim();
+      if (!trimmed) continue;
+      converted[q.id] = trimmed;
     } else {
-      converted[q.id] = typeof value === "number" ? value : Number(value);
+      if (typeof value === "string" && value.trim() === "") continue;
+      const idx = typeof value === "number" ? value : Number(value);
+      if (!Number.isFinite(idx) || !Number.isInteger(idx) || idx < 0) continue;
+      converted[q.id] = idx;
     }
   }
-  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${quizId}/submit`, {
+  const raw = await apiFetch<Record<string, unknown>>(`${API}/quiz/${encodeURIComponent(quizId)}/submit`, {
     method: "POST",
     body: JSON.stringify({ answers: converted }),
   });
@@ -1288,11 +1452,21 @@ export async function listQuizSummaries(): Promise<QuizSummary[]> {
   const results = await Promise.allSettled(ids.map((id) => getQuizAttempt(id)));
   const out: QuizSummary[] = [];
   const seen = new Set<string>();
-  for (const result of results) {
+  const staleIds: string[] = [];
+  results.forEach((result, idx) => {
     if (result.status === "fulfilled") {
       out.push(result.value.quiz);
       seen.add(result.value.quiz.id);
+    } else if (
+      result.reason instanceof ApiError &&
+      (result.reason.status === 404 || result.reason.status === 403)
+    ) {
+      staleIds.push(ids[idx]);
     }
+  });
+  if (staleIds.length > 0) {
+    const staleSet = new Set(staleIds);
+    writeStoredQuizIds(ids.filter((id) => !staleSet.has(id)));
   }
   const history = await listQuizAttempts().catch(() => ({ attempts: [] }));
   for (const attempt of history.attempts) {
@@ -1306,9 +1480,11 @@ export async function listQuizSummaries(): Promise<QuizSummary[]> {
       difficulty: "mixed",
       quiz_type: "mcq",
       question_count: attempt.total_count,
-      time_limit_sec: 600,
+      time_limit_sec: 0,
+      include_timer: false,
       is_pinned: false,
       created_at: attempt.created_at,
+      status: "completed",
       latest_score: attempt.score_pct,
       latest_passed: attempt.passed,
       attempt_count: 1,
@@ -1325,28 +1501,36 @@ export async function generateWeakAreasQuiz(): Promise<{ quiz: QuizSummary }> {
 }
 
 export async function deleteQuiz(quizId: string): Promise<void> {
-  await apiFetch(`${API}/quiz/${quizId}`, { method: "DELETE" });
-  if (typeof window !== "undefined") {
-    try {
-      const ids = storedQuizIds().filter((id) => id !== quizId);
-      window.localStorage.setItem(QUIZ_STORE_KEY, JSON.stringify(ids));
-    } catch {
-      // ignore storage errors
-    }
-  }
+  await apiFetch(`${API}/quiz/${encodeURIComponent(quizId)}`, { method: "DELETE" });
+  forgetQuizId(quizId);
 }
 
 /* ------------------------------------------------------------------ admin */
 
-export async function getAdminOverview(): Promise<AdminOverview> {
+export async function getAdminOverview(
+  roleOrOptions?: UserRole | null | { includeAnalytics?: boolean },
+): Promise<AdminOverview> {
+  const includeAnalytics =
+    typeof roleOrOptions === "string"
+      ? canAccessAdminPath(roleOrOptions, "/admin/ai")
+      : roleOrOptions && typeof roleOrOptions === "object" && roleOrOptions.includeAnalytics !== undefined
+        ? roleOrOptions.includeAnalytics
+        : activeUserRole !== null
+          ? canAccessAdminPath(activeUserRole, "/admin/ai")
+          : false;
+  const emptySeries = Promise.resolve({ points: [] as Array<{ date: string; value: number }> });
   const [overview, queriesRes, quizzesRes, jobsRes] = await Promise.all([
     apiFetch<Record<string, any>>(`${API}/admin/overview`),
-    apiFetch<{ points: Array<{ date: string; value: number }> }>(
-      `${API}/admin/analytics/timeseries?metric=messages&range=7d`,
-    ).catch(() => ({ points: [] })),
-    apiFetch<{ points: Array<{ date: string; value: number }> }>(
-      `${API}/admin/analytics/timeseries?metric=quizzes_generated&range=7d`,
-    ).catch(() => ({ points: [] })),
+    includeAnalytics
+      ? apiFetch<{ points: Array<{ date: string; value: number }> }>(
+          `${API}/admin/analytics/timeseries?metric=messages&range=7d`,
+        ).catch(() => ({ points: [] }))
+      : emptySeries,
+    includeAnalytics
+      ? apiFetch<{ points: Array<{ date: string; value: number }> }>(
+          `${API}/admin/analytics/timeseries?metric=quizzes_generated&range=7d`,
+        ).catch(() => ({ points: [] }))
+      : emptySeries,
     apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/admin/jobs?limit=5`).catch(() => ({ items: [] })),
   ]);
   const byDate = new Map<string, { day: string; queries: number; quizzes: number }>();
@@ -1408,7 +1592,7 @@ export async function listAdminUsers(search?: string, filterBy = "all"): Promise
       : "user";
     const quota = Number(item.storage_quota_bytes || 0);
     const used = Number(item.storage_used_bytes ?? 0);
-    const statusRaw = String(item.status || "active");
+    const status = normalizeUserStatus(item.status);
     const prefsRaw = (item.preferences && typeof item.preferences === "object"
       ? item.preferences
       : {}) as Record<string, unknown>;
@@ -1418,9 +1602,9 @@ export async function listAdminUsers(search?: string, filterBy = "all"): Promise
       full_name: String(item.full_name || "User"),
       auth_provider: prefsRaw.oauth_provider === "google" ? "google" : prefsRaw.oauth_provider === "firebase" ? "firebase" : "password",
       role,
-      status: statusRaw === "active" ? "active" : "suspended",
-      storage_quota_b: quota,
-      storage_used_b: used,
+      status,
+      storage_quota_b: Number.isFinite(quota) ? quota : 0,
+      storage_used_b: Number.isFinite(used) ? used : 0,
       doc_count: Number(item.documents_count ?? 0),
       active_sessions: 0,
       created_at: String(item.created_at || new Date().toISOString()),
@@ -1432,6 +1616,8 @@ export async function listAdminUsers(search?: string, filterBy = "all"): Promise
     filtered = rows.filter((u) => ["moderator", "admin", "super_admin"].includes(u.role));
   else if (filterBy === "google") filtered = rows.filter((u) => u.auth_provider === "google");
   else if (filterBy === "suspended") filtered = rows.filter((u) => u.status === "suspended");
+  else if (filterBy === "pending_verification") filtered = rows.filter((u) => u.status === "pending_verification");
+  else if (filterBy === "deleted") filtered = rows.filter((u) => u.status === "deleted");
   return { users: filtered };
 }
 
@@ -1443,20 +1629,20 @@ export async function updateAdminUser(
   if (payload.role !== undefined) body.role = payload.role;
   if (payload.quotaMb !== undefined) body.storage_quota_bytes = Math.max(0, Math.round(payload.quotaMb * 1024 * 1024));
   if (Object.keys(body).length > 0) {
-    await apiFetch(`${API}/admin/users/${id}`, { method: "PATCH", body: JSON.stringify(body) });
+    await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(body) });
   }
   if (payload.status === "suspended") {
-    await apiFetch(`${API}/admin/users/${id}/suspend`, {
+    await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}/suspend`, {
       method: "POST",
       body: JSON.stringify({ reason: "Suspended from admin console" }),
     });
   } else if (payload.status === "active") {
-    await apiFetch(`${API}/admin/users/${id}/activate`, { method: "POST", body: JSON.stringify({}) });
+    await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}/activate`, { method: "POST", body: JSON.stringify({}) });
   }
 }
 
 export async function revokeAdminUserSessions(id: string): Promise<void> {
-  await apiFetch(`${API}/admin/users/${id}/revoke-sessions`, { method: "POST" });
+  await apiFetch(`${API}/admin/users/${encodeURIComponent(id)}/revoke-sessions`, { method: "POST" });
 }
 
 function settingsMap(items: Array<Record<string, unknown>>): Record<string, unknown> {
@@ -1475,15 +1661,25 @@ export async function getAdminSystem(): Promise<AdminSystemData> {
     apiFetch<{
       embeddings?: AdminEmbeddingStatus;
       reranker?: AdminRerankerStatus | null;
-      system?: { ocr_enabled?: boolean };
+      system?: { ocr_enabled?: boolean; llm_enabled?: boolean; ai_mode?: string };
     }>(`${API}/admin/system/health-detail`).catch(() => null),
   ]);
   const map = settingsMap(settingsRes.items || []);
-  const llmModel = String(map.llm_model || "");
+  const llmModel = String(map.llm_model || "").trim();
+  const aiActive =
+    healthRes?.system?.ai_mode !== undefined
+      ? healthRes.system.ai_mode === "provider"
+      : healthRes?.system?.llm_enabled !== undefined
+        ? Boolean(healthRes.system.llm_enabled)
+        : Boolean(String(map.llm_base_url || "").trim() && String(map.llm_api_key || "").trim());
   const synthesizer =
-    llmModel.includes("gemini") ? `gemini:${llmModel}` :
-    llmModel && !llmModel.includes("local") ? `openai:${llmModel}` :
-    "local-extractive-rag";
+    aiActive && llmModel && !llmModel.includes("local")
+      ? llmModel.includes("gemini")
+        ? `gemini:${llmModel}`
+        : `openai:${llmModel}`
+      : aiActive
+        ? "provider"
+        : "local-extractive-rag";
   const audit_logs: AuditLogRow[] = (logsRes.items || []).map((log) => {
     const targetParts = [log.target_type, log.target_id].filter(Boolean).map(String);
     return {
@@ -1491,7 +1687,7 @@ export async function getAdminSystem(): Promise<AdminSystemData> {
       actor_email: String(log.actor_email || "system"),
       action: String(log.action || ""),
       target: targetParts.length ? targetParts.join(" · ") : null,
-      status: "updated",
+      status: String(log.status || "recorded"),
       created_at: String(log.created_at || new Date().toISOString()),
     };
   });

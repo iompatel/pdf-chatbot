@@ -1,14 +1,15 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Check, Copy, Loader2 } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { ModalSheet } from "@/components/ui/primitives";
 import { AuthShell } from "@/components/auth/AuthShell";
+import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import Loader from "@/components/kokonutui/loader";
-import { apiFetch } from "@/lib/api";
+import { ApiError, apiFetch } from "@/lib/api";
 import { acceptWorkspaceInvite, firebaseLogin, getGoogleAuthInfo, normalizeUser, startGoogleOAuth } from "@/lib/backend";
 import type { User } from "@/lib/types";
 
@@ -19,14 +20,6 @@ function GoogleLogo() {
       <path fill="#34A853" d="M12 24c3.24 0 5.95-1.07 7.94-2.9l-3.88-3c-1.08.72-2.45 1.15-4.06 1.15-3.13 0-5.78-2.11-6.72-4.96H1.27v3.1A12 12 0 0 0 12 24Z" />
       <path fill="#FBBC05" d="M5.28 14.29A7.2 7.2 0 0 1 4.9 12c0-.8.14-1.57.38-2.29V6.61H1.27A12 12 0 0 0 0 12c0 1.94.46 3.77 1.27 5.39l4.01-3.1Z" />
       <path fill="#EA4335" d="M12 4.75c1.76 0 3.34.6 4.59 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.27 6.61l4.01 3.1C6.22 6.86 8.87 4.75 12 4.75Z" />
-    </svg>
-  );
-}
-
-function AppleLogo() {
-  return (
-    <svg className="h-[16px] w-[16px] fill-current" viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M16.36 12.69c.02 2.41 2.11 3.21 2.13 3.22-.02.06-.33 1.14-1.1 2.26-.66.96-1.35 1.92-2.43 1.94-1.06.02-1.4-.63-2.61-.63s-1.59.61-2.6.65c-1.04.04-1.83-1.04-2.5-2-1.36-1.97-2.4-5.56-1-7.98.69-1.2 1.93-1.96 3.28-1.98 1.02-.02 1.99.69 2.61.69.62 0 1.79-.85 3.02-.72.51.02 1.96.21 2.89 1.56-.07.05-1.72 1-1.69 2.99Zm-2.1-6.06c.55-.67.92-1.6.82-2.53-.79.03-1.75.53-2.32 1.2-.51.59-.95 1.53-.83 2.44.88.07 1.78-.45 2.33-1.11Z" />
     </svg>
   );
 }
@@ -49,23 +42,47 @@ function LoginFormInner() {
     redirect_uri: string;
     js_origin: string;
   } | null>(null);
+  const fallbackRedirectUri =
+    typeof window !== "undefined" ? `${window.location.origin}/auth/callback/google` : "";
   const [googleSheet, setGoogleSheet] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaCode, setMfaCode] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
+  const inviteAcceptedRef = useRef<string | null>(null);
 
   useEffect(() => {
     import("@/lib/firebase").then((mod) => setFirebaseConfigured(mod.isFirebaseConfigured())).catch(() => {});
   }, []);
 
   useEffect(() => {
-    if (!loading && user) {
+    if (loading || !user) return;
+    const inviteToken = params.get("invite");
+    if (!inviteToken) {
       router.replace(user.force_password_reset ? "/settings" : "/dashboard");
+      return;
     }
-  }, [user, loading, router]);
+    if (inviteAcceptedRef.current === inviteToken) return;
+    inviteAcceptedRef.current = inviteToken;
+    acceptWorkspaceInvite(inviteToken)
+      .then(() => {
+        toast("Workspace invite accepted", "success");
+        router.replace(user.force_password_reset ? "/settings" : "/workspaces");
+      })
+      .catch((err) => {
+        const msg = (err as Error).message || "";
+        const already = msg.toLowerCase().includes("already");
+        if (!already) {
+          toast(msg || "Could not accept workspace invite.", "error");
+        }
+        router.replace(
+          user.force_password_reset ? "/settings" : already ? "/workspaces" : "/dashboard",
+        );
+      });
+  }, [user, loading, params, router, toast]);
 
   useEffect(() => {
     getGoogleAuthInfo().then(setGoogleInfo).catch(() => {});
@@ -78,6 +95,38 @@ function LoginFormInner() {
     else if (gStatus === "failed" || gStatus === "invalid_state") toast("Google sign-in failed. Please try again.", "error");
     else if (gStatus === "unverified_email") toast("Google email must be verified.", "error");
   }, [params, toast]);
+
+  const finishSignedIn = async (signedIn: User, welcomeLabel: string, inviteAlreadyHandled = false) => {
+    setUser(signedIn);
+    const refreshed = await refreshUser();
+    const inviteToken = params.get("invite");
+    let acceptedInvite = inviteAlreadyHandled && Boolean(inviteToken);
+    if (inviteToken && !inviteAlreadyHandled && inviteAcceptedRef.current !== inviteToken) {
+      inviteAcceptedRef.current = inviteToken;
+      try {
+        await acceptWorkspaceInvite(inviteToken);
+        acceptedInvite = true;
+      } catch (inviteErr) {
+        const msg = (inviteErr as Error).message || "";
+        if (msg.toLowerCase().includes("already")) {
+          acceptedInvite = true;
+        } else {
+          toast(msg || "Could not accept workspace invite.", "error");
+        }
+      }
+    }
+    toast(welcomeLabel, "success");
+    if (refreshed?.force_password_reset) {
+      router.replace("/settings");
+      return;
+    }
+    if (refreshed && refreshed.email_verified === false) {
+      toast("Check your email and verify your address before continuing.", "info");
+      router.replace("/settings");
+      return;
+    }
+    router.replace(acceptedInvite ? "/workspaces" : "/dashboard");
+  };
 
   const submitCredentials = async (em: string, pw: string) => {
     setError(null);
@@ -96,25 +145,14 @@ function LoginFormInner() {
             : {}),
         }),
       });
-      setUser(normalizeUser(res.user as unknown as Record<string, unknown>));
-      const refreshed = await refreshUser();
-      const firstName = (refreshed?.full_name || res.user.full_name || "there").split(" ")[0];
-      const inviteToken = params.get("invite");
-      if (inviteToken) {
-        try {
-          await acceptWorkspaceInvite(inviteToken);
-          toast(`Welcome, ${firstName}!`, "success");
-          router.replace("/workspaces");
-          return;
-        } catch (inviteErr) {
-          toast((inviteErr as Error).message || "Could not accept workspace invite.", "error");
-        }
-      }
-      toast(`Welcome back, ${firstName}!`, "success");
-      if (refreshed?.force_password_reset) router.replace("/settings");
-      else router.replace("/dashboard");
+      const signedIn = normalizeUser(res.user as unknown as Record<string, unknown>);
+      setMfaRequired(false);
+      setMfaCode("");
+      setUseRecovery(false);
+      const firstName = (signedIn.full_name || "there").split(" ")[0];
+      await finishSignedIn(signedIn, `Welcome back, ${firstName}!`);
     } catch (err) {
-      if (err instanceof Error && err.message.toLowerCase().includes("mfa")) {
+      if (err instanceof ApiError && err.status === 401 && err.message.trim().toLowerCase() === "mfa_required") {
         setMfaRequired(true);
         setError(null);
         return;
@@ -122,20 +160,6 @@ function LoginFormInner() {
       setError((err as Error).message || "Sign in failed.");
     } finally {
       setSubmitting(false);
-    }
-  };
-
-  const handleGoogleClick = async () => {
-    if (!googleInfo?.configured) {
-      setGoogleSheet(true);
-      return;
-    }
-    try {
-      const url = await startGoogleOAuth();
-      if (url) window.location.assign(url);
-      else setGoogleSheet(true);
-    } catch (err) {
-      toast((err as Error).message || "Couldn't start Google sign-in.", "error");
     }
   };
 
@@ -147,74 +171,92 @@ function LoginFormInner() {
       const { signInWithFirebaseGoogle } = await import("@/lib/firebase");
       const idToken = await signInWithFirebaseGoogle();
       const inviteToken = params.get("invite");
-      const signedIn = await firebaseLogin(idToken, inviteToken);
-      setUser(signedIn);
-      const refreshed = await refreshUser();
-      if (inviteToken) {
-        try {
-          await acceptWorkspaceInvite(inviteToken);
-          toast("Signed in with Firebase", "success");
-          router.replace("/workspaces");
-          return;
-        } catch (inviteErr) {
-          const msg = (inviteErr as Error).message || "";
-          if (!msg.toLowerCase().includes("already")) {
-            toast(msg || "Could not accept workspace invite.", "error");
-          } else {
-            toast("Signed in with Firebase", "success");
-            router.replace("/workspaces");
-            return;
-          }
-        }
+      const result = await firebaseLogin(idToken, inviteToken, remember);
+      if (result.mfa_required) {
+        setMfaChallengeToken(result.mfa_token);
+        return;
       }
-      toast("Signed in with Firebase", "success");
-      router.replace(refreshed?.force_password_reset ? "/settings" : "/dashboard");
+      await finishSignedIn(result.user, "Signed in with Google", Boolean(inviteToken));
     } catch (err) {
-      setError((err as Error).message || "Firebase sign-in failed.");
+      setError((err as Error).message || "Google sign-in failed.");
     } finally {
       setFirebaseBusy(false);
     }
   };
 
-  const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedUri(true);
-    toast("Copied Redirect URI", "success");
-    setTimeout(() => setCopiedUri(false), 1800);
+  const handleGoogleClick = async () => {
+    if (firebaseBusy || submitting) return;
+    let useFirebase = firebaseConfigured;
+    if (!useFirebase) {
+      try {
+        const mod = await import("@/lib/firebase");
+        useFirebase = mod.isFirebaseConfigured();
+        if (useFirebase) setFirebaseConfigured(true);
+      } catch {
+        useFirebase = false;
+      }
+    }
+    if (useFirebase) {
+      await handleFirebaseGoogle();
+      return;
+    }
+    if (!googleInfo?.configured) {
+      setGoogleSheet(true);
+      return;
+    }
+    try {
+      const url = await startGoogleOAuth();
+      if (url) {
+        try {
+          const parsed = new URL(url);
+          if (parsed.protocol !== "https:" || parsed.hostname !== "accounts.google.com") {
+            throw new Error("Unexpected OAuth URL");
+          }
+          window.location.assign(parsed.toString());
+        } catch {
+          toast("Google sign-in returned an unexpected URL.", "error");
+        }
+      } else setGoogleSheet(true);
+    } catch (err) {
+      toast((err as Error).message || "Couldn't start Google sign-in.", "error");
+    }
+  };
+
+  const handleCopy = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedUri(true);
+      toast("Copied Redirect URI", "success");
+      setTimeout(() => setCopiedUri(false), 1800);
+    } catch {
+      toast("Could not copy Redirect URI", "error");
+    }
   };
 
   return (
     <>
       <AuthShell subtitle="Sign in">
+        {mfaChallengeToken ? (
+          <MfaChallengeForm
+            mfaToken={mfaChallengeToken}
+            onSuccess={(signedIn) => finishSignedIn(signedIn, "Signed in with Google", Boolean(params.get("invite")))}
+            onCancel={() => {
+              setMfaChallengeToken(null);
+              setError(null);
+            }}
+            cancelLabel="Back to sign in"
+          />
+        ) : (
+        <>
         <div className="space-y-2.5">
           <button
             type="button"
+            disabled={submitting || firebaseBusy}
             onClick={handleGoogleClick}
-            className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/80 px-4 py-3 text-[14px] font-medium text-[var(--text-primary)] backdrop-blur-xl transition hover:bg-[var(--bg-surface)] active:scale-[0.985]"
+            className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/80 px-4 py-3 text-[14px] font-medium text-[var(--text-primary)] backdrop-blur-xl transition hover:bg-[var(--bg-surface)] active:scale-[0.985] disabled:opacity-60"
           >
-            <GoogleLogo />
-            <span>Continue with Google</span>
-          </button>
-
-          {firebaseConfigured && (
-            <button
-              type="button"
-              disabled={submitting || firebaseBusy}
-              onClick={handleFirebaseGoogle}
-              className="flex w-full items-center justify-center gap-2.5 rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-4 py-3 text-[14px] font-medium text-[var(--accent)] transition hover:bg-[var(--accent-soft)]/80 active:scale-[0.985] disabled:opacity-60"
-            >
-              <GoogleLogo />
-              <span>{firebaseBusy ? "Signing in…" : "Continue with Google (Firebase)"}</span>
-            </button>
-          )}
-
-          <button
-            type="button"
-            onClick={() => toast("Apple Sign-In requires an Apple Developer Service ID in .env", "info")}
-            className="flex w-full items-center justify-center gap-2.5 rounded-2xl bg-[var(--text-primary)] px-4 py-3 text-[14px] font-medium text-[var(--bg-surface)] transition hover:opacity-90 active:scale-[0.985]"
-          >
-            <AppleLogo />
-            <span>Continue with Apple</span>
+            {firebaseBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <GoogleLogo />}
+            <span>{firebaseBusy ? "Signing in…" : "Continue with Google"}</span>
           </button>
         </div>
 
@@ -234,7 +276,14 @@ function LoginFormInner() {
               required
               autoComplete="email"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (mfaRequired) {
+                  setMfaRequired(false);
+                  setMfaCode("");
+                  setUseRecovery(false);
+                }
+              }}
               placeholder="name@studio.com"
               className="ios-input w-full px-4 py-3 text-[15px]"
             />
@@ -319,26 +368,18 @@ function LoginFormInner() {
         </form>
 
         <div className="mt-7 flex flex-col items-center gap-3.5">
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => {
-              setEmail("demo@pdfchat.app");
-              setPassword("Demo1234!");
-              submitCredentials("demo@pdfchat.app", "Demo1234!");
-            }}
-            className="text-[13px] font-medium text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
-          >
-            Try the demo workspace →
-          </button>
-
           <p className="text-[13px] text-[var(--text-secondary)]">
             New here?{" "}
-            <Link href="/signup" className="font-medium text-[var(--accent)] hover:underline">
+            <Link
+              href={params.get("invite") ? `/signup?invite=${encodeURIComponent(params.get("invite") || "")}` : "/signup"}
+              className="font-medium text-[var(--accent)] hover:underline"
+            >
               Create account
             </Link>
           </p>
         </div>
+        </>
+        )}
       </AuthShell>
 
       <ModalSheet
@@ -355,10 +396,10 @@ function LoginFormInner() {
           </ol>
           <div className="flex items-center gap-2 rounded-2xl bg-[var(--bg-secondary)] p-3 border border-[var(--separator)]">
             <code className="flex-1 truncate text-[12px]">
-              {googleInfo?.redirect_uri || "http://localhost:3010/api/v1/auth/oauth/google/callback"}
+              {googleInfo?.redirect_uri || fallbackRedirectUri}
             </code>
             <button
-              onClick={() => handleCopy(googleInfo?.redirect_uri || "http://localhost:3010/api/v1/auth/oauth/google/callback")}
+              onClick={() => handleCopy(googleInfo?.redirect_uri || fallbackRedirectUri)}
               className="flex shrink-0 items-center gap-1 rounded-xl bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] font-semibold border border-[var(--separator)]"
             >
               {copiedUri ? <Check className="h-3.5 w-3.5 text-[var(--success)]" /> : <Copy className="h-3.5 w-3.5" />}
@@ -366,9 +407,9 @@ function LoginFormInner() {
             </button>
           </div>
           <div className="rounded-2xl bg-[var(--bg-secondary)] p-3.5 text-[12px] font-mono border border-[var(--separator)]">
-            <p className="text-[var(--text-tertiary)]"># apps/api/.env</p>
-            <p>GOOGLE_CLIENT_ID=your-id.apps.googleusercontent.com</p>
-            <p>GOOGLE_CLIENT_SECRET=your-secret</p>
+            <p className="text-[var(--text-tertiary)]"># backend/.env</p>
+            <p>OAUTH_GOOGLE_CLIENT_ID=your-id.apps.googleusercontent.com</p>
+            <p>OAUTH_GOOGLE_CLIENT_SECRET=your-secret</p>
           </div>
           <button onClick={() => setGoogleSheet(false)} className="ios-btn-primary w-full rounded-full py-2.5 text-[14px]">
             Got it

@@ -12,21 +12,50 @@ import { cn } from "@/lib/utils";
 export default function ComparePage() {
   const { toast } = useToast();
   const [docs, setDocs] = useState<PdfDocument[]>([]);
+  const [docsLoading, setDocsLoading] = useState(true);
+  const [docsError, setDocsError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [matrix, setMatrix] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    listDocuments({ status: "ready" }).then((res) => setDocs(res.documents)).catch(() => {});
-  }, []);
+    let cancelled = false;
+    listDocuments({ status: "ready" })
+      .then((res) => {
+        if (cancelled) return;
+        setDocs(res.documents);
+        setDocsError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = (err as Error).message || "Failed to load ready PDFs.";
+        setDocsError(msg);
+        toast(msg, "error");
+      })
+      .finally(() => {
+        if (!cancelled) setDocsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [toast]);
 
-  const toggle = (id: string) =>
-    setSelected((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : prev.length >= 5 ? prev : [...prev, id],
-    );
+  const toggle = (id: string) => {
+    if (selected.includes(id)) {
+      setSelected((prev) => prev.filter((x) => x !== id));
+      return;
+    }
+    if (selected.length >= 5) {
+      toast("You can compare up to 5 PDFs at a time.", "info");
+      return;
+    }
+    setSelected((prev) => [...prev, id]);
+  };
 
   const run = async () => {
+    if (loading) return;
     if (selected.length < 2) {
       setError("Choose between 2 and 5 ready PDFs.");
       return;
@@ -45,10 +74,14 @@ export default function ComparePage() {
   };
 
   const exportMatrix = async (format: "md" | "csv" | "pdf") => {
+    if (exporting) return;
+    setExporting(format);
     try {
       await downloadCompareExport(selected, undefined, format);
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      setExporting(null);
     }
   };
 
@@ -60,40 +93,51 @@ export default function ComparePage() {
       <div>
         <h1 className="apple-title text-[34px] sm:text-[44px]">Document Comparison</h1>
         <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">
-          Compare 2–5 PDFs side by side with page citations. Requires the <code>document_compare</code> feature flag.
+          Compare 2–5 PDFs side by side with page citations. Requires the <code>document_compare</code> feature flag and a plan with Compare enabled.
         </p>
       </div>
-      {docs.length === 0 ? (
+      {docsLoading ? (
+        <div className="ios-card h-28 animate-pulse" />
+      ) : docsError ? (
+        <div className="ios-card p-6 text-center">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{docsError}</p>
+        </div>
+      ) : docs.length === 0 ? (
         <EmptyState icon={<GitCompareArrows className="h-6 w-6" />} title="No ready PDFs" description="Upload and index at least two PDFs to compare them." />
       ) : (
         <div className="ios-card p-4 space-y-3">
-          <div className="flex flex-wrap gap-2">
-            {docs.map((doc) => {
-              const active = selected.includes(doc.id);
-              return (
-                <button
-                  key={doc.id}
-                  onClick={() => toggle(doc.id)}
-                  className={cn(
-                    "rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold transition",
-                    active ? "bg-[var(--accent)] text-white border-transparent" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)] border-[var(--separator)]",
-                  )}
-                >
-                  {doc.title}
-                </button>
-              );
-            })}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-2">
+              {docs.map((doc) => {
+                const active = selected.includes(doc.id);
+                return (
+                  <button
+                    key={doc.id}
+                    onClick={() => toggle(doc.id)}
+                    className={cn(
+                      "rounded-full border px-3.5 py-1.5 text-[12.5px] font-semibold transition",
+                      active ? "bg-[var(--accent)] text-white border-transparent" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)] border-[var(--separator)]",
+                    )}
+                  >
+                    {doc.title}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-[12px] font-medium text-[var(--text-tertiary)] tabular-nums">
+              {selected.length} / 5 selected
+            </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <button onClick={() => void run()} disabled={loading} className="ios-btn-primary inline-flex items-center gap-1.5 rounded-full px-5 py-2 text-[13px]">
+            <button onClick={() => void run()} disabled={loading} className="ios-btn-primary inline-flex items-center gap-1.5 rounded-full px-5 py-2 text-[13px] disabled:opacity-50">
               {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               Compare {selected.length} PDFs
             </button>
             {matrix ? (
               <>
                 {(["md", "csv", "pdf"] as const).map((fmt) => (
-                  <button key={fmt} onClick={() => void exportMatrix(fmt)} className="ios-btn-secondary rounded-full px-4 py-2 text-[12.5px] font-semibold">
-                    Export {fmt.toUpperCase()}
+                  <button key={fmt} disabled={exporting !== null} onClick={() => void exportMatrix(fmt)} className="ios-btn-secondary rounded-full px-4 py-2 text-[12.5px] font-semibold disabled:opacity-50">
+                    {exporting === fmt ? "Exporting…" : `Export ${fmt.toUpperCase()}`}
                   </button>
                 ))}
               </>

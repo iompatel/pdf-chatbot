@@ -3,11 +3,12 @@
 import base64
 import io
 import logging
+import math
 import re
 import shutil
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from app.core.config import get_settings
 from app.services.text import count_tokens, split_sentences
@@ -232,42 +233,129 @@ def ocr_available() -> bool:
     return _tesseract_available() or get_settings().ocr_provider_enabled
 
 
-def _ocr_page(page) -> str:
+_OCR_DEFAULT_DPI = 200.0
+_OCR_MAX_DIM_PX = 2400
+_OCR_MAX_PIXELS = 4_000_000
+_OCR_TESSERACT_TIMEOUT_S = 30
+
+
+def _bbox_inside_table(block_bbox: list[float] | None, table_bboxes: list[list[float]], *, pad: float = 2.0) -> bool:
+    if not block_bbox or len(block_bbox) != 4 or not table_bboxes:
+        return False
+    bx0, by0, bx1, by1 = block_bbox
+    area = max(0.0, bx1 - bx0) * max(0.0, by1 - by0)
+    if area <= 0.0:
+        return False
+    for tx0, ty0, tx1, ty1 in table_bboxes:
+        ix0 = max(bx0, tx0 - pad)
+        iy0 = max(by0, ty0 - pad)
+        ix1 = min(bx1, tx1 + pad)
+        iy1 = min(by1, ty1 + pad)
+        inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+        if inter / area >= 0.75:
+            return True
+    return False
+
+
+def _ocr_provider_credentials(settings) -> tuple[str, str]:
+    """Resolve paired (base_url, api_key) aligned with config.Settings.ocr_provider_enabled."""
+    ocr_base = (settings.ocr_base_url or "").strip()
+    ocr_key = (settings.ocr_api_key or "").strip()
+    if ocr_base:
+        return ocr_base, ocr_key
+    llm_base = (settings.llm_base_url or "").strip()
+    llm_key = (settings.llm_api_key or "").strip()
+    if llm_base:
+        return llm_base, (ocr_key or llm_key)
+    emb_base = (settings.embedding_base_url or "").strip()
+    emb_key = (settings.embedding_api_key or "").strip()
+    if emb_base:
+        return emb_base, (ocr_key or emb_key)
+    return "", ""
+
+
+def _create_ocr_client(settings) -> Any | None:
+    if not settings.ocr_provider_enabled:
+        return None
+    base, key = _ocr_provider_credentials(settings)
+    if not base or not key:
+        return None
+    from openai import OpenAI
+
+    return OpenAI(api_key=key, base_url=base, timeout=90.0, max_retries=1)
+
+
+def _render_ocr_png(page) -> bytes:
+    """Render a PDF page for OCR while capping raster dimensions to prevent OOM."""
+    import pymupdf as fitz
+
+    rect = page.rect
+    width_pt = max(1.0, float(rect.width))
+    height_pt = max(1.0, float(rect.height))
+    scale = _OCR_DEFAULT_DPI / 72.0
+    max_pt_dim = max(width_pt, height_pt)
+    if max_pt_dim * scale > _OCR_MAX_DIM_PX:
+        scale = _OCR_MAX_DIM_PX / max_pt_dim
+    est_pixels = (width_pt * scale) * (height_pt * scale)
+    if est_pixels > _OCR_MAX_PIXELS:
+        scale *= math.sqrt(_OCR_MAX_PIXELS / est_pixels)
+    scale = max(0.1, scale)
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+    return pixmap.tobytes("png")
+
+
+def _ocr_page(page, *, ocr_client: Any = None) -> str:
     """OCR a rendered page using Tesseract locally or a configured vision model."""
     settings = get_settings()
-    pixmap = page.get_pixmap(dpi=200, alpha=False)
-    png_bytes = pixmap.tobytes("png")
+    png_bytes = _render_ocr_png(page)
     if _tesseract_available():
         import pytesseract
         from PIL import Image
 
-        image = Image.open(io.BytesIO(png_bytes))
-        return pytesseract.image_to_string(image).strip()
+        with Image.open(io.BytesIO(png_bytes)) as image:
+            try:
+                return pytesseract.image_to_string(image, timeout=_OCR_TESSERACT_TIMEOUT_S).strip()
+            except RuntimeError as exc:
+                logger.warning("Tesseract OCR failed/timed out on page %s: %s", getattr(page, "number", "?"), exc)
+                return ""
     if settings.ocr_provider_enabled:
-        from openai import OpenAI
-
-        base = settings.ocr_base_url or settings.llm_base_url or settings.embedding_base_url
-        key = settings.ocr_api_key or settings.llm_api_key or settings.embedding_api_key
-        client = OpenAI(api_key=key, base_url=base, timeout=90.0, max_retries=1)
-        encoded = base64.b64encode(png_bytes).decode("ascii")
-        response = client.chat.completions.create(
-            model=settings.ocr_model,
-            messages=[
-                {
-                    "role": "system",
-                    "content": "Transcribe every piece of text on this document page accurately. Preserve headings, lists, and tables as plain text. Output only the transcribed text.",
-                },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Transcribe this page."},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
-                    ],
-                },
-            ],
-            temperature=0.0,
-        )
-        return (response.choices[0].message.content or "").strip()
+        own_client = False
+        client = ocr_client
+        if client is None:
+            client = _create_ocr_client(settings)
+            own_client = True
+        if client is None:
+            raise PdfOcrRequired(
+                "OCR provider credentials are incomplete. Set OCR_BASE_URL and OCR_API_KEY together, then retry."
+            )
+        try:
+            encoded = base64.b64encode(png_bytes).decode("ascii")
+            response = client.chat.completions.create(
+                model=settings.ocr_model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Transcribe every piece of text on this document page accurately. Preserve headings, lists, and tables as plain text. Output only the transcribed text.",
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "Transcribe this page."},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+                        ],
+                    },
+                ],
+                temperature=0.0,
+            )
+            return (response.choices[0].message.content or "").strip()
+        finally:
+            if own_client:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
     raise PdfOcrRequired(
         "This PDF looks like a scanned document, and no OCR engine is available. "
         "Install Tesseract (and pytesseract) or configure OCR_MODEL with a vision-capable provider, then retry."
@@ -333,6 +421,11 @@ def parse_pdf(
             needs_ocr = raw_text_len < 25 and image_count > 0
 
             tables = _extract_page_tables(page)
+            table_bboxes = [bbox for _, bbox in tables]
+            if table_bboxes:
+                blocks = [
+                    b for b in blocks if b.is_heading or not _bbox_inside_table(b.bbox, table_bboxes)
+                ]
             for table_md, bbox in tables:
                 blocks.append(
                     TextBlock(
@@ -355,6 +448,7 @@ def parse_pdf(
         )
 
         ocr_pages = 0
+        ocr_attempts = 0
         skipped: list[int] = []
         tesseract_ok = _tesseract_available()
         ocr_ok = tesseract_ok or settings.ocr_provider_enabled
@@ -367,24 +461,34 @@ def parse_pdf(
                     )
                 skipped = [p.page_number for p in ocr_candidates]
             else:
-                for candidate in ocr_candidates:
-                    if not tesseract_ok and ocr_pages >= 30:
-                        skipped.append(candidate.page_number)
-                        continue
-                    if progress_callback:
-                        progress_callback("ocr", 48)
-                    ocr_text = _ocr_page(doc[candidate.page_number - 1])
-                    if ocr_text:
-                        candidate.ocr_applied = True
-                        candidate.blocks = _ocr_blocks(ocr_text, candidate.page_number)
-                        candidate.text = ocr_text
-                        ocr_pages += 1
-                    else:
-                        skipped.append(candidate.page_number)
-                    # Mark page processed so the next page continues under current section.
-                    if progress_callback:
-                        pct = 48 + int(ocr_pages / max(1, len(ocr_candidates)) * 12)
-                        progress_callback("ocr", pct)
+                ocr_client = None if tesseract_ok else _create_ocr_client(settings)
+                try:
+                    for candidate in ocr_candidates:
+                        if not tesseract_ok and ocr_attempts >= 30:
+                            skipped.append(candidate.page_number)
+                            continue
+                        if progress_callback:
+                            progress_callback("ocr", 48)
+                        ocr_attempts += 1
+                        ocr_text = _ocr_page(doc[candidate.page_number - 1], ocr_client=ocr_client)
+                        if ocr_text:
+                            candidate.ocr_applied = True
+                            candidate.blocks = _ocr_blocks(ocr_text, candidate.page_number)
+                            candidate.text = ocr_text
+                            ocr_pages += 1
+                        else:
+                            skipped.append(candidate.page_number)
+                        # Mark page processed so the next page continues under current section.
+                        if progress_callback:
+                            pct = 48 + int(ocr_attempts / max(1, len(ocr_candidates)) * 12)
+                            progress_callback("ocr", pct)
+                finally:
+                    close_fn = getattr(ocr_client, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
         for page in pages:
             if page.ocr_applied:

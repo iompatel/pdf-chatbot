@@ -1,9 +1,9 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   Bell,
@@ -34,7 +34,7 @@ import ProfileDropdown from "@/components/kokonutui/profile-dropdown";
 import { createConversation, listActivities, listCollections, listConversations, listDocuments } from "@/lib/backend";
 import type { ActivityItem, Collection, ConversationSummary, PdfDocument } from "@/lib/types";
 import { canAccessAdminPath } from "@/lib/permissions";
-import { cn, formatRelativeTime, getInitials } from "@/lib/utils";
+import { cn, formatRelativeTime, getInitials, safeHttpUrl } from "@/lib/utils";
 
 const USER_NAV = [
   { href: "/dashboard", label: "Home", icon: Home },
@@ -75,7 +75,7 @@ const MOBILE_TABS = [
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, logout } = useAuth();
+  const { user, impersonating, stopImpersonating, logout } = useAuth();
   const { theme, setTheme } = useTheme();
   const { toast } = useToast();
 
@@ -86,10 +86,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [cmdQuery, setCmdQuery] = useState("");
   const [cmdDocs, setCmdDocs] = useState<PdfDocument[]>([]);
   const [cmdChats, setCmdChats] = useState<ConversationSummary[]>([]);
+  const [stoppingImpersonation, setStoppingImpersonation] = useState(false);
+  const [mobileAvatarBroken, setMobileAvatarBroken] = useState(false);
+  const cmdPanelRef = useRef<HTMLDivElement>(null);
+  const cmdPrevFocusRef = useRef<HTMLElement | null>(null);
+
+  const safeMobileAvatar = safeHttpUrl(user?.avatar_url);
+  useEffect(() => {
+    setMobileAvatarBroken(false);
+  }, [safeMobileAvatar]);
 
   const unreadCount = useMemo(() => activities.filter((a) => !a.is_read).length, [activities]);
   const isAdmin = user?.role === "admin" || user?.role === "super_admin" || user?.role === "moderator";
   const inAdminArea = pathname.startsWith("/admin");
+  const canAccessCurrentAdmin = !inAdminArea || canAccessAdminPath(user?.role, pathname);
 
   useEffect(() => {
     let mounted = true;
@@ -126,41 +136,83 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [user, pathname]);
 
   useEffect(() => {
+    if (!cmdOpen) {
+      if (cmdPrevFocusRef.current) {
+        cmdPrevFocusRef.current.focus({ preventScroll: true });
+        cmdPrevFocusRef.current = null;
+      }
+      return;
+    }
+    cmdPrevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setCmdOpen(false);
-        setShowNotif(false);
+      } else if (e.key === "Tab" && cmdPanelRef.current) {
+        const focusables = Array.from(
+          cmdPanelRef.current.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [cmdOpen]);
+
+  useEffect(() => {
+    if (!showNotif) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowNotif(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showNotif]);
 
   useEffect(() => {
     if (!cmdOpen) return;
-    let cancelled = false;
-    const load = async () => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
       try {
         const [dRes, cRes] = await Promise.all([
-          listDocuments({ search: cmdQuery }),
-          listConversations({ search: cmdQuery }),
+          listDocuments({ search: cmdQuery }, controller.signal),
+          listConversations({ search: cmdQuery }, controller.signal),
         ]);
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setCmdDocs(dRes.documents.slice(0, 4));
           setCmdChats(cRes.conversations.slice(0, 4));
         }
       } catch {
-        // ignore
+        // ignore abort / transient search error
       }
-    };
-    load();
+    }, 200);
     return () => {
-      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
     };
   }, [cmdOpen, cmdQuery]);
 
-  const handleMarkAllRead = async () => {
-    setActivities((prev) => prev.map((a) => ({ ...a, is_read: true })));
+  const handleStopImpersonating = async () => {
+    if (stoppingImpersonation) return;
+    setStoppingImpersonation(true);
+    try {
+      await stopImpersonating();
+      toast("Stopped impersonating", "info");
+      router.replace("/admin/users");
+    } catch (err) {
+      toast((err as Error).message || "Could not stop impersonating", "error");
+    } finally {
+      setStoppingImpersonation(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -342,6 +394,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       {/* Main Content Area */}
       <div className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
+        {impersonating && (
+          <div
+            role="status"
+            className="z-30 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--warning)]/35 bg-[var(--warning-soft)] px-4 py-2 text-[12.5px] font-medium text-[var(--text-primary)]"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Shield className="h-4 w-4 shrink-0 text-[var(--warning)]" />
+              <span className="truncate">
+                Viewing as <strong>{user?.email || "user"}</strong>
+                {impersonating.impersonator_email
+                  ? ` (impersonated by ${impersonating.impersonator_email})`
+                  : " (impersonation active)"}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={stoppingImpersonation}
+              onClick={() => void handleStopImpersonating()}
+              className="shrink-0 rounded-full border border-[var(--warning)]/50 bg-[var(--bg-surface)] px-3 py-1 text-[12px] font-semibold text-[var(--text-primary)] transition hover:bg-[var(--bg-secondary)] disabled:opacity-50"
+            >
+              {stoppingImpersonation ? "Stopping…" : "Stop impersonating"}
+            </button>
+          </div>
+        )}
         {!isChatRoom && user && (
           <header className="hidden shrink-0 items-center justify-end gap-2 px-6 pt-4 lg:flex">
             <ThemeToggle />
@@ -352,6 +428,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   name: user.full_name,
                   email: user.email,
                   initials: getInitials(user.full_name),
+                  avatarUrl: safeHttpUrl(user.avatar_url),
                   plan:
                     user.role === "super_admin"
                       ? "Super Admin"
@@ -407,11 +484,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 aria-label="Settings"
               >
                 {user ? getInitials(user.full_name) : "U"}
-                {user?.avatar_url && (
-                  <span
-                    aria-hidden
-                    className="absolute inset-0 bg-cover bg-center"
-                    style={{ backgroundImage: `url("${user.avatar_url}")` }}
+                {safeMobileAvatar && !mobileAvatarBroken && (
+                  <img
+                    src={safeMobileAvatar}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    onError={() => setMobileAvatarBroken(true)}
+                    className="absolute inset-0 h-full w-full object-cover"
                   />
                 )}
               </Link>
@@ -420,12 +499,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         )}
 
         <main className={cn("flex-1 min-h-0", isChatRoom ? "overflow-hidden" : "overflow-y-auto pb-24 lg:pb-10")}>
-          {inAdminArea && !isAdmin ? (
+          {inAdminArea && !canAccessCurrentAdmin ? (
             <div className="mx-auto max-w-md px-4 py-20 text-center space-y-3">
               <Shield className="mx-auto h-10 w-10 text-[var(--warning)]" />
               <h1 className="text-[22px] font-semibold tracking-[-0.03em]">Admin access required</h1>
-              <p className="text-[13.5px] text-[var(--text-secondary)]">Sign in with an administrator account to open the Admin Console.</p>
-              <Link href="/dashboard" className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">Back to Home</Link>
+              <p className="text-[13.5px] text-[var(--text-secondary)]">
+                {isAdmin
+                  ? "This section requires an admin account."
+                  : "Sign in with an administrator account to open the Admin Console."}
+              </p>
+              <Link href={isAdmin ? "/admin" : "/dashboard"} className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">
+                {isAdmin ? "Back to Admin Overview" : "Back to Home"}
+              </Link>
             </div>
           ) : (
             <motion.div
@@ -481,11 +566,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             >
               <div className="flex items-center justify-between border-b border-[var(--separator)] px-4 py-3">
                 <span className="text-[14px] font-semibold">Activity</span>
-                {unreadCount > 0 && (
-                  <button onClick={handleMarkAllRead} className="text-[12px] font-medium text-[var(--accent)]">
-                    Mark all read
-                  </button>
-                )}
               </div>
               <div className="max-h-72 overflow-y-auto divide-y divide-[var(--separator)]">
                 {activities.length === 0 ? (
@@ -521,6 +601,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               className="absolute inset-0 bg-black/35 backdrop-blur-[4px]"
             />
             <motion.div
+              ref={cmdPanelRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Command palette"
               initial={{ opacity: 0, scale: 0.96, y: -12 }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.96, y: -8 }}
@@ -536,7 +620,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   placeholder="Jump to PDF, Q&A bank, quiz, chat, or admin..."
                   className="flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--text-tertiary)]"
                 />
-                <button onClick={() => setCmdOpen(false)} className="rounded-full p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-secondary)]">
+                <button
+                  onClick={() => setCmdOpen(false)}
+                  aria-label="Close search"
+                  className="rounded-full p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-secondary)]"
+                >
                   <X className="h-4 w-4" />
                 </button>
               </div>

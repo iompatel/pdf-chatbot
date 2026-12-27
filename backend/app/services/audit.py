@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import re
 from datetime import date, datetime
 from typing import Any
@@ -15,9 +16,12 @@ REDACTED = "[REDACTED]"
 _SENSITIVE_KEY_RE = re.compile(
     r"(password|passwd|passphrase|secret|api[_-]?key|authorization|cookie|private[_-]?key|"
     r"credential|token_hash|refresh_token|access_token|reset_token|id_token|session_token|"
+    r"recovery[_-]?codes?|totp(?:[_-]?(?:code|uri|secret|seed|key))?|\btotp\b|"
+    r"service[_-]?account|csrf|mfa[_-]?code|\botp(?:[_-]?code)?\b|"
     r"^token$|^tokens?[_-]|(^|[_-])token$)",
     re.IGNORECASE,
 )
+_SECRET_VALUE_RE = re.compile(r"(?:nvapi-|sk-)[A-Za-z0-9_\-]{6,}")
 
 
 def _is_sensitive_key(key: Any) -> bool:
@@ -33,7 +37,21 @@ def redact(value: Any) -> Any:
         }
     if isinstance(value, (list, tuple, set)):
         return [redact(item) for item in value]
-    return value
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return redact(dataclasses.asdict(value))
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            return redact(model_dump())
+        except Exception:
+            return REDACTED
+    if isinstance(value, (bytes, bytearray)):
+        return "[BINARY]"
+    if isinstance(value, str):
+        return _SECRET_VALUE_RE.sub(REDACTED, value)
+    if isinstance(value, (int, float, bool, datetime, date)) or value is None:
+        return value
+    return _SECRET_VALUE_RE.sub(REDACTED, str(value))
 
 
 def _jsonable(value: Any) -> Any:

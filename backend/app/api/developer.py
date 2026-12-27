@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import uuid
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import enforce_rate_limit, get_current_user, reject_impersonation
 from app.core.db import get_db
 from app.core.security import generate_token, hash_token
 from app.models import ApiKey, User, Webhook, WebhookDelivery, utcnow
@@ -21,6 +22,8 @@ from app.services.webhooks import deliver_webhook
 router = APIRouter(prefix="/developer", tags=["developer"])
 
 API_KEY_PREFIX = "pfc"
+MAX_API_KEYS_PER_USER = 25
+MAX_WEBHOOKS_PER_USER = 10
 ALLOWED_SCOPES = {"read", "write", "documents", "chat", "quiz"}
 WEBHOOK_EVENTS = {
     "document.ingested",
@@ -77,9 +80,30 @@ def list_api_keys(
 @router.post("/api-keys", status_code=status.HTTP_201_CREATED)
 def create_api_key(
     payload: ApiKeyCreate,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
+    enforce_rate_limit(request, "developer:api-keys", 30, 3600, suffix=user.id)
+    name = payload.name.strip()[:120]
+    if not name:
+        raise HTTPException(status_code=422, detail="API key name cannot be empty.")
+    active_count = int(
+        db.scalar(
+            select(func.count(ApiKey.id)).where(
+                ApiKey.user_id == user.id,
+                ApiKey.revoked_at.is_(None),
+            )
+        )
+        or 0
+    )
+    if active_count >= MAX_API_KEYS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"You can have up to {MAX_API_KEYS_PER_USER} active API keys. Revoke one before creating another.",
+        )
     scopes = list(dict.fromkeys(s.strip().lower() for s in payload.scopes if s and s.strip()))
     invalid = [s for s in scopes if s not in ALLOWED_SCOPES]
     if invalid:
@@ -91,7 +115,7 @@ def create_api_key(
     full_key = f"{prefix}_{secret}"
     key = ApiKey(
         user_id=user.id,
-        name=payload.name.strip()[:120],
+        name=name,
         prefix=prefix,
         key_hash=hash_token(full_key),
         scopes=scopes,
@@ -100,15 +124,18 @@ def create_api_key(
     db.add(key)
     db.commit()
     db.refresh(key)
+    response.headers["Cache-Control"] = "no-store"
     return {"api_key": _api_key_out(key), "key": full_key, "secret": secret}
 
 
 @router.delete("/api-keys/{key_id}")
 def revoke_api_key(
     key_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     key = db.get(ApiKey, key_id)
     if key is None or key.user_id != user.id:
         raise HTTPException(status_code=404, detail="API key not found.")
@@ -130,9 +157,11 @@ def _webhook_out(hook: Webhook) -> dict[str, Any]:
 
 
 def _clean_events(events: list[str] | None) -> list[str]:
-    if events is None:
-        return []
+    if not events:
+        raise HTTPException(status_code=422, detail="Select at least one webhook event.")
     cleaned = list(dict.fromkeys(str(e).strip() for e in events if str(e).strip()))
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Select at least one webhook event.")
     invalid = [e for e in cleaned if e not in WEBHOOK_EVENTS]
     if invalid:
         raise HTTPException(status_code=422, detail="Unsupported webhook events: " + ", ".join(invalid))
@@ -140,6 +169,9 @@ def _clean_events(events: list[str] | None) -> list[str]:
 
 
 def _validated_url(url: str) -> str:
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme.lower() != "https":
+        raise HTTPException(status_code=422, detail="Webhook URLs must use https://.")
     try:
         return validate_public_url(url, allow_http=False)
     except ValueError as exc:
@@ -166,9 +198,21 @@ def list_webhooks(
 @router.post("/webhooks", status_code=status.HTTP_201_CREATED)
 def create_webhook(
     payload: WebhookCreate,
+    request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
+    enforce_rate_limit(request, "developer:webhooks", 20, 3600, suffix=user.id)
+    hook_count = int(
+        db.scalar(select(func.count(Webhook.id)).where(Webhook.user_id == user.id)) or 0
+    )
+    if hook_count >= MAX_WEBHOOKS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"You can create up to {MAX_WEBHOOKS_PER_USER} webhooks. Delete one before adding another.",
+        )
     url = _validated_url(payload.url)
     events = _clean_events(payload.events)
     secret = "whsec_" + generate_token(24)
@@ -182,6 +226,7 @@ def create_webhook(
     db.add(hook)
     db.commit()
     db.refresh(hook)
+    response.headers["Cache-Control"] = "no-store"
     return {"webhook": _webhook_out(hook), "secret": secret}
 
 
@@ -189,9 +234,11 @@ def create_webhook(
 def update_webhook(
     hook_id: str,
     payload: WebhookUpdate,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     hook = _get_hook(db, user.id, hook_id)
     fields = payload.model_fields_set
     if "url" in fields and payload.url is not None:
@@ -209,9 +256,11 @@ def update_webhook(
 @router.delete("/webhooks/{hook_id}")
 def delete_webhook(
     hook_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
     hook = _get_hook(db, user.id, hook_id)
     db.delete(hook)
     db.commit()
@@ -252,9 +301,12 @@ def list_deliveries(
 @router.post("/webhooks/{hook_id}/test")
 def test_webhook(
     hook_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    reject_impersonation(request)
+    enforce_rate_limit(request, "developer:webhook-test", 10, 300, suffix=user.id)
     hook = _get_hook(db, user.id, hook_id)
     try:
         validate_public_url(hook.url, allow_http=False)
