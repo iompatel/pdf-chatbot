@@ -508,7 +508,7 @@ def admin_me(
     mfa = db.get(UserMfa, user.id)
     csrf = request.cookies.get(ADMIN_CSRF_COOKIE, "")
     return {
-        "user": user_out(user, used_bytes=storage_used_bytes(db, user.id)),
+        "user": user_out(user, used_bytes=0),
         "mfa_enabled": bool(mfa and mfa.enabled),
         "remaining_recovery_codes": len(mfa.recovery_codes_hashed or []) if mfa else 0,
         "csrf_token": csrf,

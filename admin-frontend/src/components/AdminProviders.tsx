@@ -1,9 +1,14 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
-import { ApiError, setForbiddenHandler, setSessionExpiredHandler } from "@/lib/admin-api";
+import {
+  ApiError,
+  clearAdminCache,
+  getAdminCsrfToken,
+  setForbiddenHandler,
+  setSessionExpiredHandler,
+} from "@/lib/admin-api";
 import { adminLogout, getAdminMe, setActiveAdminRole } from "@/lib/admin-backend";
 import type { User } from "@/lib/types";
 
@@ -30,6 +35,7 @@ const AuthContext = createContext<{
   mfaEnabled: boolean;
   loading: boolean;
   refreshUser: () => Promise<User | null>;
+  completeLogin: (user: User, mfaEnabled?: boolean) => void;
   setUser: React.Dispatch<React.SetStateAction<User | null>>;
   logout: () => Promise<void>;
 }>({
@@ -37,6 +43,7 @@ const AuthContext = createContext<{
   mfaEnabled: false,
   loading: true,
   refreshUser: async () => null,
+  completeLogin: () => {},
   setUser: () => {},
   logout: async () => {},
 });
@@ -72,7 +79,9 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    const saved = ((typeof window !== "undefined" ? localStorage.getItem("pdfchat_admin_theme") : null) as ThemeMode | null) || "system";
+    const saved =
+      ((typeof window !== "undefined" ? localStorage.getItem("pdfchat_admin_theme") : null) as ThemeMode | null) ||
+      "system";
     setThemeState(saved);
     applyTheme(saved);
   }, [applyTheme]);
@@ -98,8 +107,26 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
     }, 3400);
   }, []);
 
+  const completeLogin = useCallback((signedIn: User, mfa = true) => {
+    reqIdRef.current += 1;
+    clearAdminCache();
+    setActiveAdminRole(signedIn.role ?? null);
+    setUser(signedIn);
+    setMfaEnabled(mfa);
+    setLoading(false);
+  }, []);
+
   const refreshUser = useCallback(async () => {
     const id = ++reqIdRef.current;
+    // Skip the network round-trip entirely when no admin CSRF cookie exists (cold unauthenticated visit).
+    if (!getAdminCsrfToken()) {
+      clearAdminCache();
+      setActiveAdminRole(null);
+      setUser(null);
+      setMfaEnabled(false);
+      setLoading(false);
+      return null;
+    }
     try {
       const me = await getAdminMe();
       if (id !== reqIdRef.current) return null;
@@ -110,6 +137,7 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
     } catch (err) {
       if (id !== reqIdRef.current) return null;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearAdminCache();
         setActiveAdminRole(null);
         setUser(null);
         setMfaEnabled(false);
@@ -123,6 +151,7 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setSessionExpiredHandler(() => {
       reqIdRef.current += 1;
+      clearAdminCache();
       setActiveAdminRole(null);
       setUser(null);
       setMfaEnabled(false);
@@ -148,6 +177,7 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    clearAdminCache();
     setActiveAdminRole(null);
     setUser(null);
     setMfaEnabled(false);
@@ -156,17 +186,16 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
   return (
     <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme }}>
       <ToastContext.Provider value={{ toast }}>
-        <AuthContext.Provider value={{ user, mfaEnabled, loading, refreshUser, setUser, logout }}>
+        <AuthContext.Provider
+          value={{ user, mfaEnabled, loading, refreshUser, completeLogin, setUser, logout }}
+        >
           {children}
-          <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex flex-col gap-2">
-            <AnimatePresence>
+          {toasts.length > 0 && (
+            <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex flex-col gap-2">
               {toasts.map((t) => (
-                <motion.div
+                <div
                   key={t.id}
-                  initial={{ opacity: 0, y: 12, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 8, scale: 0.96 }}
-                  className="pointer-events-auto flex items-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/95 px-4 py-2.5 text-[13px] font-medium shadow-lg backdrop-blur-xl"
+                  className="pointer-events-auto flex items-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/95 px-4 py-2.5 text-[13px] font-medium shadow-lg backdrop-blur-xl transition-all duration-150"
                 >
                   {t.kind === "success" ? (
                     <CheckCircle2 className="h-4 w-4 text-[var(--success)]" />
@@ -184,10 +213,10 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
-                </motion.div>
+                </div>
               ))}
-            </AnimatePresence>
-          </div>
+            </div>
+          )}
         </AuthContext.Provider>
       </ToastContext.Provider>
     </ThemeContext.Provider>

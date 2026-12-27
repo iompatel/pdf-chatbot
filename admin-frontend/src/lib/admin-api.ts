@@ -21,6 +21,12 @@ let sessionExpiredHandler: (() => void) | null = null;
 let forbiddenHandler: (() => void) | null = null;
 let refreshPromise: Promise<boolean> | null = null;
 const inflightGets = new Map<string, Promise<unknown>>();
+const responseCache = new Map<string, { data: unknown; expiresAt: number }>();
+const DEFAULT_GET_CACHE_TTL_MS = 20_000;
+
+export function clearAdminCache(): void {
+  responseCache.clear();
+}
 
 export function setSessionExpiredHandler(handler: (() => void) | null) {
   sessionExpiredHandler = handler;
@@ -143,13 +149,32 @@ async function performFetch<T>(path: string, init: RequestInit = {}, retried = f
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const method = (init.method || "GET").toUpperCase();
+  const isAuthPath = path.startsWith(`${API_BASE}/auth/`);
+  // Any mutation invalidates cached GET responses so tabs stay accurate without manual reloads.
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    clearAdminCache();
+    return performFetch<T>(path, init);
+  }
+  if (!init.signal && !isAuthPath) {
+    const cached = responseCache.get(path);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+  }
   // Coalesce identical concurrent GET requests so rapid renders never duplicate work.
-  if (method === "GET" && !init.signal) {
+  if (!init.signal) {
     const existing = inflightGets.get(path);
     if (existing) return existing as Promise<T>;
-    const promise = performFetch<T>(path, init).finally(() => {
-      inflightGets.delete(path);
-    });
+    const promise = performFetch<T>(path, init)
+      .then((data) => {
+        if (!isAuthPath) {
+          responseCache.set(path, { data, expiresAt: Date.now() + DEFAULT_GET_CACHE_TTL_MS });
+        }
+        return data;
+      })
+      .finally(() => {
+        inflightGets.delete(path);
+      });
     inflightGets.set(path, promise);
     return promise;
   }

@@ -1,17 +1,18 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Copy, Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from "lucide-react";
 import { useAuth, useToast } from "@/components/AdminProviders";
 import { ApiError } from "@/lib/admin-api";
 import { adminLogin, adminMfaEnable, adminMfaSetup } from "@/lib/admin-backend";
+import type { User } from "@/lib/types";
 
 type Step = "credentials" | "mfa_verify" | "mfa_enroll" | "recovery_codes";
 
 export default function AdminLoginPage() {
   const router = useRouter();
-  const { setUser, refreshUser } = useAuth();
+  const { user, loading, completeLogin } = useAuth();
   const { toast } = useToast();
 
   const [step, setStep] = useState<Step>("credentials");
@@ -24,9 +25,16 @@ export default function AdminLoginPage() {
   const [enrollSecret, setEnrollSecret] = useState("");
   const [enrollUri, setEnrollUri] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
+  const [enrolledUser, setEnrolledUser] = useState<User | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!loading && user && step !== "recovery_codes") {
+      router.replace("/");
+    }
+  }, [loading, user, step, router]);
 
   const copyText = async (label: string, value: string) => {
     try {
@@ -39,8 +47,8 @@ export default function AdminLoginPage() {
     }
   };
 
-  const finishSignIn = async () => {
-    await refreshUser();
+  const finishSignIn = (signedIn: User, mfa = true) => {
+    completeLogin(signedIn, mfa);
     toast("Signed in to Admin Console", "success");
     router.replace("/");
   };
@@ -62,8 +70,7 @@ export default function AdminLoginPage() {
         else payload.mfa_code = mfaCode.trim();
       }
       const result = await adminLogin(payload);
-      setUser(result.user);
-      await finishSignIn();
+      finishSignIn(result.user, result.mfa_enabled);
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401 && err.message === "mfa_required") {
@@ -103,7 +110,7 @@ export default function AdminLoginPage() {
     setSubmitting(true);
     try {
       const res = await adminMfaEnable(setupToken, mfaCode.trim());
-      setUser(res.user);
+      setEnrolledUser(res.user);
       setStep("recovery_codes");
     } catch (err) {
       setError((err as Error).message || "Invalid authenticator code.");
@@ -326,7 +333,10 @@ export default function AdminLoginPage() {
             </button>
             <button
               type="button"
-              onClick={() => void finishSignIn()}
+              onClick={() => {
+                if (enrolledUser) finishSignIn(enrolledUser, true);
+                else router.replace("/");
+              }}
               className="ios-btn-primary w-full rounded-full px-4 py-3 text-[15px] font-medium"
             >
               I saved them — enter console

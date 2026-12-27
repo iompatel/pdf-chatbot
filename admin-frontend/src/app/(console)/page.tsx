@@ -61,6 +61,7 @@ export default function AdminOverviewPage() {
   const [data, setData] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
     if (!isStaff) {
@@ -86,7 +87,7 @@ export default function AdminOverviewPage() {
     return () => {
       cancelled = true;
     };
-  }, [userId, userRole, isStaff, toast]);
+  }, [userId, userRole, isStaff, reloadTick, toast]);
 
   if (!loading && !isStaff) {
     return (
@@ -149,8 +150,15 @@ export default function AdminOverviewPage() {
           {[1, 2, 3, 4].map((i) => <div key={i} className="ios-card h-28 animate-pulse" />)}
         </div>
       ) : error || !data ? (
-        <div className="ios-card p-6 text-center space-y-2">
+        <div className="ios-card p-6 text-center space-y-3">
           <p className="text-[14px] font-semibold text-[var(--danger)]">{error || "Overview unavailable."}</p>
+          <button
+            type="button"
+            onClick={() => setReloadTick((n) => n + 1)}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[13px] font-semibold"
+          >
+            Retry
+          </button>
         </div>
       ) : (
         <>
