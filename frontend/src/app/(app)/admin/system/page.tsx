@@ -18,8 +18,11 @@ export default function AdminSystemPage() {
   const { toast } = useToast();
   const [data, setData] = useState<AdminSystemData | null>(null);
   const [maxMb, setMaxMb] = useState(50);
+  const [maxMbInput, setMaxMbInput] = useState("50");
   const [maxPages, setMaxPages] = useState(500);
+  const [maxPagesInput, setMaxPagesInput] = useState("500");
   const [quotaMb, setQuotaMb] = useState(500);
+  const [quotaMbInput, setQuotaMbInput] = useState("500");
   const [compareEnabled, setCompareEnabled] = useState(false);
   const [flagError, setFlagError] = useState<string | null>(null);
   const [togglingFlag, setTogglingFlag] = useState(false);
@@ -37,8 +40,11 @@ export default function AdminSystemPage() {
         if (cancelled) return;
         setData(res);
         setMaxMb(res.max_upload_mb);
+        setMaxMbInput(String(res.max_upload_mb));
         setMaxPages(res.max_pages_per_pdf);
+        setMaxPagesInput(String(res.max_pages_per_pdf));
         setQuotaMb(res.storage_quota_mb);
+        setQuotaMbInput(String(res.storage_quota_mb));
       })
       .catch((err) => {
         if (!cancelled) toast((err as Error).message, "error");
@@ -132,26 +138,38 @@ export default function AdminSystemPage() {
 
   const handleSave = async () => {
     if (savingLimits) return;
-    if (!Number.isFinite(maxMb) || maxMb < 1 || maxMb > 2048) {
+    const rawMaxMb = maxMbInput.trim();
+    const rawMaxPages = maxPagesInput.trim();
+    const rawQuotaMb = quotaMbInput.trim();
+    const parsedMaxMb = Number(rawMaxMb);
+    const parsedMaxPages = Number(rawMaxPages);
+    const parsedQuotaMb = Number(rawQuotaMb);
+    if (!rawMaxMb || !Number.isFinite(parsedMaxMb) || parsedMaxMb < 1 || parsedMaxMb > 2048) {
       toast("Max file size must be between 1 and 2048 MB.", "error");
       return;
     }
-    if (!Number.isFinite(maxPages) || maxPages < 1 || maxPages > 5000) {
+    if (!rawMaxPages || !Number.isFinite(parsedMaxPages) || parsedMaxPages < 1 || parsedMaxPages > 5000) {
       toast("Max pages per PDF must be between 1 and 5000.", "error");
       return;
     }
-    if (!Number.isFinite(quotaMb) || quotaMb < 10 || quotaMb > 102400) {
+    if (!rawQuotaMb || !Number.isFinite(parsedQuotaMb) || parsedQuotaMb < 10 || parsedQuotaMb > 102400) {
       toast("Storage per user must be between 10 and 102,400 MB.", "error");
       return;
     }
     setSavingLimits(true);
     try {
       const res = await updateAdminSystem({
-        max_upload_mb: Math.round(maxMb),
-        max_pages_per_pdf: Math.round(maxPages),
-        storage_quota_mb: Math.round(quotaMb),
+        max_upload_mb: Math.round(parsedMaxMb),
+        max_pages_per_pdf: Math.round(parsedMaxPages),
+        storage_quota_mb: Math.round(parsedQuotaMb),
       });
       setData(res);
+      setMaxMb(res.max_upload_mb);
+      setMaxMbInput(String(res.max_upload_mb));
+      setMaxPages(res.max_pages_per_pdf);
+      setMaxPagesInput(String(res.max_pages_per_pdf));
+      setQuotaMb(res.storage_quota_mb);
+      setQuotaMbInput(String(res.storage_quota_mb));
       toast("System configuration saved", "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -392,13 +410,31 @@ export default function AdminSystemPage() {
                     type="number"
                     min={1}
                     max={2048}
-                    value={maxMb}
-                    onChange={(e) => setMaxMb(Number(e.target.value))}
+                    value={maxMbInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMaxMbInput(val);
+                      const n = Number(val);
+                      if (val.trim() !== "" && Number.isFinite(n)) setMaxMb(Math.max(1, n));
+                    }}
                     aria-label="Max file size in MB"
                     className="ios-input w-24 px-2.5 py-1 text-right text-[13px] text-[var(--accent)] tabular-nums"
                   />
                 </div>
-                <input type="range" min={Math.min(10, Math.max(1, maxMb))} max={Math.max(200, maxMb)} step={10} value={Number.isFinite(maxMb) ? maxMb : 50} onChange={(e) => setMaxMb(Number(e.target.value))} aria-label="Max file size slider" className="mt-2 w-full accent-[var(--accent)]" />
+                <input
+                  type="range"
+                  min={Math.min(10, Math.max(1, maxMb))}
+                  max={Math.max(200, maxMb)}
+                  step={10}
+                  value={Number.isFinite(maxMb) ? maxMb : 50}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setMaxMb(next);
+                    setMaxMbInput(String(next));
+                  }}
+                  aria-label="Max file size slider"
+                  className="mt-2 w-full accent-[var(--accent)]"
+                />
               </div>
               <div>
                 <div className="flex items-center justify-between gap-2 text-[13.5px] font-semibold">
@@ -407,13 +443,31 @@ export default function AdminSystemPage() {
                     type="number"
                     min={1}
                     max={5000}
-                    value={maxPages}
-                    onChange={(e) => setMaxPages(Number(e.target.value))}
+                    value={maxPagesInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setMaxPagesInput(val);
+                      const n = Number(val);
+                      if (val.trim() !== "" && Number.isFinite(n)) setMaxPages(Math.max(1, n));
+                    }}
                     aria-label="Max pages per PDF"
                     className="ios-input w-24 px-2.5 py-1 text-right text-[13px] text-[var(--accent)] tabular-nums"
                   />
                 </div>
-                <input type="range" min={Math.min(50, Math.max(1, maxPages))} max={Math.max(1000, maxPages)} step={50} value={Number.isFinite(maxPages) ? maxPages : 500} onChange={(e) => setMaxPages(Number(e.target.value))} aria-label="Max pages slider" className="mt-2 w-full accent-[var(--accent)]" />
+                <input
+                  type="range"
+                  min={Math.min(50, Math.max(1, maxPages))}
+                  max={Math.max(1000, maxPages)}
+                  step={50}
+                  value={Number.isFinite(maxPages) ? maxPages : 500}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setMaxPages(next);
+                    setMaxPagesInput(String(next));
+                  }}
+                  aria-label="Max pages slider"
+                  className="mt-2 w-full accent-[var(--accent)]"
+                />
               </div>
               <div>
                 <div className="flex items-center justify-between gap-2 text-[13.5px] font-semibold">
@@ -422,13 +476,31 @@ export default function AdminSystemPage() {
                     type="number"
                     min={10}
                     max={102400}
-                    value={quotaMb}
-                    onChange={(e) => setQuotaMb(Number(e.target.value))}
+                    value={quotaMbInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setQuotaMbInput(val);
+                      const n = Number(val);
+                      if (val.trim() !== "" && Number.isFinite(n)) setQuotaMb(Math.max(10, n));
+                    }}
                     aria-label="Storage per user in MB"
                     className="ios-input w-24 px-2.5 py-1 text-right text-[13px] text-[var(--accent)] tabular-nums"
                   />
                 </div>
-                <input type="range" min={Math.min(100, Math.max(10, quotaMb))} max={Math.max(2000, quotaMb)} step={50} value={Number.isFinite(quotaMb) ? quotaMb : 500} onChange={(e) => setQuotaMb(Number(e.target.value))} aria-label="Storage per user slider" className="mt-2 w-full accent-[var(--accent)]" />
+                <input
+                  type="range"
+                  min={Math.min(100, Math.max(10, quotaMb))}
+                  max={Math.max(2000, quotaMb)}
+                  step={50}
+                  value={Number.isFinite(quotaMb) ? quotaMb : 500}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setQuotaMb(next);
+                    setQuotaMbInput(String(next));
+                  }}
+                  aria-label="Storage per user slider"
+                  className="mt-2 w-full accent-[var(--accent)]"
+                />
               </div>
               <button onClick={() => void handleSave()} disabled={savingLimits} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px] disabled:opacity-50">
                 {savingLimits ? "Saving…" : "Save Limits"}

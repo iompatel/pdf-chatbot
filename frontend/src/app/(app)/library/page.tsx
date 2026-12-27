@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -338,12 +338,16 @@ function LibraryInner() {
   };
 
   const readyCount = docs.filter((d) => d.status === "ready").length;
-  const saveCollections = collections.map((c) => ({
-    id: c.id,
-    name: c.name,
-    count: c.doc_count,
-    color: "bg-[var(--bg-secondary)]",
-  }));
+  const saveCollections = useMemo(
+    () =>
+      collections.map((c) => ({
+        id: c.id,
+        name: c.name,
+        count: c.doc_count,
+        color: "bg-[var(--bg-secondary)]",
+      })),
+    [collections],
+  );
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 lg:px-8 space-y-5">
