@@ -115,6 +115,14 @@ def test_compare_matrix_gate_exports_and_isolation(client):
         )
         assert res.status_code == 200, res.text
 
+    # Free plan lacks features.compare; upgrade the user to Pro before calling /compare.
+    upgrade = admin.patch(
+        f"/api/v1/admin/users/{data['user']['id']}",
+        json={"plan_tier": "pro"},
+        headers=headers(admin),
+    )
+    assert upgrade.status_code == 200, upgrade.text
+
     auto = user.post(
         "/api/v1/compare",
         json={"document_ids": [doc_a["id"], doc_b["id"]]},
@@ -151,7 +159,8 @@ def test_compare_matrix_gate_exports_and_isolation(client):
         assert exported.status_code == 200, exported.text
         assert content_type in exported.headers["content-type"]
         assert len(exported.content) > 20
-    assert b"Helios" in exported.content or True
+        if fmt in ("md", "csv"):
+            assert b"Helios" in exported.content
 
     too_few = user.post(
         "/api/v1/compare", json={"document_ids": [doc_a["id"]]}, headers=headers(user)
@@ -159,7 +168,12 @@ def test_compare_matrix_gate_exports_and_isolation(client):
     assert too_few.status_code == 422
 
     other = new_client()
-    register(other, "compare-other")
+    other_data = register(other, "compare-other")
+    assert admin.patch(
+        f"/api/v1/admin/users/{other_data['user']['id']}",
+        json={"plan_tier": "pro"},
+        headers=headers(admin),
+    ).status_code == 200
     leaked = other.post(
         "/api/v1/compare",
         json={"document_ids": [doc_a["id"], doc_b["id"]]},
@@ -339,7 +353,7 @@ def test_share_links_password_expiry_revoke_and_view_count(client):
 
     created = user.post(
         "/api/v1/shares",
-        json={"resource_type": "saved_note", "resource_id": note_id, "password": "secret1", "expires_in_days": 5},
+        json={"resource_type": "saved_note", "resource_id": note_id, "password": "secret12", "expires_in_days": 5},
         headers=headers(user),
     )
     assert created.status_code == 201, created.text
@@ -357,19 +371,19 @@ def test_share_links_password_expiry_revoke_and_view_count(client):
     assert need_pw.json()["detail"] == "password_required"
     wrong = anon.post(f"/api/v1/share/{token}", json={"password": "nope"})
     assert wrong.status_code == 401
-    ok = anon.post(f"/api/v1/share/{token}", json={"password": "secret1"})
+    ok = anon.post(f"/api/v1/share/{token}", json={"password": "secret12"})
     assert ok.status_code == 200, ok.text
     body = ok.json()
     assert body["resource"]["title"] == "Shared Helios Answer"
     assert body["view_count"] == 1
     assert body["resource"].get("user_id") is None
 
-    again = anon.post(f"/api/v1/share/{token}", json={"password": "secret1"})
+    again = anon.post(f"/api/v1/share/{token}", json={"password": "secret12"})
     assert again.json()["view_count"] == 2
 
     revoked = user.delete(f"/api/v1/shares/{share['id']}", headers=headers(user))
     assert revoked.status_code == 200
-    gone = anon.post(f"/api/v1/share/{token}", json={"password": "secret1"})
+    gone = anon.post(f"/api/v1/share/{token}", json={"password": "secret12"})
     assert gone.status_code == 410
 
     # Expired link is rejected.
@@ -410,12 +424,25 @@ def test_workspaces_members_invites_and_suspension(client):
 
     member = new_client()
     member_data = register(member, "ws-member")
-    added = owner.post(
+    # Regular owners cannot directly force users into a workspace; they must invite them.
+    direct_denied = owner.post(
         f"/api/v1/workspaces/{ws_id}/members",
         json={"email": member_data["email"], "role": "editor"},
         headers=headers(owner),
     )
-    assert added.status_code == 201, added.text
+    assert direct_denied.status_code == 403, direct_denied.text
+    member_invite = owner.post(
+        f"/api/v1/workspaces/{ws_id}/invites",
+        json={"email": member_data["email"], "role": "editor", "expires_in_days": 3},
+        headers=headers(owner),
+    )
+    assert member_invite.status_code == 201, member_invite.text
+    accepted_member = member.post(
+        "/api/v1/workspaces/invites/accept",
+        json={"token": member_invite.json()["token"]},
+        headers=headers(member),
+    )
+    assert accepted_member.status_code == 200, accepted_member.text
     member_view = member.get(f"/api/v1/workspaces/{ws_id}", headers=headers(member))
     assert member_view.status_code == 200
     assert any(m["email"] == member_data["email"] and m["role"] == "editor" for m in member_view.json()["members"])
@@ -602,7 +629,7 @@ def test_admin_settings_secrets_announcements_and_playground(client):
     assert res.status_code == 200, res.text
     items = {item["key"]: item for item in res.json()["items"]}
     assert items["llm_api_key"]["value"] != "sk-test-super-secret-1234"
-    assert "secret" in items["llm_api_key"]["value"] or "sk-" in items["llm_api_key"]["value"]
+    assert items["llm_api_key"]["value"] == "••••1234"
     assert items["dense_top_k"]["value"] == 12
     # Restore defaults (clearing the secret with "" actually clears the stored key).
     reset = admin.patch(

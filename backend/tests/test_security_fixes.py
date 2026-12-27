@@ -61,14 +61,14 @@ def test_webhooks_require_https_and_shares_reject_query_passwords(client):
     assert note.status_code == 201
     created = user.post(
         "/api/v1/shares",
-        json={"resource_type": "saved_note", "resource_id": note.json()["note"]["id"], "password": "secret1"},
+        json={"resource_type": "saved_note", "resource_id": note.json()["note"]["id"], "password": "secret12"},
         headers=headers(user),
     )
     assert created.status_code == 201
     token = created.json()["share"]["token"]
     anon = new_client()
-    assert anon.get(f"/api/v1/share/{token}", params={"password": "secret1"}).status_code == 401
-    assert anon.post(f"/api/v1/share/{token}", json={"password": "secret1"}).status_code == 200
+    assert anon.get(f"/api/v1/share/{token}", params={"password": "secret12"}).status_code == 401
+    assert anon.post(f"/api/v1/share/{token}", json={"password": "secret12"}).status_code == 200
 
 
 def test_mfa_totp_replay_is_rejected(client):
