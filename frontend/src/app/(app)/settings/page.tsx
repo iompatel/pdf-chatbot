@@ -189,9 +189,19 @@ export default function SettingsPage() {
     }
   };
 
-  const performDeleteAccount = async (password?: string) => {
+  const performDeleteAccount = async (confirmation: string) => {
+    const value = user?.has_password ? confirmation : confirmation.trim();
+    if (!value) {
+      toast(
+        user?.has_password
+          ? "Enter your password to confirm account deletion."
+          : "Type your account email to confirm account deletion.",
+        "error",
+      );
+      return;
+    }
     try {
-      await deleteAccount(password);
+      await deleteAccount(value);
       setDeleteOpen(false);
       await logout().catch(() => {});
       setUser(null);
@@ -203,10 +213,6 @@ export default function SettingsPage() {
 
   const handleDeleteAccount = () => {
     if (!window.confirm("Delete your account, all PDFs, vectors, and chat history permanently?")) return;
-    if (!user?.has_password) {
-      void performDeleteAccount(undefined);
-      return;
-    }
     setDeleteOpen(true);
   };
 
@@ -962,9 +968,13 @@ export default function SettingsPage() {
         open={deleteOpen}
         onClose={() => setDeleteOpen(false)}
         title="Delete account"
-        description="Enter your password to permanently delete your account and all data."
-        inputType="password"
-        placeholder="Your password"
+        description={
+          user?.has_password
+            ? "Enter your password to permanently delete your account and all data."
+            : "Type your account email to permanently delete your account and all data."
+        }
+        inputType={user?.has_password ? "password" : "email"}
+        placeholder={user?.has_password ? "Your password" : user?.email || "Your account email"}
         required
         confirmLabel="Delete account"
         onSubmit={(value) => performDeleteAccount(value)}
