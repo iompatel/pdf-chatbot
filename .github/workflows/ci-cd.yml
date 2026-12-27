@@ -374,6 +374,7 @@ jobs:
     steps:
       - name: Validate Cloudflare credentials
         id: check_secrets
+        working-directory: .
         shell: bash
         run: |
           if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
