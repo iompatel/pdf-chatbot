@@ -250,6 +250,11 @@ def test_health_503_when_degraded_and_trimmed_in_production(client, monkeypatch)
     assert degraded.json()["status"] == "degraded"
     assert degraded.json()["storage"] == "unavailable"
 
+    live = client.get("/livez")
+    assert live.status_code == 200
+    assert live.headers.get("cache-control") == "no-store"
+    assert live.json() == {"status": "ok"}
+
 
 def test_cors_preflight_gets_observability_and_security_headers(monkeypatch):
     settings = get_settings()

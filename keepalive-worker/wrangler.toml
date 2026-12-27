@@ -4,7 +4,13 @@ compatibility_date = "2026-12-26"
 workers_dev = false
 
 [triggers]
-crons = ["*/10 * * * *"]
+crons = ["*/5 * * * *"]
 
 [vars]
-KEEPALIVE_URL = "https://pdf-chatbot-api-2qym.onrender.com/health"
+KEEPALIVE_URL = "https://pdf-chatbot-api-2qym.onrender.com/livez"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true

@@ -214,7 +214,7 @@ class ObservabilityMiddleware:
             if status_code in {404, 405}:
                 label_path = "/{not_found}"
             observe_request(method, label_path, status_code, duration)
-            if path not in {"/metrics", "/health"}:
+            if path not in {"/metrics", "/health", "/livez"}:
                 event_payload = {
                     "event": "request",
                     "request_id": request_id,

@@ -76,7 +76,10 @@ function prepareHeaders(init: RequestInit, method: string): Headers {
 }
 
 async function errorFromResponse(res: Response): Promise<ApiError> {
-  let msg = `Request failed (${res.status})`;
+  let msg =
+    res.status === 502 || res.status === 503 || res.status === 504
+      ? `The backend server is waking up or temporarily unavailable (HTTP ${res.status}). Wait a few seconds and retry.`
+      : `Request failed (${res.status})`;
   let payload: Record<string, unknown> | undefined;
   try {
     const data = (await res.json()) as Record<string, unknown> | null;

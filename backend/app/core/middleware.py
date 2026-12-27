@@ -245,7 +245,7 @@ class RuntimeConfigMiddleware:
             db.close()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "http":
+        if scope["type"] == "http" and scope.get("path") != "/livez":
             should_refresh = False
             now = time.monotonic()
             if now >= self._next_check:

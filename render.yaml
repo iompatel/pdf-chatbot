@@ -11,7 +11,7 @@ services:
     plan: free
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /health
+    healthCheckPath: /livez
     autoDeployTrigger: commit
     envVars:
       - key: ENVIRONMENT

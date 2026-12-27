@@ -255,6 +255,16 @@ def create_app() -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/livez", tags=["ops"])
+    def livez() -> JSONResponse:
+        # Process liveness only (no DB or external storage calls) so transient
+        # object-storage outages or daily quota caps never mark the API unroutable.
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ok"},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/health", tags=["ops"])
     @app.get(f"{settings.api_prefix}/health", tags=["ops"])
     def health() -> JSONResponse:

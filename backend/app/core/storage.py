@@ -108,7 +108,13 @@ class S3Storage(StorageBackend):
             aws_access_key_id=(settings.s3_access_key_id or "").strip() or None,
             aws_secret_access_key=(settings.s3_secret_access_key or "").strip() or None,
             region_name=self.region,
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                connect_timeout=5,
+                read_timeout=15,
+                retries={"max_attempts": 2, "mode": "standard"},
+            ),
         )
 
     @staticmethod
