@@ -1403,10 +1403,11 @@ export async function submitQuiz(
     const value = answers[q.id];
     if (value === undefined || value === null) continue;
     if (q.question_type === "tf") {
-      if (value === "" || (typeof value === "string" && !["0", "1", "true", "false"].includes(value.trim().toLowerCase()))) {
+      const tfNorm = String(value).trim().toLowerCase();
+      if (!["0", "1", "true", "false"].includes(tfNorm)) {
         continue;
       }
-      converted[q.id] = value === 0 || value === "0" || String(value).trim().toLowerCase() === "true";
+      converted[q.id] = tfNorm === "0" || tfNorm === "true";
     } else if (q.question_type === "short") {
       const trimmed = String(value).trim();
       if (!trimmed) continue;

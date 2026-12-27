@@ -149,18 +149,35 @@ export default function SaveButton({
   const [creating, setCreating] = useState(false);
   const reduceMotion = Boolean(useReducedMotion());
 
-  // Sync internal state when parent props update (e.g. after refetch).
-  useEffect(() => {
-    setCollections(initialCollections);
-  }, [initialCollections]);
+  // Sync internal state by content signature rather than array identity so
+  // callers passing mapped arrays on every render do not reset active state.
+  const collectionsSignature = initialCollections
+    .map((c) => `${c.id}\0${c.name}\0${c.count}\0${c.color}`)
+    .join("\x01");
+  const initialCollectionsRef = useRef(initialCollections);
+  initialCollectionsRef.current = initialCollections;
 
   useEffect(() => {
+    const nextList = initialCollectionsRef.current;
+    setCollections(nextList);
+    setSavedTo((prev) =>
+      prev && !nextList.some((c) => c.id === prev) ? null : prev,
+    );
+    setLastUsed((prev) =>
+      prev && nextList.some((c) => c.id === prev)
+        ? prev
+        : (defaultCollection ?? nextList[0]?.id ?? ""),
+    );
+  }, [collectionsSignature, defaultCollection]);
+
+  useEffect(() => {
+    const nextList = initialCollectionsRef.current;
     const nextSaved = defaultSaved
-      ? (defaultCollection ?? initialCollections[0]?.id ?? null)
+      ? (defaultCollection ?? nextList[0]?.id ?? null)
       : null;
     setSavedTo(nextSaved);
-    setLastUsed(defaultCollection ?? initialCollections[0]?.id ?? "");
-  }, [defaultSaved, defaultCollection, initialCollections]);
+    setLastUsed(defaultCollection ?? nextList[0]?.id ?? "");
+  }, [defaultSaved, defaultCollection]);
 
   const rootRef = useRef<HTMLDivElement>(null);
   useImperativeHandle(ref, () => rootRef.current as HTMLDivElement, []);

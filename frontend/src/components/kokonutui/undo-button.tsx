@@ -302,6 +302,8 @@ export default function UndoButton({
 
   const handleClick = () => {
     if (phase === "idle") {
+      committedRef.current = false;
+      undoneRef.current = false;
       setPhase("pending");
       callbacks.current.onAction?.();
     } else if (phase === "pending") {
