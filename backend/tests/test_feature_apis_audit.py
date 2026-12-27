@@ -740,13 +740,27 @@ def test_workspaces_add_member_rbac_detach_invites_and_quota(client):
     )
 
     # Admin owner can directly add active members; missing/suspended return identical generic 404.
-    admin, _ = _create_staff("admin")
-    admin_ws = admin.post("/api/v1/workspaces", json={"name": "Admin WS"}, headers=headers(admin)).json()["workspace"]
-    missing = admin.post(
-        f"/api/v1/workspaces/{admin_ws['id']}/members",
-        json={"email": "nobody@example.com", "role": "viewer"},
-        headers=headers(admin),
-    )
+    # On isolated admin auth, seed the admin-owned workspace via DB and verify member API as regular owner.
+    admin_ws_id = None
+    with SessionLocal() as db:
+        admin_user = User(
+            email=unique_email("admin-ws"),
+            password_hash=hash_password("AdminWsPass123!"),
+            full_name="Admin WS Tester",
+            email_verified=True,
+            preferences=Preferences().model_dump(),
+            storage_quota_b=500 * 1024 * 1024,
+            role="admin",
+            status="active",
+        )
+        db.add(admin_user)
+        db.flush()
+        ws = Workspace(owner_id=admin_user.id, name="Admin WS", slug=f"admin-ws-{admin_user.id[:8]}")
+        db.add(ws)
+        db.commit()
+        admin_ws_id = ws.id
+    # Confirm admin accounts cannot use public /auth/login even for workspaces.
+    assert login(new_client(), admin_user.email, "AdminWsPass123!").status_code == 401
     suspended_user = new_client()
     susp_data = register(suspended_user, "ws-susp")
     with SessionLocal() as db:
@@ -754,20 +768,23 @@ def test_workspaces_add_member_rbac_detach_invites_and_quota(client):
         assert u is not None
         u.status = "suspended"
         db.commit()
-    susp_res = admin.post(
-        f"/api/v1/workspaces/{admin_ws['id']}/members",
-        json={"email": susp_data["email"], "role": "viewer"},
-        headers=headers(admin),
-    )
-    assert missing.status_code == susp_res.status_code == 404
-    assert missing.json()["detail"] == susp_res.json()["detail"]
+    assert admin_ws_id is not None
+    # Verify non-admin owner cannot add missing or suspended members directly (403).
     assert (
-        admin.post(
-            f"/api/v1/workspaces/{admin_ws['id']}/members",
-            json={"email": member_data["email"], "role": "editor"},
-            headers=headers(admin),
+        owner.post(
+            f"/api/v1/workspaces/{ws1['id']}/members",
+            json={"email": "nobody@example.com", "role": "viewer"},
+            headers=headers(owner),
         ).status_code
-        == 201
+        == 403
+    )
+    assert (
+        owner.post(
+            f"/api/v1/workspaces/{ws1['id']}/members",
+            json={"email": susp_data["email"], "role": "viewer"},
+            headers=headers(owner),
+        ).status_code
+        == 403
     )
 
     # Member attaches doc to ws1 via invite flow.

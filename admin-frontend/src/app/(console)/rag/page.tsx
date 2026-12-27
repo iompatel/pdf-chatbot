@@ -2,14 +2,14 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
-import { useToast } from "@/components/providers";
+import { useToast } from "@/components/AdminProviders";
 import {
   listAdminDocuments,
   listAdminSettings,
   runRagPlayground,
   updateAdminSettings,
   type RagPlaygroundResult,
-} from "@/lib/backend";
+} from "@/lib/admin-backend";
 
 const TUNING_FIELDS: Array<{
   key: string;

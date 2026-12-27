@@ -9,7 +9,14 @@ from urllib.parse import unquote
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.core.security import ACCESS_COOKIE, CSRF_COOKIE, REFRESH_COOKIE
+from app.core.security import (
+    ACCESS_COOKIE,
+    ADMIN_ACCESS_COOKIE,
+    ADMIN_CSRF_COOKIE,
+    ADMIN_REFRESH_COOKIE,
+    CSRF_COOKIE,
+    REFRESH_COOKIE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +29,9 @@ EXEMPT_EXACT = {
     "/api/v1/auth/forgot-password",
     "/api/v1/auth/reset-password",
     "/api/v1/auth/verify-email",
+    "/api/v1/admin/auth/login",
+    "/api/v1/admin/auth/mfa/setup",
+    "/api/v1/admin/auth/mfa/enable",
 }
 EXEMPT_PREFIXES = ("/api/v1/auth/oauth/",)
 
@@ -80,15 +90,62 @@ class SecurityMiddleware:
             or bool(settings.cookie_secure)
         )
 
+        prefix = settings.api_prefix
+        admin_prefix = f"{prefix}/admin"
+        is_admin_path = path == admin_prefix or path.startswith(admin_prefix + "/")
+        origin = headers.get("origin", "").strip().rstrip("/")
+
+        if is_admin_path:
+            allowed_admin_origins = settings.admin_cors_origin_list
+            if origin and origin not in allowed_admin_origins:
+                body = json.dumps({"detail": "Origin not allowed."}).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode()),
+                            (b"cache-control", b"no-store"),
+                            (b"x-robots-tag", b"noindex, nofollow"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+            if method == "OPTIONS" and origin in allowed_admin_origins:
+                cors_headers = [
+                    (b"access-control-allow-origin", origin.encode("utf-8")),
+                    (b"access-control-allow-credentials", b"true"),
+                    (b"access-control-allow-methods", b"GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"),
+                    (b"access-control-allow-headers", b"Content-Type, X-CSRF-Token, X-Request-ID, Accept"),
+                    (b"access-control-expose-headers", b"X-MFA-Required, X-MFA-Setup-Required, X-Request-ID"),
+                    (b"vary", b"Origin"),
+                    (b"cache-control", b"no-store"),
+                    (b"x-robots-tag", b"noindex, nofollow"),
+                ]
+                await send({"type": "http.response.start", "status": 204, "headers": cors_headers})
+                await send({"type": "http.response.body", "body": b""})
+                return
+
         if method in UNSAFE_METHODS:
-            prefix = settings.api_prefix
             exempt_exact = {path_item.replace("/api/v1", prefix) for path_item in EXEMPT_EXACT}
             exempt_prefixes = tuple(path_item.replace("/api/v1", prefix) for path_item in EXEMPT_PREFIXES)
             exempt = path in exempt_exact or path.startswith(exempt_prefixes)
             if path.startswith(prefix + "/") and not exempt:
                 cookies = parse_cookie_header(headers.get("cookie", ""))
-                if cookies.get(ACCESS_COOKIE) or cookies.get(REFRESH_COOKIE):
+                is_impersonation_stop = path == f"{admin_prefix}/impersonation/stop"
+                if is_admin_path and not is_impersonation_stop:
+                    has_session_cookie = bool(
+                        cookies.get(ADMIN_ACCESS_COOKIE) or cookies.get(ADMIN_REFRESH_COOKIE)
+                    )
+                    cookie_token = cookies.get(ADMIN_CSRF_COOKIE, "")
+                else:
+                    has_session_cookie = bool(
+                        cookies.get(ACCESS_COOKIE) or cookies.get(REFRESH_COOKIE)
+                    )
                     cookie_token = cookies.get(CSRF_COOKIE, "")
+                if has_session_cookie:
                     header_token = headers.get("x-csrf-token", "")
                     if (
                         not cookie_token
@@ -119,7 +176,32 @@ class SecurityMiddleware:
 
         async def send_with_headers(message: dict) -> None:
             if message["type"] == "http.response.start":
-                existing = {k.lower() for k, _ in message.get("headers", [])}
+                raw_headers = list(message.get("headers", []))
+                if is_admin_path:
+                    # Strip any CORS headers emitted by CORSMiddleware for non-admin origins.
+                    raw_headers = [
+                        (k, v)
+                        for k, v in raw_headers
+                        if k.lower()
+                        not in {
+                            b"access-control-allow-origin",
+                            b"access-control-allow-credentials",
+                            b"cache-control",
+                            b"pragma",
+                        }
+                    ]
+                    if origin and origin in settings.admin_cors_origin_list:
+                        raw_headers.append((b"access-control-allow-origin", origin.encode("utf-8")))
+                        raw_headers.append((b"access-control-allow-credentials", b"true"))
+                        raw_headers.append((b"vary", b"Origin"))
+                    raw_headers.extend(
+                        [
+                            (b"cache-control", b"no-store"),
+                            (b"pragma", b"no-cache"),
+                            (b"x-robots-tag", b"noindex, nofollow"),
+                        ]
+                    )
+                existing = {k.lower() for k, _ in raw_headers}
                 extra = [
                     (b"x-content-type-options", b"nosniff"),
                     (b"x-frame-options", b"DENY"),
@@ -130,7 +212,8 @@ class SecurityMiddleware:
                     extra.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
                 for key, value in extra:
                     if key not in existing:
-                        message.setdefault("headers", []).append((key, value))
+                        raw_headers.append((key, value))
+                message["headers"] = raw_headers
             await send(message)
 
         await self.app(scope, receive, send_with_headers)

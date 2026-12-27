@@ -3,8 +3,8 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { ShieldAlert } from "lucide-react";
-import { useAuth, useToast } from "@/components/providers";
-import { getAdminOverview } from "@/lib/backend";
+import { useAuth, useToast } from "@/components/AdminProviders";
+import { getAdminOverview } from "@/lib/admin-backend";
 import { canAccessAdminPath } from "@/lib/permissions";
 import type { AdminOverview } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -94,7 +94,7 @@ export default function AdminOverviewPage() {
         <ShieldAlert className="mx-auto h-10 w-10 text-[var(--warning)]" />
         <h1 className="text-[22px] font-bold">Admin access required</h1>
         <p className="text-[13.5px] text-[var(--text-secondary)]">Sign in with an administrator account to open the Admin Console.</p>
-        <Link href="/dashboard" className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">Back to Home</Link>
+        <Link href="/" className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">Back to Home</Link>
       </div>
     );
   }
@@ -119,25 +119,25 @@ export default function AdminOverviewPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Link href="/admin/users" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/users" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Users &amp; Quotas
           </Link>
-          <Link href="/admin/content" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/content" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Content
           </Link>
-          <Link href="/admin/jobs" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/jobs" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Jobs
           </Link>
-          <Link href="/admin/security" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/security" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Security
           </Link>
-          {canAccessAdminPath(user?.role, "/admin/ai") ? (
-            <Link href="/admin/ai" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          {canAccessAdminPath(user?.role, "/ai") ? (
+            <Link href="/ai" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
               AI &amp; Plans
             </Link>
           ) : null}
-          {canAccessAdminPath(user?.role, "/admin/system") ? (
-            <Link href="/admin/system" className="ios-btn-primary rounded-full px-4 py-2 text-[13px]">
+          {canAccessAdminPath(user?.role, "/system") ? (
+            <Link href="/system" className="ios-btn-primary rounded-full px-4 py-2 text-[13px]">
               RAG Engine &amp; Logs
             </Link>
           ) : null}

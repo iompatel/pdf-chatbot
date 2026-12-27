@@ -12,6 +12,7 @@ from sqlalchemy import text
 
 from app.api import (
     admin_ai,
+    admin_auth,
     admin_content,
     admin_jobs,
     admin_plans,
@@ -271,6 +272,7 @@ def create_app() -> FastAPI:
     app.include_router(saved.router, prefix=prefix)
     app.include_router(qa.router, prefix=prefix)
     app.include_router(quiz.router, prefix=prefix)
+    app.include_router(admin_auth.router, prefix=prefix)
     app.include_router(admin_users.router, prefix=prefix)
     app.include_router(admin_system.router, prefix=prefix)
     app.include_router(admin_content.router, prefix=prefix)

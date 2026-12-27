@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Copy, Plus, Search, UserCog, X } from "lucide-react";
-import { useAuth, useToast } from "@/components/providers";
+import { useAuth, useToast } from "@/components/AdminProviders";
 import { ModalSheet, PromptDialog } from "@/components/ui/primitives";
 import {
   createAdminUser,
@@ -13,7 +13,7 @@ import {
   resetAdminUserPassword,
   revokeAdminUserSessions,
   updateAdminUser,
-} from "@/lib/backend";
+} from "@/lib/admin-backend";
 import type { AdminUserRow, UserRole } from "@/lib/types";
 import {
   canImpersonateUsers,
@@ -22,7 +22,6 @@ import {
   grantableRoles,
 } from "@/lib/permissions";
 import { cn, formatBytes, getInitials } from "@/lib/utils";
-import { apiFetch } from "@/lib/api";
 
 const STATUS_BADGE_MAP: Record<string, { label: string; className: string }> = {
   active: { label: "Active", className: "bg-[var(--success-soft)] text-[var(--success)]" },
@@ -51,7 +50,6 @@ export default function AdminUsersPage() {
   const [newForm, setNewForm] = useState({ full_name: "", email: "", password: "", role: "user" as UserRole, force_password_reset: true });
   const [tempPassword, setTempPassword] = useState("");
   const [resetLink, setResetLink] = useState("");
-  const [impersonating, setImpersonating] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<AdminUserRow | null>(null);
   const [savingUser, setSavingUser] = useState(false);
   const [creatingUser, setCreatingUser] = useState(false);
@@ -86,18 +84,6 @@ export default function AdminUsersPage() {
     if (filterBy === "deleted") return users.filter((u) => String(u.status) === "deleted");
     return users;
   }, [users, filterBy]);
-
-  useEffect(() => {
-    let cancelled = false;
-    apiFetch<{ impersonating?: unknown }>("/api/v1/me")
-      .then((res) => {
-        if (!cancelled) setImpersonating(Boolean(res.impersonating));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -217,10 +203,9 @@ export default function AdminUsersPage() {
     setBusyUserId(u.id);
     try {
       await impersonateAdminUser(u.id);
-      setImpersonating(true);
       await refreshUser();
       toast(`Impersonating ${u.email}`, "info");
-      router.push("/dashboard");
+      router.push("/");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -270,25 +255,6 @@ export default function AdminUsersPage() {
           </button>
         ) : null}
       </div>
-
-      {impersonating ? (
-        <button
-          onClick={async () => {
-            const { stopImpersonation } = await import("@/lib/backend");
-            try {
-              await stopImpersonation();
-              setImpersonating(false);
-              await refreshUser();
-              toast("Impersonation stopped", "info");
-            } catch (err) {
-              toast((err as Error).message, "error");
-            }
-          }}
-          className="w-full rounded-2xl bg-[var(--warning-soft)] px-4 py-2.5 text-[13px] font-semibold text-[var(--warning)]"
-        >
-          Stop impersonating
-        </button>
-      ) : null}
 
       {tempPassword ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--accent-soft)] px-4 py-2.5 text-[12.5px] text-[var(--accent)]">

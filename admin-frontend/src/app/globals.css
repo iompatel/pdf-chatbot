@@ -1,0 +1,355 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #f5f5f7;
+  --bg-surface: #ffffff;
+  --bg-secondary: #f2f2f7;
+  --bg-elevated: #ffffff;
+  --bg-glass: rgba(255, 255, 255, 0.84);
+  --bg-glass-strong: rgba(255, 255, 255, 0.95);
+  --separator: rgba(60, 60, 67, 0.16);
+  --separator-strong: rgba(60, 60, 67, 0.28);
+  --border-glass: rgba(60, 60, 67, 0.14);
+  --text-primary: #1d1d1f;
+  --text-secondary: #6e6e73;
+  --text-tertiary: #636366;
+  --accent: #0071e3;
+  --accent-hover: #0066cc;
+  --accent-soft: rgba(0, 113, 227, 0.1);
+  --success: #248a3d;
+  --success-soft: rgba(36, 138, 61, 0.1);
+  --warning: #b25000;
+  --warning-soft: rgba(178, 80, 0, 0.1);
+  --danger: #d70015;
+  --danger-soft: rgba(215, 0, 21, 0.1);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.04);
+  --shadow-float: 0 12px 40px rgba(0, 0, 0, 0.12), 0 2px 8px rgba(0, 0, 0, 0.05);
+  --ease-apple: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #000000;
+  --bg-surface: #1c1c1e;
+  --bg-secondary: #2c2c2e;
+  --bg-elevated: #242426;
+  --bg-glass: rgba(28, 28, 30, 0.84);
+  --bg-glass-strong: rgba(28, 28, 30, 0.95);
+  --separator: rgba(255, 255, 255, 0.14);
+  --separator-strong: rgba(255, 255, 255, 0.26);
+  --border-glass: rgba(255, 255, 255, 0.14);
+  --text-primary: #f5f5f7;
+  --text-secondary: #a1a1a6;
+  --text-tertiary: #98989d;
+  --accent: #0a84ff;
+  --accent-hover: #409cff;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --success: #30d158;
+  --success-soft: rgba(48, 209, 88, 0.16);
+  --warning: #ff9f0a;
+  --warning-soft: rgba(255, 159, 10, 0.16);
+  --danger: #ff453a;
+  --danger-soft: rgba(255, 69, 58, 0.16);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 16px rgba(0, 0, 0, 0.3);
+  --shadow-float: 0 16px 48px rgba(0, 0, 0, 0.6), 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+html,
+body {
+  height: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", "Segoe UI", Roboto, Inter, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.apple-link:focus-visible,
+.ios-btn-primary:focus-visible,
+.ios-btn-secondary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ── Surfaces ───────────────────────────────────────────────────────────── */
+
+.ios-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--separator);
+  border-radius: 18px;
+  box-shadow: var(--shadow-card);
+}
+
+.apple-card-hover {
+  transition: border-color 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
+}
+
+.apple-card-hover:hover {
+  border-color: var(--separator-strong);
+}
+
+.ios-glass {
+  background: var(--bg-glass);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+}
+
+.ios-glass-strong {
+  background: var(--bg-glass-strong);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  border: 1px solid var(--separator);
+  box-shadow: var(--shadow-float);
+}
+
+.ios-input {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ios-input::placeholder {
+  color: var(--text-tertiary);
+}
+
+.ios-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.ios-btn-primary {
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  transition: background-color 160ms ease, transform 160ms var(--ease-apple);
+}
+
+.ios-btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.ios-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.ios-btn-primary:disabled {
+  opacity: 0.5;
+}
+
+.ios-btn-secondary {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--separator);
+  border-radius: 999px;
+  font-weight: 500;
+  transition: background-color 160ms ease, border-color 160ms ease, transform 160ms var(--ease-apple);
+}
+
+.ios-btn-secondary:hover:not(:disabled) {
+  background: var(--bg-secondary);
+  border-color: var(--separator-strong);
+}
+
+.ios-btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.apple-link {
+  color: var(--accent);
+  font-weight: 500;
+  transition: opacity 160ms ease;
+}
+
+.apple-link:hover {
+  opacity: 0.75;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.apple-eyebrow {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+}
+
+.apple-title {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+}
+
+.apple-section-title {
+  font-size: clamp(2rem, 4vw, 3.25rem);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.06;
+}
+
+.apple-hero-title {
+  font-size: clamp(2.5rem, 6vw, 4.75rem);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1;
+}
+
+.apple-surface {
+  background: var(--bg-surface);
+  border: 1px solid var(--separator);
+  border-radius: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.apple-canvas {
+  background: var(--bg-canvas);
+}
+
+.upload-wide > div:last-child {
+  max-width: 100%;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.auth-ambient {
+  background: var(--bg-canvas);
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(142, 142, 147, 0.32);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 142, 147, 0.52);
+}
+
+/* Markdown formatting inside assistant replies */
+.prose-ios {
+  font-size: 15px;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+.prose-ios p {
+  margin: 0.45rem 0;
+}
+.prose-ios h3,
+.prose-ios h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 0.9rem 0 0.4rem;
+}
+.prose-ios h3 {
+  font-size: 16px;
+}
+.prose-ios ul,
+.prose-ios ol {
+  margin: 0.4rem 0 0.6rem;
+  padding-left: 1.25rem;
+}
+.prose-ios ul {
+  list-style: disc;
+}
+.prose-ios ol {
+  list-style: decimal;
+}
+.prose-ios li {
+  margin: 0.28rem 0;
+}
+.prose-ios blockquote {
+  margin: 0.6rem 0;
+  padding: 0.55rem 0.9rem;
+  border-left: 3px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 0 12px 12px 0;
+  color: var(--text-primary);
+  font-size: 14px;
+}
+.prose-ios code {
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  font-size: 0.88em;
+  background: var(--bg-secondary);
+  padding: 0.12rem 0.4rem;
+  border-radius: 6px;
+}
+.prose-ios table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 0.7rem 0;
+  font-size: 13.5px;
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  overflow: hidden;
+  display: block;
+  overflow-x: auto;
+}
+.prose-ios th {
+  background: var(--bg-secondary);
+  text-align: left;
+  font-weight: 600;
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--separator);
+  white-space: nowrap;
+}
+.prose-ios td {
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--separator);
+  vertical-align: top;
+}
+.prose-ios tr:last-child td {
+  border-bottom: none;
+}
+
+/* Safe area bottom padding for mobile bar */
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

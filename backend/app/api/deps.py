@@ -15,12 +15,14 @@ from app.core.db import SessionLocal
 from app.core.rate_limit import limiter
 from app.core.security import (
     ACCESS_COOKIE,
+    ADMIN_ACCESS_COOKIE,
     REFRESH_COOKIE,
     decode_access_token,
+    decode_admin_access_token,
     hash_token,
     verify_password,
 )
-from app.models import ADMIN_ROLES, User, UserMfa, UserSession, utcnow
+from app.models import ADMIN_ROLES, STAFF_ROLES, User, UserMfa, UserSession, utcnow
 
 SESSION_EXPIRED_DETAIL = "Your session has expired. Please sign in again."
 
@@ -457,6 +459,13 @@ def get_current_user(request: Request) -> User:
                 detail=SESSION_EXPIRED_DETAIL,
                 headers={"WWW-Authenticate": "Cookie"},
             )
+        if (user.role or "user") in STAFF_ROLES and not session.impersonator_id:
+            # Staff accounts (moderator, admin, super_admin) must use the isolated Admin Console.
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
         claimed_impersonator = payload.get("impersonator_id")
         if session.impersonator_id:
             if claimed_impersonator != session.impersonator_id:
@@ -500,14 +509,122 @@ def get_current_user(request: Request) -> User:
         db.close()
 
 
-# --------------------------------------------------------------------------- RBAC / admin guards
+# --------------------------------------------------------------------------- isolated admin auth & RBAC
+
+
+def check_admin_ip_allowlist(request: Request, settings: Any = None) -> None:
+    """Enforce optional ADMIN_IP_ALLOWLIST (comma-separated IPs or CIDRs)."""
+    settings = settings or get_settings()
+    entries = settings.admin_ip_allowlist_entries
+    if not entries:
+        return
+    ip_str = client_ip(request)
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    for raw in entries:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+            if addr in net:
+                return
+        except ValueError:
+            continue
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+
+
+def check_admin_origin(request: Request, settings: Any = None) -> None:
+    """Allow only configured Admin Console origins when an Origin header is supplied."""
+    settings = settings or get_settings()
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return
+    if origin not in settings.admin_cors_origin_list:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Origin not allowed.")
+
+
+def get_current_admin_user(request: Request) -> User:
+    """Authenticate strictly via isolated admin cookies signed with ADMIN_SECRET_KEY."""
+    settings = get_settings()
+    if not settings.admin_login_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin access is temporarily disabled.",
+        )
+    check_admin_ip_allowlist(request, settings)
+    check_admin_origin(request, settings)
+    if settings.is_production and not settings.admin_secret_configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication is not configured.",
+        )
+    token = request.cookies.get(ADMIN_ACCESS_COOKIE)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=SESSION_EXPIRED_DETAIL,
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+    payload = decode_admin_access_token(token, settings)
+    if payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=SESSION_EXPIRED_DETAIL,
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        session = db.get(UserSession, payload["sid"])
+        if (
+            session is None
+            or session.user_id != payload["sub"]
+            or session.revoked_at is not None
+            or session.expires_at <= now
+            or session.impersonator_id is not None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        user = db.get(User, payload["sub"])
+        if (
+            user is None
+            or (user.status or "active") != "active"
+            or (user.role or "user") not in STAFF_ROLES
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        if settings.admin_require_mfa:
+            mfa = db.get(UserMfa, user.id)
+            if mfa is None or not mfa.enabled:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Two-factor authentication must be enabled to access the Admin Console.",
+                )
+        if user.last_active_at is None or (now - user.last_active_at).total_seconds() >= 60:
+            user.last_active_at = now
+            db.commit()
+        request.state.admin_session_id = session.id
+        request.state.admin_user_id = user.id
+        request.state.session_id = session.id
+        request.state.user_id = user.id
+        request.state.impersonator_id = None
+        db.expunge(user)
+        return user
+    finally:
+        db.close()
 
 
 def require_role(*allowed_roles: str):
-    """Dependency factory restricting a route to the listed roles."""
+    """Dependency factory restricting an admin route to the listed staff roles."""
     allowed = frozenset(allowed_roles)
 
-    def _dependency(user: User = Depends(get_current_user)) -> User:
+    def _dependency(user: User = Depends(get_current_admin_user)) -> User:
         if (user.role or "user") not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

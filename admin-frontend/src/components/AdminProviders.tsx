@@ -1,0 +1,193 @@
+"use client";
+
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { ApiError, setForbiddenHandler, setSessionExpiredHandler } from "@/lib/admin-api";
+import { adminLogout, getAdminMe, setActiveAdminRole } from "@/lib/admin-backend";
+import type { User } from "@/lib/types";
+
+type ThemeMode = "light" | "dark" | "system";
+type ToastKind = "success" | "error" | "info";
+interface ToastItem {
+  id: string;
+  title: string;
+  kind: ToastKind;
+}
+
+const ThemeContext = createContext<{
+  theme: ThemeMode;
+  resolvedTheme: "light" | "dark";
+  setTheme: (mode: ThemeMode) => void;
+}>({ theme: "system", resolvedTheme: "light", setTheme: () => {} });
+
+const ToastContext = createContext<{ toast: (title: string, kind?: ToastKind) => void }>({
+  toast: () => {},
+});
+
+const AuthContext = createContext<{
+  user: User | null;
+  mfaEnabled: boolean;
+  loading: boolean;
+  refreshUser: () => Promise<User | null>;
+  setUser: React.Dispatch<React.SetStateAction<User | null>>;
+  logout: () => Promise<void>;
+}>({
+  user: null,
+  mfaEnabled: false,
+  loading: true,
+  refreshUser: async () => null,
+  setUser: () => {},
+  logout: async () => {},
+});
+
+export function useTheme() {
+  return useContext(ThemeContext);
+}
+
+export function useToast() {
+  return useContext(ToastContext);
+}
+
+export function useAuth() {
+  return useContext(AuthContext);
+}
+
+export function AdminProviders({ children }: { children: React.ReactNode }) {
+  const [theme, setThemeState] = useState<ThemeMode>("system");
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [user, setUser] = useState<User | null>(null);
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const reqIdRef = useRef(0);
+  const lastForbiddenRef = useRef(0);
+
+  const applyTheme = useCallback((mode: ThemeMode) => {
+    const prefersDark =
+      typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const isDark = mode === "dark" || (mode === "system" && prefersDark);
+    document.documentElement.classList.toggle("dark", isDark);
+    setResolvedTheme(isDark ? "dark" : "light");
+  }, []);
+
+  useEffect(() => {
+    const saved = ((typeof window !== "undefined" ? localStorage.getItem("pdfchat_admin_theme") : null) as ThemeMode | null) || "system";
+    setThemeState(saved);
+    applyTheme(saved);
+  }, [applyTheme]);
+
+  const setTheme = useCallback(
+    (mode: ThemeMode) => {
+      setThemeState(mode);
+      try {
+        localStorage.setItem("pdfchat_admin_theme", mode);
+      } catch {
+        // ignore
+      }
+      applyTheme(mode);
+    },
+    [applyTheme],
+  );
+
+  const toast = useCallback((title: string, kind: ToastKind = "info") => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToasts((prev) => [...prev.slice(-3), { id, title, kind }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3400);
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    const id = ++reqIdRef.current;
+    try {
+      const me = await getAdminMe();
+      if (id !== reqIdRef.current) return null;
+      setActiveAdminRole(me.user.role ?? null);
+      setUser(me.user);
+      setMfaEnabled(me.mfa_enabled);
+      return me.user;
+    } catch (err) {
+      if (id !== reqIdRef.current) return null;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        setActiveAdminRole(null);
+        setUser(null);
+        setMfaEnabled(false);
+      }
+      return null;
+    } finally {
+      if (id === reqIdRef.current) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setSessionExpiredHandler(() => {
+      reqIdRef.current += 1;
+      setActiveAdminRole(null);
+      setUser(null);
+    });
+    setForbiddenHandler(() => {
+      const now = Date.now();
+      if (now - lastForbiddenRef.current < 5000) return;
+      lastForbiddenRef.current = now;
+      void refreshUser();
+    });
+    void refreshUser();
+    return () => {
+      setSessionExpiredHandler(null);
+      setForbiddenHandler(null);
+    };
+  }, [refreshUser]);
+
+  const logout = useCallback(async () => {
+    reqIdRef.current += 1;
+    try {
+      await adminLogout();
+    } catch {
+      // ignore
+    }
+    setActiveAdminRole(null);
+    setUser(null);
+    setMfaEnabled(false);
+  }, []);
+
+  return (
+    <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme }}>
+      <ToastContext.Provider value={{ toast }}>
+        <AuthContext.Provider value={{ user, mfaEnabled, loading, refreshUser, setUser, logout }}>
+          {children}
+          <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex flex-col gap-2">
+            <AnimatePresence>
+              {toasts.map((t) => (
+                <motion.div
+                  key={t.id}
+                  initial={{ opacity: 0, y: 12, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 8, scale: 0.96 }}
+                  className="pointer-events-auto flex items-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/95 px-4 py-2.5 text-[13px] font-medium shadow-lg backdrop-blur-xl"
+                >
+                  {t.kind === "success" ? (
+                    <CheckCircle2 className="h-4 w-4 text-[var(--success)]" />
+                  ) : t.kind === "error" ? (
+                    <AlertCircle className="h-4 w-4 text-[var(--danger)]" />
+                  ) : (
+                    <Info className="h-4 w-4 text-[var(--accent)]" />
+                  )}
+                  <span>{t.title}</span>
+                  <button
+                    type="button"
+                    aria-label="Dismiss"
+                    onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+                    className="ml-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+          </div>
+        </AuthContext.Provider>
+      </ToastContext.Provider>
+    </ThemeContext.Provider>
+  );
+}

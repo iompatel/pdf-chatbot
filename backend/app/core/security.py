@@ -15,6 +15,11 @@ from app.core.config import Settings, get_settings
 ACCESS_COOKIE = "pdfchat_access"
 REFRESH_COOKIE = "pdfchat_refresh"
 CSRF_COOKIE = "pdfchat_csrf"
+ADMIN_ACCESS_COOKIE = "pdfchat_admin_access"
+ADMIN_REFRESH_COOKIE = "pdfchat_admin_refresh"
+ADMIN_CSRF_COOKIE = "pdfchat_admin_csrf"
+ADMIN_REFRESH_PREFIX = "adm:"
+ADMIN_MFA_SETUP_TTL_SECONDS = 600
 OAUTH_STATE_COOKIE = "pdfchat_oauth_state"
 OAUTH_STATE_TTL_SECONDS = 600
 MFA_CHALLENGE_TTL_SECONDS = 300
@@ -50,6 +55,10 @@ def password_needs_rehash(password_hash: str) -> bool:
 
 def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def hash_admin_refresh_token(token: str) -> str:
+    return hash_token(f"{ADMIN_REFRESH_PREFIX}{token}")
 
 
 def generate_token(nbytes: int = 48) -> str:
@@ -204,3 +213,137 @@ def clear_auth_cookies(response: Response, settings: Settings | None = None) -> 
     common = {"secure": settings.cookie_secure, "samesite": "lax", "path": "/"}
     for name in (ACCESS_COOKIE, REFRESH_COOKIE, CSRF_COOKIE):
         response.delete_cookie(name, **common)
+
+
+def create_admin_access_token(
+    user_id: str,
+    session_id: str,
+    settings: Settings | None = None,
+) -> str:
+    settings = settings or get_settings()
+    now = datetime.now(timezone.utc)
+    ttl = max(1, int(settings.admin_access_token_expire_minutes))
+    payload: dict[str, Any] = {
+        "sub": user_id,
+        "sid": session_id,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(minutes=ttl)).timestamp()),
+        "type": "admin_access",
+        "aud": "admin",
+    }
+    return jwt.encode(payload, settings.resolved_admin_secret_key, algorithm="HS256")
+
+
+def decode_admin_access_token(token: str, settings: Settings | None = None) -> dict[str, Any] | None:
+    settings = settings or get_settings()
+    try:
+        payload = jwt.decode(
+            token,
+            settings.resolved_admin_secret_key,
+            algorithms=["HS256"],
+            audience="admin",
+        )
+    except jwt.PyJWTError:
+        return None
+    if payload.get("type") != "admin_access" or not payload.get("sub") or not payload.get("sid"):
+        return None
+    return payload
+
+
+def create_admin_mfa_setup_token(user_id: str, settings: Settings | None = None) -> str:
+    settings = settings or get_settings()
+    now = datetime.now(timezone.utc)
+    payload: dict[str, Any] = {
+        "sub": user_id,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(seconds=ADMIN_MFA_SETUP_TTL_SECONDS)).timestamp()),
+        "type": "admin_mfa_setup",
+        "aud": "admin_mfa_setup",
+    }
+    return jwt.encode(payload, settings.resolved_admin_secret_key, algorithm="HS256")
+
+
+def decode_admin_mfa_setup_token(token: str | None, settings: Settings | None = None) -> dict[str, Any] | None:
+    if not token:
+        return None
+    settings = settings or get_settings()
+    try:
+        payload = jwt.decode(
+            token,
+            settings.resolved_admin_secret_key,
+            algorithms=["HS256"],
+            audience="admin_mfa_setup",
+        )
+    except jwt.PyJWTError:
+        return None
+    if payload.get("type") != "admin_mfa_setup" or not payload.get("sub"):
+        return None
+    return payload
+
+
+def set_admin_auth_cookies(
+    response: Response,
+    *,
+    access_token: str,
+    refresh_token: str,
+    refresh_expires_at: datetime,
+    settings: Settings | None = None,
+) -> str:
+    settings = settings or get_settings()
+    csrf = secrets.token_urlsafe(32)
+    access_max_age = max(60, int(settings.admin_access_token_expire_minutes) * 60)
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    expires_naive = (
+        refresh_expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if refresh_expires_at.tzinfo is not None
+        else refresh_expires_at
+    )
+    refresh_max_age = max(0, int((expires_naive - now_naive).total_seconds()))
+    admin_cookie_path = f"{settings.api_prefix}/admin"
+    response.set_cookie(
+        ADMIN_ACCESS_COOKIE,
+        access_token,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="strict",
+        path=admin_cookie_path,
+        max_age=access_max_age,
+    )
+    response.set_cookie(
+        ADMIN_REFRESH_COOKIE,
+        refresh_token,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite="strict",
+        path=admin_cookie_path,
+        max_age=refresh_max_age,
+    )
+    # Readable by the isolated admin SPA origin to echo in X-CSRF-Token.
+    response.set_cookie(
+        ADMIN_CSRF_COOKIE,
+        csrf,
+        httponly=False,
+        secure=settings.cookie_secure,
+        samesite="strict",
+        path="/",
+        max_age=refresh_max_age,
+    )
+    return csrf
+
+
+def clear_admin_auth_cookies(response: Response, settings: Settings | None = None) -> None:
+    settings = settings or get_settings()
+    admin_cookie_path = f"{settings.api_prefix}/admin"
+    for name in (ADMIN_ACCESS_COOKIE, ADMIN_REFRESH_COOKIE):
+        response.delete_cookie(
+            name,
+            secure=settings.cookie_secure,
+            samesite="strict",
+            path=admin_cookie_path,
+        )
+    response.delete_cookie(
+        ADMIN_CSRF_COOKIE,
+        secure=settings.cookie_secure,
+        samesite="strict",
+        path="/",
+    )

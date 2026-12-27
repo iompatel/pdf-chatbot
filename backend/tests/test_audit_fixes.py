@@ -15,7 +15,7 @@ from app.services.parsers import inspect_file, parse_file
 from app.services.pdf_parser import PdfParseError
 from app.services.retrieval import _intent_sampling
 from app.services.runtime_config import decrypt_secret, encrypt_secret
-from tests.utils import headers, login, make_pdf, new_client, register, unique_email, upload_one
+from tests.utils import admin_login, headers, login, make_pdf, new_client, register, unique_email, upload_one
 
 
 def _create_staff(role: str, password: str = "StaffPass123") -> tuple[object, str]:
@@ -34,7 +34,7 @@ def _create_staff(role: str, password: str = "StaffPass123") -> tuple[object, st
         db.add(user)
         db.commit()
     c = new_client()
-    assert login(c, email, password).status_code == 200
+    assert admin_login(c, email, password).status_code == 200
     return c, email
 
 
@@ -171,7 +171,10 @@ def test_admin_cannot_change_security_sensitive_settings(client):
     assert res.status_code == 403
 
 
-def test_impersonation_cannot_mint_keys_or_enable_mfa(client):
+def test_impersonation_cannot_mint_keys_or_enable_mfa(client, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "admin_impersonation_enabled", True)
     super_c, _ = _create_staff("super_admin")
     target = new_client()
     target_data = register(target, "impersonate")
@@ -216,6 +219,8 @@ def test_password_change_revokes_api_keys(client):
 
 def test_announcement_times_and_role_targeting(client):
     super_c, _ = _create_staff("super_admin")
+    user_c = new_client()
+    register(user_c, "ann-user")
     created = super_c.post(
         "/api/v1/admin/announcements",
         json={
@@ -223,7 +228,7 @@ def test_announcement_times_and_role_targeting(client):
             "body": "Aware timestamps must not crash public config.",
             "starts_at": "2020-01-01T00:00:00Z",
             "ends_at": "2035-01-01T00:00:00Z",
-            "target_role": "super_admin",
+            "target_role": "user",
             "is_active": True,
         },
         headers=headers(super_c),
@@ -234,7 +239,7 @@ def test_announcement_times_and_role_targeting(client):
         anonymous = new_client().get("/api/v1/config/public")
         assert anonymous.status_code == 200
         assert all(a["id"] != aid for a in anonymous.json()["announcements"])
-        signed_in = super_c.get("/api/v1/config/public")
+        signed_in = user_c.get("/api/v1/config/public")
         assert signed_in.status_code == 200
         assert any(a["id"] == aid for a in signed_in.json()["announcements"])
     finally:
@@ -293,15 +298,21 @@ def test_unverified_user_blocked_when_smtp_configured(client, monkeypatch):
 
 
 def test_admin_lists_hide_privileged_owner_content(client):
-    super_c, _ = _create_staff("super_admin")
+    from app.models import SavedNote
+
+    super_c, super_email = _create_staff("super_admin")
     admin_c, _ = _create_staff("admin")
-    created = super_c.post(
-        "/api/v1/saved",
-        json={"title": "Super secret note", "content": "Top secret", "tags": []},
-        headers=headers(super_c),
-    )
-    assert created.status_code == 201, created.text
-    note_id = created.json()["note"]["id"]
+    with SessionLocal() as db:
+        super_id = db.query(User).filter(User.email == super_email).one().id
+        note = SavedNote(
+            user_id=super_id,
+            title="Super secret note",
+            content="Top secret",
+            tags=[],
+        )
+        db.add(note)
+        db.commit()
+        note_id = note.id
     admin_list = admin_c.get("/api/v1/admin/saved", params={"search": "Super secret note"}).json()
     assert all(item["id"] != note_id for item in admin_list["items"])
     assert admin_c.get(f"/api/v1/admin/saved/{note_id}").status_code == 403
@@ -310,37 +321,35 @@ def test_admin_lists_hide_privileged_owner_content(client):
 
 
 def test_moderator_cannot_view_or_modify_privileged_content(client):
-    owner_c, _ = _create_staff("admin")
+    from app.models import Conversation, Document, QuizAttempt
+
+    _, owner_email = _create_staff("admin")
     mod_c, _ = _create_staff("moderator")
-    pdf = make_pdf(
-        [
-            (
-                "Admin Doc",
-                "The Helios solar project budget is $42 million. It launched in June 2024 across three regions. "
-                "The Helios project has 18 turbines and produces 120 megawatts of power.",
-            ),
-            (
-                "Nimbus Wind Farm",
-                "The Nimbus wind farm has 18 turbines and costs $18 million to operate. "
-                "It was completed in May 2023 and produces 90 megawatts of power.",
-            ),
-        ]
-    )
-    doc = upload_one(owner_c, "admin-doc.pdf", pdf)
-    conv = owner_c.post(
-        "/api/v1/conversations",
-        json={"title": "Admin chat", "scope_mode": "all", "document_ids": []},
-        headers=headers(owner_c),
-    )
-    assert conv.status_code == 201, conv.text
-    conv_id = conv.json()["conversation"]["id"]
-    quiz = owner_c.post(
-        "/api/v1/quiz/generate",
-        json={"selected_pdf_ids": [doc["id"]], "question_count": 5, "question_type": "mcq"},
-        headers=headers(owner_c),
-    )
-    assert quiz.status_code == 201, quiz.text
-    quiz_id = quiz.json()["quiz_id"]
+    with SessionLocal() as db:
+        owner_id = db.query(User).filter(User.email == owner_email).one().id
+        doc = Document(
+            user_id=owner_id,
+            title="Admin Doc",
+            original_name="admin-doc.pdf",
+            storage_key=f"{owner_id}/fake.pdf",
+            sha256_hash="0" * 64,
+            size_bytes=1024,
+            status="ready",
+            page_count=2,
+            chunk_count=2,
+        )
+        conv = Conversation(user_id=owner_id, title="Admin chat", scope_mode="all")
+        quiz = QuizAttempt(
+            user_id=owner_id,
+            title="Admin quiz",
+            config={"difficulty": "medium", "question_type": "mcq", "question_count": 1},
+            questions=[],
+            status="in_progress",
+        )
+        db.add_all([doc, conv, quiz])
+        db.commit()
+        doc_id, conv_id, quiz_id = doc.id, conv.id, quiz.id
+    doc = {"id": doc_id}
 
     assert mod_c.get(f"/api/v1/admin/documents/{doc['id']}").status_code == 403
     assert mod_c.post(f"/api/v1/admin/documents/{doc['id']}/reindex").status_code == 403

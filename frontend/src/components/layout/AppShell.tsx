@@ -10,7 +10,6 @@ import {
   Bookmark,
   Clock,
   Code2,
-  Cpu,
   Files,
   Folder,
   GitCompareArrows,
@@ -33,7 +32,6 @@ import CommandButton from "@/components/kokonutui/command-button";
 import ProfileDropdown from "@/components/kokonutui/profile-dropdown";
 import { createConversation, listActivities, listCollections, listConversations, listDocuments } from "@/lib/backend";
 import type { ActivityItem, Collection, ConversationSummary, PdfDocument } from "@/lib/types";
-import { canAccessAdminPath } from "@/lib/permissions";
 import { cn, formatRelativeTime, getInitials, safeHttpUrl } from "@/lib/utils";
 
 const USER_NAV = [
@@ -51,17 +49,6 @@ const USER_NAV = [
   { href: "/workspaces", label: "Workspaces", icon: Users },
   { href: "/developer", label: "Developer", icon: Code2 },
   { href: "/settings", label: "Settings", icon: Settings },
-];
-
-const ADMIN_NAV = [
-  { href: "/admin", label: "Overview", icon: Activity, exact: true },
-  { href: "/admin/users", label: "Users & Quotas", icon: Users, exact: false },
-  { href: "/admin/content", label: "Content", icon: Files, exact: false },
-  { href: "/admin/jobs", label: "Jobs", icon: Clock, exact: false },
-  { href: "/admin/ai", label: "AI & Plans", icon: Cpu, exact: false },
-  { href: "/admin/rag", label: "RAG Playground", icon: Search, exact: false },
-  { href: "/admin/security", label: "Security", icon: Shield, exact: false },
-  { href: "/admin/system", label: "RAG Engine & Audit", icon: Cpu, exact: false },
 ];
 
 const MOBILE_TABS = [
@@ -97,9 +84,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [safeMobileAvatar]);
 
   const unreadCount = useMemo(() => activities.filter((a) => !a.is_read).length, [activities]);
-  const isAdmin = user?.role === "admin" || user?.role === "super_admin" || user?.role === "moderator";
-  const inAdminArea = pathname.startsWith("/admin");
-  const canAccessCurrentAdmin = !inAdminArea || canAccessAdminPath(user?.role, pathname);
 
   useEffect(() => {
     let mounted = true;
@@ -207,7 +191,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     try {
       await stopImpersonating();
       toast("Stopped impersonating", "info");
-      router.replace("/admin/users");
+      router.replace("/dashboard");
     } catch (err) {
       toast((err as Error).message || "Could not stop impersonating", "error");
     } finally {
@@ -241,14 +225,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Link href="/dashboard" className="flex items-center gap-2.5">
             <span className="truncate text-[15px] font-semibold tracking-[-0.02em]">PDF Chatbot</span>
           </Link>
-          {isAdmin && (
-            <Link
-              href={inAdminArea ? "/dashboard" : "/admin"}
-              className="rounded-full border border-[var(--separator)] bg-[var(--bg-surface)]/70 px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
-            >
-              {inAdminArea ? "App" : "Admin"}
-            </Link>
-          )}
         </div>
 
         <CommandButton
@@ -264,8 +240,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </CommandButton>
 
         <nav className="mt-5 flex-1 overflow-y-auto space-y-0.5 pr-0.5">
-          {!inAdminArea ? (
-            <>
               {USER_NAV.map((item) => {
                 const Icon = item.icon;
                 const active =
@@ -312,61 +286,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   ))}
                 </div>
               )}
-
-              {isAdmin && (
-                <div className="pt-5">
-                  <p className="apple-eyebrow px-3 pb-1 text-[9.5px]">
-                    Admin Console
-                  </p>
-                  <Link
-                    href="/admin"
-                    className="flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-secondary)]/65 hover:text-[var(--text-primary)]"
-                  >
-                    <Shield className="h-4 w-4 text-[var(--text-tertiary)]" />
-                    Open Admin Panel
-                  </Link>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <p className="apple-eyebrow px-3 pb-1 text-[9.5px]">
-                Admin Console
-              </p>
-              {ADMIN_NAV.filter((item) => canAccessAdminPath(user?.role, item.href)).map((item) => {
-                const Icon = item.icon;
-                const active = item.exact ? pathname === item.href : pathname.startsWith(item.href);
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={cn(
-                      "flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-[13.5px] font-medium transition-all duration-200",
-                      active
-                        ? "bg-[var(--bg-secondary)] text-[var(--text-primary)] font-semibold [&_svg]:text-[var(--accent)]"
-                        : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)]/65 hover:text-[var(--text-primary)] [&_svg]:text-[var(--text-tertiary)]",
-                    )}
-                  >
-                    <Icon className="h-[16px] w-[16px] stroke-[2.1]" />
-                    {item.label}
-                  </Link>
-                );
-              })}
-
-              <div className="pt-5">
-                <p className="apple-eyebrow px-3 pb-1 text-[9.5px]">
-                  Switch App
-                </p>
-                <Link
-                  href="/dashboard"
-                  className="flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-secondary)]/65 hover:text-[var(--text-primary)]"
-                >
-                  <Home className="h-4 w-4" />
-                  Back to User App
-                </Link>
-              </div>
-            </>
-          )}
         </nav>
 
         <div className="mt-2 pt-3">
@@ -444,9 +363,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 { label: "Dashboard", icon: <Home className="size-4" />, onSelect: () => router.push("/dashboard") },
                 { label: "Profile & Settings", icon: <Settings className="size-4" />, onSelect: () => router.push("/settings") },
                 { label: "Library", icon: <Files className="size-4" />, onSelect: () => router.push("/library") },
-                ...(isAdmin
-                  ? [{ label: "Admin Console", icon: <Shield className="size-4" />, onSelect: () => router.push("/admin") }]
-                  : []),
               ]}
               theme={theme}
               onThemeChange={(next) => setTheme(next)}
@@ -463,14 +379,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <span className="text-[15px] font-semibold tracking-[-0.02em]">PDF Chatbot</span>
             </Link>
             <div className="flex items-center gap-1.5">
-              {isAdmin && (
-                <Link
-                  href={inAdminArea ? "/dashboard" : "/admin"}
-                  className="rounded-full border border-[var(--separator)] bg-[var(--bg-surface)]/70 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)]"
-                >
-                  {inAdminArea ? "App" : "Admin"}
-                </Link>
-              )}
               <button
                 onClick={() => setCmdOpen(true)}
                 className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)]"
@@ -499,30 +407,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         )}
 
         <main className={cn("flex-1 min-h-0", isChatRoom ? "overflow-hidden" : "overflow-y-auto pb-24 lg:pb-10")}>
-          {inAdminArea && !canAccessCurrentAdmin ? (
-            <div className="mx-auto max-w-md px-4 py-20 text-center space-y-3">
-              <Shield className="mx-auto h-10 w-10 text-[var(--warning)]" />
-              <h1 className="text-[22px] font-semibold tracking-[-0.03em]">Admin access required</h1>
-              <p className="text-[13.5px] text-[var(--text-secondary)]">
-                {isAdmin
-                  ? "This section requires an admin account."
-                  : "Sign in with an administrator account to open the Admin Console."}
-              </p>
-              <Link href={isAdmin ? "/admin" : "/dashboard"} className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">
-                {isAdmin ? "Back to Admin Overview" : "Back to Home"}
-              </Link>
-            </div>
-          ) : (
-            <motion.div
-              key={pathname}
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.38, ease: [0.23, 1, 0.32, 1] }}
-              className={isChatRoom ? "h-full" : undefined}
-            >
-              {children}
-            </motion.div>
-          )}
+          <motion.div
+            key={pathname}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.38, ease: [0.23, 1, 0.32, 1] }}
+            className={isChatRoom ? "h-full" : undefined}
+          >
+            {children}
+          </motion.div>
         </main>
 
         {/* Mobile tab bar */}
@@ -654,15 +547,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     <MessageSquareText className="h-4 w-4" />
                     Create Quiz
                   </button>
-                  {isAdmin && (
-                    <button
-                      onClick={() => { setCmdOpen(false); router.push("/admin"); }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                    >
-                      <Folder className="h-4 w-4" />
-                      Open Admin Console
-                    </button>
-                  )}
                 </div>
 
                 {cmdDocs.length > 0 && (

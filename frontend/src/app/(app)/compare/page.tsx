@@ -145,7 +145,7 @@ export default function ComparePage() {
           </div>
           {error ? (
             <p className="text-[13px] font-medium text-[var(--danger)]">
-              {error} {error.toLowerCase().includes("disabled") ? <Link href="/admin/system" className="underline">Open Admin → System to enable it.</Link> : null}
+              {error} {error.toLowerCase().includes("disabled") ? "Ask an administrator to enable it." : null}
             </p>
           ) : null}
         </div>

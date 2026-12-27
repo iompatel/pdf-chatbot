@@ -2,13 +2,13 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, Folder, Trash2 } from "lucide-react";
-import { useToast } from "@/components/providers";
+import { useToast } from "@/components/AdminProviders";
 import {
   deleteAdminCollection,
   deleteAdminDocument,
   listAdminCollections,
   listAdminDocuments,
-} from "@/lib/backend";
+} from "@/lib/admin-backend";
 
 export default function AdminContentPage() {
   const { toast } = useToast();

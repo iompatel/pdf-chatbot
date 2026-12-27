@@ -864,6 +864,11 @@ def impersonate_user(
     db: Session = Depends(get_db),
     actor: User = Depends(require_super_admin),
 ) -> dict[str, Any]:
+    if not get_settings().admin_impersonation_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User impersonation is disabled when the Admin Console runs on an isolated origin.",
+        )
     enforce_rate_limit(request, "admin:users:impersonate", 20, 3600, suffix=actor.id)
     target = _get_user_or_404(db, user_id)
     if actor.id == target.id:

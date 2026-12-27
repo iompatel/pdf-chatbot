@@ -25,6 +25,8 @@ concurrency:
 env:
   CLOUDFLARE_WORKER_NAME: pdf-chatbot-web
   CLOUDFLARE_WORKER_URL: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+  CLOUDFLARE_ADMIN_WORKER_NAME: pdf-chatbot-admin
+  CLOUDFLARE_ADMIN_WORKER_URL: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
 
 jobs:
   backend-tests:
@@ -257,4 +259,103 @@ jobs:
             echo "- URL: ${CLOUDFLARE_WORKER_URL}"
             echo "- Smoke check HTTP status: \`${status}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+          test "${status}" -ge 200 -a "${status}" -lt 400
+
+  admin-frontend-checks:
+    name: Admin Frontend Typecheck, Audit & Cloudflare Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: admin-frontend
+    env:
+      API_PROXY_TARGET: ${{ secrets.API_PROXY_TARGET || vars.API_PROXY_TARGET || 'http://127.0.0.1:8000' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: admin-frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Cloudflare binding types
+        run: npx cf workers types
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Production dependency audit (high severity gate)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Build Cloudflare Worker (vinext)
+        run: npm run build:vinext
+
+  deploy-admin-cloudflare:
+    name: Deploy Admin Console to Cloudflare Workers
+    needs: [backend-tests, backend-docker, admin-frontend-checks]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: production-admin
+      url: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+    defaults:
+      run:
+        working-directory: admin-frontend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      API_PROXY_TARGET: ${{ secrets.API_PROXY_TARGET || vars.API_PROXY_TARGET || '' }}
+      ALLOW_WITHOUT_BACKEND: ${{ inputs.allow_deploy_without_backend || false }}
+    steps:
+      - name: Validate Cloudflare admin deployment configuration
+        id: check_secrets
+        working-directory: .
+        shell: bash
+        run: |
+          missing=()
+          [ -z "${CLOUDFLARE_API_TOKEN}" ] && missing+=("CLOUDFLARE_API_TOKEN (secret)")
+          [ -z "${CLOUDFLARE_ACCOUNT_ID}" ] && missing+=("CLOUDFLARE_ACCOUNT_ID (secret or variable)")
+          if [ -z "${API_PROXY_TARGET}" ] || [[ "${API_PROXY_TARGET}" != https://* ]] || [[ "${API_PROXY_TARGET}" == *localhost* ]] || [[ "${API_PROXY_TARGET}" == *127.0.0.1* ]] || [[ "${API_PROXY_TARGET}" == *0.0.0.0* ]]; then
+            if [ "${ALLOW_WITHOUT_BACKEND}" != "true" ]; then
+              missing+=("API_PROXY_TARGET (public https:// backend URL)")
+            fi
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Skipping admin Cloudflare deploy; missing: ${missing[*]}"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: admin-frontend/package-lock.json
+
+      - name: Install dependencies
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npm ci
+
+      - name: Build and deploy isolated admin Worker
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npm run deploy:vinext
+
+      - name: Smoke check deployed admin console
+        if: steps.check_secrets.outputs.ready == 'true'
+        shell: bash
+        run: |
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 "${CLOUDFLARE_ADMIN_WORKER_URL}/login" || echo "000")
+          echo "GET ${CLOUDFLARE_ADMIN_WORKER_URL}/login -> HTTP ${status}"
           test "${status}" -ge 200 -a "${status}" -lt 400

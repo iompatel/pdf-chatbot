@@ -2,8 +2,8 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw, XCircle } from "lucide-react";
-import { useToast } from "@/components/providers";
-import { adminJobAction, adminRetryFailedJobs, listAdminJobs } from "@/lib/backend";
+import { useToast } from "@/components/AdminProviders";
+import { adminJobAction, adminRetryFailedJobs, listAdminJobs } from "@/lib/admin-backend";
 import { cn } from "@/lib/utils";
 
 export default function AdminJobsPage() {

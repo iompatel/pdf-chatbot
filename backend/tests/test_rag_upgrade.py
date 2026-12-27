@@ -31,7 +31,7 @@ from app.services.retrieval import (
     retrieve,
 )
 from app.services.runtime_config import apply_runtime_overrides, invalidate_cache
-from tests.utils import headers, login, make_pdf, new_client, register, unique_email, upload_one
+from tests.utils import admin_login, headers, login, make_pdf, new_client, register, unique_email, upload_one
 
 
 def _create_staff(role: str, password: str = "StaffPass123") -> tuple[object, str]:
@@ -50,7 +50,7 @@ def _create_staff(role: str, password: str = "StaffPass123") -> tuple[object, st
         db.add(user)
         db.commit()
     client = new_client()
-    assert login(client, email, password).status_code == 200
+    assert admin_login(client, email, password).status_code == 200
     return client, email
 
 
@@ -344,7 +344,7 @@ def test_reindex_stale_embeddings_rbac_and_requeue(client):
     register(user, "stale-doc-owner")
     pdf = make_pdf([("Helios", "The Helios solar project budget is $42 million and launched in June 2024.")])
     doc = upload_one(user, "stale-embed.pdf", pdf)
-    assert user.post("/api/v1/admin/embeddings/reindex-stale", headers=headers(user)).status_code == 403
+    assert user.post("/api/v1/admin/embeddings/reindex-stale", headers=headers(user)).status_code == 401
 
     admin, _ = _create_staff("admin")
     with SessionLocal() as db:

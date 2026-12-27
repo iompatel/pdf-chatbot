@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { useToast } from "@/components/providers";
-import { getAdminSystem, listFeatureFlags, reindexStaleEmbeddings, setFeatureFlag, testProvider, updateAdminSystem } from "@/lib/backend";
+import { useToast } from "@/components/AdminProviders";
+import { getAdminSystem, listFeatureFlags, reindexStaleEmbeddings, setFeatureFlag, testProvider, updateAdminSystem } from "@/lib/admin-backend";
 import type { AdminSystemData } from "@/lib/types";
 import { cn, formatRelativeTime } from "@/lib/utils";
 

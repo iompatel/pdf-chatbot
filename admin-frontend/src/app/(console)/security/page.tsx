@@ -2,10 +2,10 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { useAuth, useToast } from "@/components/providers";
-import { apiFetch } from "@/lib/api";
+import { useAuth, useToast } from "@/components/AdminProviders";
+import { apiFetch } from "@/lib/admin-api";
 import { canRevokeAdminSessions } from "@/lib/permissions";
-import { listAdminAuditLogs, listAdminSessions } from "@/lib/backend";
+import { listAdminAuditLogs, listAdminSessions } from "@/lib/admin-backend";
 import { formatRelativeTime } from "@/lib/utils";
 
 export default function AdminSecurityPage() {

@@ -36,7 +36,7 @@ from app.schemas import Preferences
 from app.services.audit import record_audit
 from app.services.mfa import totp_code
 from app.services.runtime_config import apply_runtime_overrides, invalidate_cache, set_setting
-from tests.utils import headers, login, make_pdf, new_client, register, unique_email, upload_one
+from tests.utils import admin_login, headers, login, make_pdf, new_client, register, unique_email, upload_one
 
 
 def _set_runtime(key: str, value) -> None:
@@ -65,7 +65,7 @@ def _staff(role: str, password: str = "StaffPass123"):
         db.refresh(user)
         uid = user.id
     c = new_client()
-    res = login(c, email, password)
+    res = admin_login(c, email, password)
     assert res.status_code == 200, res.text
     return c, uid, email, password
 
@@ -325,34 +325,36 @@ def test_h4_mfa_strict_stepup_policy_gate_refresh_and_disable_block(client, monk
         acts = set(db.scalars(select(AuditLog.action).where(AuditLog.actor_user_id == data["user"]["id"])).all())
     assert {"mfa.setup", "mfa.enabled", "mfa.recovery_codes_regenerated", "mfa.disabled"} <= acts
 
-    # 2. Enforced role policy gate in get_current_user & /auth/refresh & disable block.
-    mod_c, mod_id, _, mod_pw = _staff("moderator")
-    api_key = mod_c.post(
+    # 2. Enforced role policy gate for regular user & mandatory MFA on isolated admin auth.
+    pol_c = new_client()
+    pol_data = register(pol_c, "h4pol")
+    pol_pw = pol_data["password"]
+    api_key = pol_c.post(
         "/api/v1/developer/api-keys",
-        json={"name": "mod-key", "scopes": ["read"]},
-        headers=headers(mod_c),
+        json={"name": "pol-key", "scopes": ["read"]},
+        headers=headers(pol_c),
     ).json()["key"]
-    _set_runtime("enforce_mfa_roles", "moderator")
+    _set_runtime("enforce_mfa_roles", "user")
     try:
-        assert mod_c.get("/api/v1/admin/overview").status_code == 403
-        assert mod_c.post("/api/v1/auth/refresh", headers=headers(mod_c)).status_code == 403
+        assert pol_c.get("/api/v1/documents").status_code == 403
+        assert pol_c.post("/api/v1/auth/refresh", headers=headers(pol_c)).status_code == 403
         assert new_client().get("/api/v1/me", headers={"Authorization": f"Bearer {api_key}"}).status_code == 403
         # Allowlisted endpoints still work for enrollment.
-        assert mod_c.get("/api/v1/me").status_code == 200
-        assert mod_c.get("/api/v1/mfa/status").json()["required"] is True
-        m_setup = mod_c.post("/api/v1/mfa/setup", json={"password": mod_pw}, headers=headers(mod_c))
+        assert pol_c.get("/api/v1/me").status_code == 200
+        assert pol_c.get("/api/v1/mfa/status").json()["required"] is True
+        m_setup = pol_c.post("/api/v1/mfa/setup", json={"password": pol_pw}, headers=headers(pol_c))
         assert m_setup.status_code == 200
         m_secret = m_setup.json()["secret"]
-        assert mod_c.post("/api/v1/mfa/enable", json={"code": totp_code(m_secret, for_time=clock[0])}, headers=headers(mod_c)).status_code == 200
+        assert pol_c.post("/api/v1/mfa/enable", json={"code": totp_code(m_secret, for_time=clock[0])}, headers=headers(pol_c)).status_code == 200
         # Now unlocked; disable is still blocked while role is enforced.
-        assert mod_c.get("/api/v1/admin/overview").status_code == 200
-        assert mod_c.post("/api/v1/auth/refresh", headers=headers(mod_c)).status_code == 200
+        assert pol_c.get("/api/v1/documents").status_code == 200
+        assert pol_c.post("/api/v1/auth/refresh", headers=headers(pol_c)).status_code == 200
         clock[0] += 30
         assert (
-            mod_c.post(
+            pol_c.post(
                 "/api/v1/mfa/disable",
-                json={"password": mod_pw, "code": totp_code(m_secret, for_time=clock[0])},
-                headers=headers(mod_c),
+                json={"password": pol_pw, "code": totp_code(m_secret, for_time=clock[0])},
+                headers=headers(pol_c),
             ).status_code
             == 403
         )
@@ -389,7 +391,12 @@ def test_h5_api_keys_revoked_on_suspend_soft_delete_role_and_email_change(client
     k3 = make_key("role-key")
     assert super_c.patch(f"/api/v1/admin/users/{uid}", json={"role": "moderator"}, headers=headers(super_c)).status_code == 200
     assert new_client().get("/api/v1/me", headers={"Authorization": f"Bearer {k3}"}).status_code == 401
+    # Promoted moderator can no longer sign in via public /auth/login (must use isolated admin auth).
+    assert login(new_client(), new_email, user["password"]).status_code == 401
+    assert admin_login(new_client(), new_email, user["password"]).status_code == 200
 
+    # Demote back to user to test soft-delete API key revocation on a regular user account.
+    assert super_c.patch(f"/api/v1/admin/users/{uid}", json={"role": "user"}, headers=headers(super_c)).status_code == 200
     assert login(user_c, new_email, user["password"]).status_code == 200
     k4 = make_key("delete-key")
     assert (
@@ -446,7 +453,8 @@ def test_h6_client_ip_trusted_proxy_and_ip_independent_rate_limits(client, monke
     assert 429 in statuses
 
 
-def test_h7_impersonation_guards_gates_revoked_actor_and_atomic_stop(client):
+def test_h7_impersonation_guards_gates_revoked_actor_and_atomic_stop(client, monkeypatch):
+    monkeypatch.setattr(get_settings(), "admin_impersonation_enabled", True)
     super_c, super_id, super_email, _ = _staff("super_admin")
     user_c = new_client()
     user = register(user_c, "h7user")

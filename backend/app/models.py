@@ -72,6 +72,7 @@ class VectorType(TypeDecorator):
 EMBEDDING_DIM = get_settings().embedding_dim
 
 USER_ROLES = ("user", "moderator", "admin", "super_admin")
+STAFF_ROLES = ("moderator", "admin", "super_admin")
 ADMIN_ROLES = ("admin", "super_admin")
 USER_STATUSES = ("active", "suspended", "pending_verification", "deleted")
 PLAN_TIERS = ("free", "pro", "enterprise")

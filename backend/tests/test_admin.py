@@ -16,6 +16,7 @@ from app.models import Document, User
 from app.schemas import Preferences
 from app.services.audit import record_audit
 from tests.utils import (
+    admin_login,
     headers,
     login,
     make_pdf,
@@ -68,7 +69,7 @@ def _staff_client(role: str, password: str | None = None):
     }[role]
     user_id, email = _create_staff(role=role, password=password)
     c = new_client()
-    res = login(c, email, password)
+    res = admin_login(c, email, password)
     assert res.status_code == 200, res.text
     return c, user_id, email, password
 
@@ -104,7 +105,8 @@ def test_cli_create_admin_and_promote_user(client, monkeypatch):
         assert user.password_hash and "CliPass123" not in user.password_hash
 
     c = new_client()
-    assert login(c, email, "CliPass123").status_code == 200
+    assert login(c, email, "CliPass123").status_code == 401
+    assert admin_login(c, email, "CliPass123").status_code == 200
 
     # Duplicate create-admin fails cleanly instead of overwriting.
     assert (
@@ -157,7 +159,7 @@ def test_normal_user_gets_403_on_all_admin_routes(client):
     ]
     for method, url, body in checks:
         res = c.request(method, url, json=body, headers=h)
-        assert res.status_code == 403, f"{method} {url} -> {res.status_code} {res.text}"
+        assert res.status_code == 401, f"{method} {url} -> {res.status_code} {res.text}"
 
 
 def test_role_matrix_and_super_admin_protection(client):
@@ -456,7 +458,10 @@ def test_audit_logs_redaction_and_export(client):
 # --------------------------------------------------------------------------- impersonation
 
 
-def test_impersonation_blocks_password_change_and_delete_and_stops(client):
+def test_impersonation_blocks_password_change_and_delete_and_stops(client, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "admin_impersonation_enabled", True)
     super_c, super_id, super_email, _ = _staff_client("super_admin")
     user_c = new_client()
     data = register(user_c, "impersonated")
@@ -489,11 +494,11 @@ def test_impersonation_blocks_password_change_and_delete_and_stops(client):
     stopped = super_c.post("/api/v1/admin/impersonation/stop", headers=headers(super_c))
     assert stopped.status_code == 200, stopped.text
     assert stopped.json()["user"]["email"] == super_email
-    assert super_c.get("/api/v1/me").json()["user"]["email"] == super_email
-    # Stopping when not impersonating is a clean 400.
+    assert super_c.get("/api/v1/me").status_code == 401
+    # Stopping when not impersonating is rejected cleanly (401/400) because super_admin has no user session.
     assert (
         super_c.post("/api/v1/admin/impersonation/stop", headers=headers(super_c)).status_code
-        == 400
+        in (400, 401)
     )
 
     # Admin accounts can't be impersonated.

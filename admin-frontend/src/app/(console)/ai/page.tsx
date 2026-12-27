@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FileText, Megaphone, MessageSquareWarning, Plus, Trash2 } from "lucide-react";
-import { useToast } from "@/components/providers";
+import { useToast } from "@/components/AdminProviders";
 import {
   createAdminAnnouncement,
   createPromptTemplate,
@@ -14,7 +14,7 @@ import {
   listPromptTemplates,
   testProvider,
   updateAdminFeedback,
-} from "@/lib/backend";
+} from "@/lib/admin-backend";
 import { cn } from "@/lib/utils";
 
 export default function AdminAiPage() {

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 from functools import lru_cache
 from pathlib import Path
 
@@ -64,6 +66,17 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     rate_limit_enabled: bool = True
     trust_proxy_headers: bool = False
+
+    # Isolated Admin Auth (separate key, cookies, origin, mandatory MFA)
+    admin_login_enabled: bool = True
+    admin_secret_key: str = ""
+    admin_frontend_url: str = "http://localhost:3002"
+    admin_cors_origins: str = ""
+    admin_access_token_expire_minutes: int = 15
+    admin_session_expire_hours: int = 8
+    admin_ip_allowlist: str = ""
+    admin_require_mfa: bool = True
+    admin_impersonation_enabled: bool = False
 
     # Database / storage
     database_url: str = f"sqlite:///{(API_DIR / 'data' / 'pdfchat.db').as_posix()}"
@@ -154,6 +167,33 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     @property
+    def admin_cors_origin_list(self) -> list[str]:
+        raw = self.admin_cors_origins.strip() or self.admin_frontend_url.strip()
+        return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
+
+    @property
+    def admin_secret_configured(self) -> bool:
+        key = self.admin_secret_key.strip()
+        return len(key) >= 32 and key != self.secret_key.strip()
+
+    @property
+    def resolved_admin_secret_key(self) -> str:
+        key = self.admin_secret_key.strip()
+        if key:
+            return key
+        # Dev/test domain-separated derivation so admin tokens never verify with SECRET_KEY.
+        # Production endpoints fail closed unless ADMIN_SECRET_KEY is explicitly configured.
+        return hmac.new(
+            self.secret_key.encode("utf-8"),
+            b"pdfchat-admin-jwt-domain-v1",
+            hashlib.sha256,
+        ).hexdigest()
+
+    @property
+    def admin_ip_allowlist_entries(self) -> list[str]:
+        return [entry.strip() for entry in self.admin_ip_allowlist.split(",") if entry.strip()]
+
+    @property
     def max_file_bytes(self) -> int:
         return self.max_file_mb * 1024 * 1024
 
@@ -223,10 +263,18 @@ def get_settings() -> Settings:
         raise RuntimeError(
             "CORS_ORIGINS must not contain '*' when credentialed CORS (allow_credentials=True) is enabled."
         )
+    if "*" in settings.admin_cors_origin_list:
+        raise RuntimeError(
+            "ADMIN_CORS_ORIGINS must not contain '*' when credentialed CORS is enabled."
+        )
     if settings.is_production:
         if settings.secret_key == DEFAULT_SECRET_KEY or len(settings.secret_key.strip()) < 32:
             raise RuntimeError(
                 "SECRET_KEY must be set to a strong value (32+ characters) in non-development environments."
+            )
+        if settings.admin_secret_key.strip() and not settings.admin_secret_configured:
+            raise RuntimeError(
+                "ADMIN_SECRET_KEY must be at least 32 characters and distinct from SECRET_KEY."
             )
         if not settings.cookie_secure:
             raise RuntimeError("COOKIE_SECURE must be true in non-development environments.")
