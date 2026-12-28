@@ -28,8 +28,13 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return bool(ip.is_global)
 
 
-def validate_public_url(url: str, *, allow_http: bool = True) -> str:
-    """Reject SSRF-prone URLs: non-http schemes, credentials, and private/internal hosts."""
+def _validate_and_resolve_public_url(
+    url: str, *, allow_http: bool = True
+) -> tuple[str, Any, str, int, ipaddress.IPv4Address | ipaddress.IPv6Address | None]:
+    """Validate a URL and resolve DNS once, returning (cleaned, parsed, host, port, chosen_ip).
+
+    ``chosen_ip`` is None when the URL already uses a literal public IP address.
+    """
     cleaned = (url or "").strip()
     if not cleaned:
         raise ValueError("A URL is required.")
@@ -44,22 +49,23 @@ def validate_public_url(url: str, *, allow_http: bool = True) -> str:
         raise ValueError("The URL must include a hostname.")
     if host in _BLOCKED_HOSTS or any(host.endswith(suffix) for suffix in _BLOCKED_HOST_SUFFIXES):
         raise ValueError("URL points to a private or internal host.")
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     # Literal IP check first (including metadata endpoints).
     try:
         literal = ipaddress.ip_address(host)
         if not _is_public_ip(literal):
             raise ValueError("URL points to a private or internal address.")
-        return cleaned
+        return cleaned, parsed, host, port, None
     except ValueError as exc:
         if "private or internal" in str(exc):
             raise
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError("The hostname could not be resolved.") from exc
     if not infos:
         raise ValueError("The hostname could not be resolved.")
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
         sockaddr = info[4]
         try:
@@ -68,39 +74,29 @@ def validate_public_url(url: str, *, allow_http: bool = True) -> str:
             raise ValueError("The hostname resolved to an invalid address.")
         if not _is_public_ip(address):
             raise ValueError("URL resolves to a private or internal address.")
+        addresses.append(address)
+    # Prefer IPv4 when both families are offered.
+    chosen = next((a for a in addresses if a.version == 4), addresses[0])
+    return cleaned, parsed, host, port, chosen
+
+
+def validate_public_url(url: str, *, allow_http: bool = True) -> str:
+    """Reject SSRF-prone URLs: non-http schemes, credentials, and private/internal hosts."""
+    cleaned, _parsed, _host, _port, _chosen = _validate_and_resolve_public_url(
+        url, allow_http=allow_http
+    )
     return cleaned
 
 
 def pin_public_url(url: str, *, allow_http: bool = True) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Validate a URL and return (pinned_url, headers, httpx_extensions) so the connection
     goes to the exact public IP that was validated, preventing DNS-rebinding SSRF."""
-    cleaned = validate_public_url(url, allow_http=allow_http)
-    parsed = urlparse(cleaned)
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    try:
-        ipaddress.ip_address(host)
+    cleaned, parsed, host, port, chosen = _validate_and_resolve_public_url(
+        url, allow_http=allow_http
+    )
+    if chosen is None:
         return cleaned, {}, {}
-    except ValueError:
-        pass
     https = parsed.scheme.lower() == "https"
-    port = parsed.port or (443 if https else 80)
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        raise ValueError("The hostname could not be resolved.") from exc
-    addresses = []
-    for info in infos:
-        try:
-            addr = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            continue
-        if not _is_public_ip(addr):
-            raise ValueError("URL resolves to a private or internal address.")
-        addresses.append(addr)
-    if not addresses:
-        raise ValueError("The hostname could not be resolved.")
-    # Prefer IPv4 when both families are offered.
-    chosen = next((a for a in addresses if a.version == 4), addresses[0])
     host_header = parsed.netloc
     pinned_netloc = f"[{chosen}]" if chosen.version == 6 else str(chosen)
     pinned_netloc = f"{pinned_netloc}:{port}"

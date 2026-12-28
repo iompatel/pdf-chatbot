@@ -84,10 +84,12 @@ def _send_webhook_http(
         **pin_headers,
     }
     attempts = max(1, int(max_attempts))
-    for attempt in range(attempts):
-        result["attempts"] = attempt + 1
-        try:
-            with httpx.Client(timeout=5.0, follow_redirects=False) as client:
+    # Reuse a single HTTP client across retries for this pinned target host/SNI so
+    # retries keep-alive cleanly without risking cross-host virtual-host reuse.
+    with httpx.Client(timeout=5.0, follow_redirects=False) as client:
+        for attempt in range(attempts):
+            result["attempts"] = attempt + 1
+            try:
                 with client.stream(
                     "POST",
                     target_url,
@@ -104,14 +106,14 @@ def _send_webhook_http(
                         if len(excerpt) >= 300:
                             break
                     result["response_excerpt"] = excerpt.decode("utf-8", errors="replace")[:300]
-            result["success"] = result["status_code"] is not None and 200 <= result["status_code"] < 300
-            if result["success"]:
-                break
-        except Exception as exc:
-            result["status_code"] = None
-            result["response_excerpt"] = str(exc)[:300]
-        if attempt < attempts - 1:
-            time.sleep(0.2 * (2**attempt))
+                result["success"] = result["status_code"] is not None and 200 <= result["status_code"] < 300
+                if result["success"]:
+                    break
+            except Exception as exc:
+                result["status_code"] = None
+                result["response_excerpt"] = str(exc)[:300]
+            if attempt < attempts - 1:
+                time.sleep(0.2 * (2**attempt))
     return result
 
 
@@ -200,8 +202,8 @@ def dispatch_event_async(user_id: str, event: str, payload: dict) -> None:
             write_db = SessionLocal()
             try:
                 now = utcnow()
-                for hook_id, outcome in outcomes:
-                    write_db.add(
+                write_db.add_all(
+                    [
                         WebhookDelivery(
                             webhook_id=hook_id,
                             event=event,
@@ -212,7 +214,9 @@ def dispatch_event_async(user_id: str, event: str, payload: dict) -> None:
                             response_excerpt=outcome["response_excerpt"],
                             created_at=now,
                         )
-                    )
+                        for hook_id, outcome in outcomes
+                    ]
+                )
                 write_db.commit()
             finally:
                 write_db.close()

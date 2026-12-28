@@ -101,6 +101,8 @@ def get_llm() -> LLMAdapter | None:
     settings = get_settings()
     if not settings.llm_enabled:
         return None
+    if _llm is not None:
+        return _llm
     with _llm_lock:
         if _llm is None:
             _llm = LLMAdapter()

@@ -70,7 +70,7 @@ DEFAULT_PLANS: dict[str, dict[str, Any]] = {
 
 def ensure_default_plans(db: Session) -> None:
     """Seed default plan rows lazily if the plans table is empty."""
-    existing = {row.slug for row in db.scalars(select(Plan)).all()}
+    existing = set(db.scalars(select(Plan.slug)).all())
     if len(existing) >= len(DEFAULT_PLANS):
         return
     now = utcnow()
@@ -199,7 +199,6 @@ def increment_usage(
 ) -> UsageDaily:
     day = today_utc()
     row = _get_or_create_usage(db, user_id, day)
-    db.flush()
     values: dict[str, Any] = {}
     if messages:
         values["messages_count"] = UsageDaily.messages_count + messages
@@ -251,7 +250,6 @@ def enforce_daily_limit(db: Session, user: User, kind: str) -> None:
     limit = limits["daily_chat_limit"] if kind == "chat" else limits["daily_quiz_limit"]
     day = today_utc()
     _get_or_create_usage(db, user.id, day)
-    db.flush()
     column = UsageDaily.messages_count if kind == "chat" else UsageDaily.quizzes_generated
     result = db.execute(
         sa_update(UsageDaily)

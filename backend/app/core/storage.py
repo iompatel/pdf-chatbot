@@ -116,6 +116,7 @@ class S3Storage(StorageBackend):
                 s3={"addressing_style": "path"},
                 connect_timeout=5,
                 read_timeout=15,
+                max_pool_connections=25,
                 retries={"max_attempts": 2, "mode": "standard"},
             ),
         )

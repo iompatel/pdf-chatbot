@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 _CJK_CHAR_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af"
 _TOKEN_CHAR = rf"[^\W_{_CJK_CHAR_CLASS}]"
@@ -40,6 +41,7 @@ _INTENT_WORDS = {
 }
 
 
+@lru_cache(maxsize=8192)
 def stem(word: str) -> str:
     """A small, dependency-free stemmer good enough for search normalization."""
     w = word.lower()
@@ -76,7 +78,9 @@ def stem(word: str) -> str:
 def tokenize(text: str, *, keep_stopwords: bool = False, do_stem: bool = True) -> list[str]:
     tokens: list[str] = []
     for match in _WORD_RE.finditer(text or ""):
-        word = match.group(0).lower().replace("’", "'")
+        word = match.group(0).lower()
+        if "’" in word:
+            word = word.replace("’", "'")
         if _CJK_RUN_RE.match(word):
             # Emit overlapping bigrams for CJK runs (unigram for single-character tokens).
             if len(word) == 1:
