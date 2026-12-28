@@ -30,6 +30,7 @@ EXEMPT_EXACT = {
     "/api/v1/auth/forgot-password",
     "/api/v1/auth/reset-password",
     "/api/v1/auth/verify-email",
+    "/api/v1/auth/verify-email/resend",
     "/api/v1/admin/auth/login",
     "/api/v1/admin/auth/mfa/setup",
     "/api/v1/admin/auth/mfa/enable",
@@ -297,6 +298,13 @@ class SecurityMiddleware:
                         raw_headers.append((b"access-control-allow-credentials", b"true"))
                         raw_headers.append((b"vary", b"Origin"))
                     raw_headers.extend(_ADMIN_NO_INDEX_HEADERS)
+                elif path.startswith(f"{prefix}/auth/") or path == f"{prefix}/auth":
+                    raw_headers = [
+                        (k, v)
+                        for k, v in raw_headers
+                        if k.lower() not in {b"cache-control", b"pragma"}
+                    ]
+                    raw_headers.extend(((b"cache-control", b"no-store"), (b"pragma", b"no-cache")))
                 existing = {k.lower() for k, _ in raw_headers}
                 for key, value in _BASELINE_HEADERS:
                     if key not in existing:

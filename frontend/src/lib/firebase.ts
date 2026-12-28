@@ -21,6 +21,11 @@ type FirebaseBundle = {
   signInWithPopup: typeof import("firebase/auth").signInWithPopup;
   signInWithRedirect: typeof import("firebase/auth").signInWithRedirect;
   getRedirectResult: typeof import("firebase/auth").getRedirectResult;
+  createUserWithEmailAndPassword: typeof import("firebase/auth").createUserWithEmailAndPassword;
+  signInWithEmailAndPassword: typeof import("firebase/auth").signInWithEmailAndPassword;
+  updateProfile: typeof import("firebase/auth").updateProfile;
+  sendEmailVerification: typeof import("firebase/auth").sendEmailVerification;
+  sendPasswordResetEmail: typeof import("firebase/auth").sendPasswordResetEmail;
   signOut: typeof import("firebase/auth").signOut;
 };
 
@@ -58,6 +63,11 @@ async function loadBundle(): Promise<FirebaseBundle> {
         signInWithPopup: authMod.signInWithPopup,
         signInWithRedirect: authMod.signInWithRedirect,
         getRedirectResult: authMod.getRedirectResult,
+        createUserWithEmailAndPassword: authMod.createUserWithEmailAndPassword,
+        signInWithEmailAndPassword: authMod.signInWithEmailAndPassword,
+        updateProfile: authMod.updateProfile,
+        sendEmailVerification: authMod.sendEmailVerification,
+        sendPasswordResetEmail: authMod.sendPasswordResetEmail,
         signOut: authMod.signOut,
       };
       return cachedBundle;
@@ -138,4 +148,126 @@ export async function firebaseSignOut(): Promise<void> {
   if (!isFirebaseConfigured()) return;
   const bundle = await loadBundle();
   await bundle.signOut(bundle.auth);
+}
+
+export function isFirebaseCredentialFallbackError(err: unknown): boolean {
+  const code = firebaseErrorCode(err);
+  return (
+    code === "auth/user-not-found" ||
+    code === "auth/invalid-credential" ||
+    code === "auth/wrong-password" ||
+    code === "auth/operation-not-allowed"
+  );
+}
+
+function humanizeFirebaseEmailError(err: unknown): Error {
+  const code = firebaseErrorCode(err);
+  switch (code) {
+    case "auth/email-already-in-use":
+      return new Error("An account with this email already exists. Try signing in instead.");
+    case "auth/weak-password":
+      return new Error("Use a stronger password (at least 8 characters, with a letter and a number).");
+    case "auth/invalid-email":
+      return new Error("Enter a valid email address.");
+    case "auth/too-many-requests":
+      return new Error("Too many attempts. Please wait a minute and try again.");
+    case "auth/user-disabled":
+      return new Error("This account has been disabled.");
+    case "auth/unauthorized-domain":
+      return new Error("This domain is not authorized in Firebase Authentication settings.");
+    case "auth/operation-not-allowed":
+      return new Error("Enable Email/Password sign-in in Firebase Console → Authentication → Sign-in method.");
+    case "auth/invalid-credential":
+    case "auth/wrong-password":
+    case "auth/user-not-found":
+      return new Error("Incorrect email or password. Please check your details and try again.");
+    default:
+      return err instanceof Error ? err : new Error("Authentication failed. Please try again.");
+  }
+}
+
+export async function firebaseEmailSignUp(
+  email: string,
+  password: string,
+  fullName: string,
+  continueUrl?: string,
+): Promise<void> {
+  if (!isFirebaseConfigured()) {
+    throw new Error("Firebase authentication is not configured.");
+  }
+  const bundle = await loadBundle();
+  const cleanEmail = email.trim().toLowerCase();
+  try {
+    const cred = await bundle.createUserWithEmailAndPassword(bundle.auth, cleanEmail, password);
+    if (fullName.trim()) {
+      await bundle.updateProfile(cred.user, { displayName: fullName.trim().slice(0, 120) });
+    }
+    await bundle.sendEmailVerification(cred.user, continueUrl ? { url: continueUrl } : undefined);
+  } catch (err) {
+    throw humanizeFirebaseEmailError(err);
+  } finally {
+    await bundle.signOut(bundle.auth).catch(() => undefined);
+  }
+}
+
+export type FirebaseEmailSignInResult =
+  | { verified: true; idToken: string }
+  | { verified: false };
+
+export async function firebaseEmailSignIn(
+  email: string,
+  password: string,
+): Promise<FirebaseEmailSignInResult> {
+  if (!isFirebaseConfigured()) {
+    throw new Error("Firebase authentication is not configured.");
+  }
+  const bundle = await loadBundle();
+  const cleanEmail = email.trim().toLowerCase();
+  const cred = await bundle.signInWithEmailAndPassword(bundle.auth, cleanEmail, password);
+  await cred.user.reload();
+  if (!cred.user.emailVerified) {
+    await bundle.signOut(bundle.auth).catch(() => undefined);
+    return { verified: false };
+  }
+  const idToken = await cred.user.getIdToken(true);
+  return { verified: true, idToken };
+}
+
+export async function firebaseResendVerificationEmail(
+  email: string,
+  password: string,
+  continueUrl?: string,
+): Promise<boolean> {
+  if (!isFirebaseConfigured()) {
+    throw new Error("Firebase authentication is not configured.");
+  }
+  const bundle = await loadBundle();
+  const cleanEmail = email.trim().toLowerCase();
+  try {
+    const cred = await bundle.signInWithEmailAndPassword(bundle.auth, cleanEmail, password);
+    await cred.user.reload();
+    if (cred.user.emailVerified) return true;
+    await bundle.sendEmailVerification(cred.user, continueUrl ? { url: continueUrl } : undefined);
+    return false;
+  } catch (err) {
+    throw humanizeFirebaseEmailError(err);
+  } finally {
+    await bundle.signOut(bundle.auth).catch(() => undefined);
+  }
+}
+
+export async function firebaseSendPasswordReset(email: string, continueUrl?: string): Promise<void> {
+  if (!isFirebaseConfigured()) {
+    throw new Error("Firebase authentication is not configured.");
+  }
+  const bundle = await loadBundle();
+  const cleanEmail = email.trim().toLowerCase();
+  try {
+    await bundle.sendPasswordResetEmail(bundle.auth, cleanEmail, continueUrl ? { url: continueUrl } : undefined);
+  } catch (err) {
+    const code = firebaseErrorCode(err);
+    // Swallow missing-user errors to prevent account enumeration.
+    if (code === "auth/user-not-found") return;
+    throw humanizeFirebaseEmailError(err);
+  }
 }

@@ -636,13 +636,52 @@ def test_oauth_firebase_hardening_passwordless_delete_and_suspended_invite(clien
     claims["sub"] = "uid-2"
     assert new_client().post("/api/v1/auth/firebase", json={"id_token": "x" * 30}).status_code == 409
 
-    # Unverified passwordless account cannot be linked via Firebase.
+    # Unverified passwordless account (status=active) cannot be linked via Firebase.
     claims["sub"] = "uid-1"
     with SessionLocal() as db:
         u = db.get(User, created.json()["user"]["id"])
         u.email_verified = False
         db.commit()
     assert new_client().post("/api/v1/auth/firebase", json={"id_token": "x" * 30}).status_code == 409
+
+    # Never-verified pending_verification signup CAN be reclaimed safely by a verified Firebase
+    # token (wiping the unverified password hash so an attacker cannot pre-hijack the account).
+    pending_email = unique_email("fbpending")
+    pending_reg = new_client()
+    assert register(pending_reg, "fbpending-tmp")["user"] is not None
+    with SessionLocal() as db:
+        from app.core.security import hash_password
+
+        p_user = User(
+            email=pending_email,
+            password_hash=hash_password("AttackerPass123"),
+            full_name="Victim",
+            email_verified=False,
+            status="pending_verification",
+            preferences={},
+        )
+        db.add(p_user)
+        db.commit()
+        p_user_id = p_user.id
+    claims = {
+        "sub": "uid-victim-verified",
+        "email": pending_email,
+        "email_verified": True,
+        "name": "Real Victim",
+    }
+    monkeypatch.setattr(firebase_auth, "verify_firebase_id_token", lambda token: claims)
+    victim = new_client()
+    reclaimed = victim.post("/api/v1/auth/firebase", json={"id_token": "v" * 30})
+    assert reclaimed.status_code == 200, reclaimed.text
+    assert reclaimed.json()["user"]["email_verified"] is True
+    assert reclaimed.json()["user"]["status"] == "active"
+    assert reclaimed.json()["user"]["has_password"] is False
+    # Pre-registered password must never work after verified Firebase reclaim.
+    assert login(new_client(), pending_email, "AttackerPass123").status_code == 401
+    with SessionLocal() as db:
+        r_user = db.get(User, p_user_id)
+        assert r_user is not None and r_user.password_hash is None
+        assert r_user.preferences.get("firebase_uid") == "uid-victim-verified"
 
     # Passwordless DELETE /me requires typing account email.
     assert fb_c.request("DELETE", "/api/v1/me", json={}, headers=headers(fb_c)).status_code == 400

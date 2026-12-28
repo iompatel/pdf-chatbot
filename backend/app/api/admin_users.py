@@ -68,7 +68,7 @@ from app.schemas import (
 )
 from app.serializers import admin_user_out, iso, storage_used_bytes, user_out
 from app.services.audit import audit_out, record_audit
-from app.services.email import send_password_reset_email
+from app.services.email import is_email_configured, send_password_reset_email
 from app.services.export import sanitize_csv_cell
 from app.services.limits import get_plan
 from app.services.runtime_config import get_setting
@@ -813,7 +813,7 @@ def admin_reset_password(
             detail="Deleted accounts can't have their password reset.",
         )
     settings = get_settings()
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     if not smtp_configured and settings.is_production:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

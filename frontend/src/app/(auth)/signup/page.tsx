@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Eye, EyeOff, Loader2 } from "lucide-react";
+import { CheckCircle2, Eye, EyeOff, Loader2, MailCheck } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
 import { AuthShell } from "@/components/auth/AuthShell";
 import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
@@ -11,6 +11,8 @@ import { apiFetch } from "@/lib/api";
 import { firebaseLogin, normalizeUser } from "@/lib/backend";
 import {
   consumeFirebaseRedirectResult,
+  firebaseEmailSignUp,
+  firebaseResendVerificationEmail,
   isFirebaseConfigured,
   preloadFirebaseAuth,
   startFirebaseGoogleSignIn,
@@ -45,8 +47,23 @@ export default function SignupPage() {
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const [pendingEmail, setPendingEmail] = useState<string | null>(null);
+  const [pendingPassword, setPendingPassword] = useState("");
+  const [pendingViaFirebase, setPendingViaFirebase] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const redirectCheckedRef = useRef(false);
   const finishFirebaseAuthRef = useRef<(signedIn: User) => Promise<void>>(async () => {});
+
+  useEffect(() => {
+    return () => setPendingPassword("");
+  }, []);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setTimeout(() => setResendCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldown]);
 
   useEffect(() => {
     const token = new URLSearchParams(window.location.search).get("invite") || "";
@@ -169,7 +186,26 @@ export default function SignupPage() {
         inviteToken ||
         (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") : null) ||
         "";
-      const res = await apiFetch<{ user: User }>("/api/v1/auth/register", {
+      if (isFirebaseConfigured()) {
+        const cleanEmail = email.trim().toLowerCase();
+        const continueUrl =
+          typeof window !== "undefined"
+            ? `${window.location.origin}/login${token ? `?invite=${encodeURIComponent(token)}` : ""}`
+            : undefined;
+        await firebaseEmailSignUp(cleanEmail, password, fullName, continueUrl);
+        setPendingEmail(cleanEmail);
+        setPendingPassword(password);
+        setPendingViaFirebase(true);
+        setResendCooldown(60);
+        toast("Verification link sent via Firebase! Check your email.", "success");
+        return;
+      }
+      const res = await apiFetch<{
+        user?: User;
+        verification_required?: boolean;
+        email?: string;
+        message?: string;
+      }>("/api/v1/auth/register", {
         method: "POST",
         body: JSON.stringify({
           full_name: fullName,
@@ -179,16 +215,19 @@ export default function SignupPage() {
           ...(token ? { invite_token: token } : {}),
         }),
       });
-      const signedIn = normalizeUser(res.user as unknown as Record<string, unknown>);
+      if (res.verification_required) {
+        setPendingEmail(res.email || email.trim().toLowerCase());
+        setPendingPassword("");
+        setPendingViaFirebase(false);
+        setResendCooldown(60);
+        toast("Verification link sent! Check your email.", "success");
+        return;
+      }
+      const signedIn = normalizeUser((res.user || {}) as unknown as Record<string, unknown>);
       setUser(signedIn);
       await refreshUser();
-      if (signedIn.email_verified === false) {
-        toast("Account created! Check your email to verify your address.", "info");
-        router.replace("/settings");
-      } else {
-        toast("Account created!", "success");
-        router.replace(token ? "/workspaces" : "/dashboard");
-      }
+      toast("Account created!", "success");
+      router.replace(token ? "/workspaces" : "/dashboard");
     } catch (err) {
       setError((err as Error).message || "Registration failed.");
     } finally {
@@ -196,9 +235,95 @@ export default function SignupPage() {
     }
   };
 
+  const handleResend = async () => {
+    if (!pendingEmail || resending || resendCooldown > 0) return;
+    setResending(true);
+    setError(null);
+    try {
+      if (pendingViaFirebase && pendingPassword) {
+        const continueUrl =
+          typeof window !== "undefined"
+            ? `${window.location.origin}/login${inviteToken ? `?invite=${encodeURIComponent(inviteToken)}` : ""}`
+            : undefined;
+        const alreadyVerified = await firebaseResendVerificationEmail(
+          pendingEmail,
+          pendingPassword,
+          continueUrl,
+        );
+        setResendCooldown(60);
+        if (alreadyVerified) {
+          setPendingPassword("");
+          toast("Your email is already verified! You can sign in now.", "success");
+        } else {
+          toast("New verification link sent via Firebase! Check your inbox.", "success");
+        }
+        return;
+      }
+      const res = await apiFetch<{ message: string }>("/api/v1/auth/verify-email/resend", {
+        method: "POST",
+        body: JSON.stringify({ email: pendingEmail }),
+      });
+      setResendCooldown(60);
+      toast(res.message || "Verification email sent.", "success");
+    } catch (err) {
+      setError((err as Error).message || "Could not resend verification email.");
+    } finally {
+      setResending(false);
+    }
+  };
+
   return (
-    <AuthShell subtitle="Create your account">
-      {mfaChallengeToken ? (
+    <AuthShell subtitle={pendingEmail ? "Verify your email" : "Create your account"}>
+      {pendingEmail ? (
+        <div className="space-y-4 rounded-[20px] border border-[var(--separator)] bg-[var(--bg-surface)]/80 p-6 text-center backdrop-blur-xl">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
+            <MailCheck className="h-6 w-6" />
+          </div>
+          <p className="text-[14px] leading-relaxed text-[var(--text-secondary)]">
+            {pendingViaFirebase ? (
+              <>
+                We sent a verification link to{" "}
+                <strong className="text-[var(--text-primary)]">{pendingEmail}</strong>. Open the
+                link to verify your email address, then sign in below.
+              </>
+            ) : (
+              <>
+                We sent a single-use verification link to{" "}
+                <strong className="text-[var(--text-primary)]">{pendingEmail}</strong>. Open the
+                link to verify your email and sign straight into PDF Chatbot.
+              </>
+            )}
+          </p>
+          <p className="text-[12px] text-[var(--text-tertiary)]">
+            {pendingViaFirebase
+              ? "Check Spam/Promotions if you don't see it right away."
+              : "The link expires in 24 hours. Check Spam/Promotions if you don't see it right away."}
+          </p>
+          {error && (
+            <div className="rounded-2xl bg-[var(--danger-soft)] px-4 py-3 text-[12.5px] font-medium text-[var(--danger)]">
+              {error}
+            </div>
+          )}
+          <div className="flex flex-col gap-2.5 pt-1">
+            <button
+              type="button"
+              disabled={resending || resendCooldown > 0}
+              onClick={handleResend}
+              className="ios-btn-primary flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-[14px] disabled:opacity-60"
+            >
+              {resending ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+              {resendCooldown > 0 ? `Resend available in ${resendCooldown}s` : "Resend verification link"}
+            </button>
+            <Link
+              href={inviteToken ? `/login?invite=${encodeURIComponent(inviteToken)}` : "/login"}
+              onClick={() => setPendingPassword("")}
+              className="text-[13px] font-medium text-[var(--accent)] hover:underline"
+            >
+              {pendingViaFirebase ? "Continue to Sign In" : "Back to Sign In"}
+            </Link>
+          </div>
+        </div>
+      ) : mfaChallengeToken ? (
         <MfaChallengeForm
           mfaToken={mfaChallengeToken}
           onSuccess={finishFirebaseAuth}

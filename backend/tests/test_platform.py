@@ -698,37 +698,72 @@ def test_signup_gate_maintenance_mode_and_email_verification(client, monkeypatch
     finally:
         _set_runtime("signup_open", True)
 
-    # Email verification flow with SMTP configured (network send stubbed out).
+    # Email verification flow with SMTP configured (network send stubbed out & token captured).
+    sent_verify_urls: list[str] = []
     _set_runtime("smtp_host", "smtp.example.test")
-    monkeypatch.setattr(auth_module, "send_verification_email", lambda to, url: True)
+    monkeypatch.setattr(
+        auth_module,
+        "send_verification_email",
+        lambda to, url: sent_verify_urls.append(url) or True,
+    )
     monkeypatch.setattr(auth_module, "send_password_reset_email", lambda to, url: True)
     try:
+        from urllib.parse import parse_qs, urlparse
+
         user = new_client()
-        data = register(user, "verify")
+        verify_email = unique_email("verify")
+        reg = user.post(
+            "/api/v1/auth/register",
+            json={"full_name": "Verify User", "email": verify_email, "password": "TestPass123"},
+        )
+        assert reg.status_code == 201, reg.text
+        reg_body = reg.json()
+        assert reg_body["verification_required"] is True
+        assert "verify_token" not in reg_body
+        # Must NOT issue session cookies before the email link is verified.
+        assert not user.cookies.get("pdfchat_access")
+        assert not user.cookies.get("pdfchat_refresh")
+        assert user.get("/api/v1/me").status_code == 401
+        assert len(sent_verify_urls) == 1
+        first_token = parse_qs(urlparse(sent_verify_urls[0]).query)["token"][0]
+
+        # Password login before verification must be blocked with 403.
+        blocked_login = login(new_client(), verify_email, "TestPass123")
+        assert blocked_login.status_code == 403
+        assert blocked_login.headers.get("X-Email-Verification-Required") == "1"
+        assert not blocked_login.cookies.get("pdfchat_access")
+
+        # Anti-enumeration resend endpoint returns the same generic 200 for unknown vs unverified.
+        resend_real = new_client().post("/api/v1/auth/verify-email/resend", json={"email": verify_email})
+        resend_ghost = new_client().post("/api/v1/auth/verify-email/resend", json={"email": unique_email("ghost-v")})
+        assert resend_real.status_code == 200 and resend_ghost.status_code == 200
+        assert resend_real.json()["message"] == resend_ghost.json()["message"]
+        assert len(sent_verify_urls) == 2
+        latest_token = parse_qs(urlparse(sent_verify_urls[-1]).query)["token"][0]
+        assert latest_token != first_token
+
+        # Old token was invalidated by resend; bogus tokens fail with 400.
+        assert new_client().post("/api/v1/auth/verify-email", json={"token": first_token}).status_code == 400
+        assert new_client().post("/api/v1/auth/verify-email", json={"token": "x" * 32}).status_code == 400
+
+        # Valid verification link activates the account and signs the user in cleanly.
+        verified = user.post("/api/v1/auth/verify-email", json={"token": latest_token})
+        assert verified.status_code == 200, verified.text
+        v_body = verified.json()
+        assert v_body["email_verified"] is True
+        assert v_body["auto_signed_in"] is True
+        assert user.cookies.get("pdfchat_access")
         me = user.get("/api/v1/me", headers=headers(user)).json()["user"]
-        assert me["email_verified"] is False
-        req = user.post("/api/v1/auth/verify-email/request", headers=headers(user))
-        assert req.status_code == 200, req.text
-        # With SMTP configured, tokens are not leaked in production-style responses.
-        assert "verify_token" not in req.json()
-        token = req.json().get("verify_token")
-        if token is None:
-            with SessionLocal() as db:
-                from app.models import EmailVerificationToken, User as UserModel
+        assert me["email_verified"] is True
+        assert me["status"] == "active"
 
-                u = db.scalar(select(UserModel).where(UserModel.email == data["email"]))
-                assert u is not None
-                row = db.scalar(
-                    select(EmailVerificationToken)
-                    .where(EmailVerificationToken.user_id == u.id)
-                    .order_by(EmailVerificationToken.created_at.desc())
-                )
-                assert row is not None
-                # Token is only stored hashed; test verification with invalid token fails instead.
-        bad = new_client().post("/api/v1/auth/verify-email", json={"token": "x" * 32})
-        assert bad.status_code == 400
+        # One-time token replay must fail.
+        assert new_client().post("/api/v1/auth/verify-email", json={"token": latest_token}).status_code == 400
 
-        forgot = new_client().post("/api/v1/auth/forgot-password", json={"email": data["email"]})
+        # Normal password login works now.
+        assert login(new_client(), verify_email, "TestPass123").status_code == 200
+
+        forgot = new_client().post("/api/v1/auth/forgot-password", json={"email": verify_email})
         assert forgot.status_code == 200
         assert "reset_token" not in forgot.json()
     finally:
@@ -745,6 +780,222 @@ def test_signup_gate_maintenance_mode_and_email_verification(client, monkeypatch
     finally:
         _set_runtime("maintenance_mode", False)
     assert user.get("/api/v1/me", headers=headers(user)).status_code == 200
+
+
+def test_auth_email_escaping_and_login_timing_guard(client, monkeypatch):
+    from app.api import auth as auth_module
+    from app.services import email as email_service
+
+    # Non-http(s) links must be rejected before SMTP send.
+    sent: list[dict] = []
+    monkeypatch.setattr(
+        email_service,
+        "send_email",
+        lambda to, subject, body, *, html=None: sent.append({"to": to, "html": html}) or True,
+    )
+    assert email_service.send_verification_email("u@example.test", "javascript:alert(1)") is False
+    assert email_service.send_password_reset_email("u@example.test", "data:text/html,<script>") is False
+    assert sent == []
+
+    # HTML email templates escape dynamic attributes and text.
+    assert email_service.send_verification_email(
+        "u@example.test", 'https://pdfchatbot.dpdns.org/verify-email?token=abc&x="><script>'
+    ) is True
+    assert len(sent) == 1
+    assert "<script>" not in sent[0]["html"]
+    assert "&quot;&gt;&lt;script&gt;" in sent[0]["html"]
+
+    # Login must still invoke verify_password for unknown emails (constant-time defense).
+    calls: list[str | None] = []
+    real_verify = auth_module.verify_password
+
+    def spy_verify(password: str, password_hash: str | None) -> bool:
+        calls.append(password_hash)
+        return real_verify(password, password_hash)
+
+    monkeypatch.setattr(auth_module, "verify_password", spy_verify)
+    resp = login(new_client(), unique_email("no-such-user"), "WrongPass123!")
+    assert resp.status_code == 401
+    assert resp.headers.get("Cache-Control") == "no-store"
+    assert calls == [None]
+
+
+def test_password_change_link_and_security_alert(client, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from app.api import auth as auth_module
+    from app.api import me as me_module
+    from app.services import email as email_service
+
+    # Security alert email template escapes HTML and rejects invalid link schemes.
+    alert_sent: list[dict] = []
+    monkeypatch.setattr(
+        email_service,
+        "send_email",
+        lambda to, subject, body, *, html=None: alert_sent.append({"to": to, "subject": subject, "html": html}) or True,
+    )
+    assert email_service.send_password_changed_email("u@example.test", "javascript:alert(1)") is False
+    assert alert_sent == []
+    assert email_service.send_password_changed_email(
+        "u@example.test", 'https://pdfchatbot.dpdns.org/forgot-password?x="><script>'
+    ) is True
+    assert "<script>" not in alert_sent[0]["html"]
+    assert "&quot;&gt;&lt;script&gt;" in alert_sent[0]["html"]
+
+    reset_urls: list[str] = []
+    changed_alerts: list[str] = []
+    _set_runtime("smtp_host", "smtp.example.test")
+    monkeypatch.setattr(
+        me_module,
+        "send_password_reset_email",
+        lambda to, url: reset_urls.append(url) or True,
+    )
+    monkeypatch.setattr(
+        me_module,
+        "send_password_changed_email",
+        lambda to, url=None: changed_alerts.append(to) or True,
+    )
+    monkeypatch.setattr(
+        auth_module,
+        "send_password_changed_email",
+        lambda to, url=None: changed_alerts.append(to) or True,
+    )
+    monkeypatch.setattr(auth_module, "send_verification_email", lambda to, url: True)
+    try:
+        user = new_client()
+        data = register(user, "pwlink")
+        # Mark email verified directly so the signed-in user can request a change-password link.
+        with SessionLocal() as db:
+            from app.models import User as UserModel
+
+            u = db.scalar(select(UserModel).where(UserModel.email == data["email"]))
+            assert u is not None
+            u.email_verified = True
+            u.status = "active"
+            db.commit()
+        user = new_client()
+        assert login(user, data["email"], "TestPass123").status_code == 200
+
+        r1 = user.post("/api/v1/me/change-password/request-link", headers=headers(user))
+        assert r1.status_code == 200, r1.text
+        assert r1.headers.get("Cache-Control") == "no-store"
+        assert "reset_token" not in r1.json()
+        t1 = parse_qs(urlparse(reset_urls[-1]).query)["token"][0]
+
+        # Requesting a second link invalidates the first one.
+        r2 = user.post("/api/v1/me/change-password/request-link", headers=headers(user))
+        assert r2.status_code == 200
+        t2 = parse_qs(urlparse(reset_urls[-1]).query)["token"][0]
+        assert t2 != t1
+
+        # Create an API key to ensure reset-password revokes API keys too.
+        key_resp = user.post("/api/v1/developer/api-keys", json={"name": "k1"}, headers=headers(user))
+        assert key_resp.status_code == 201, key_resp.text
+        created_key_id = key_resp.json()["api_key"]["id"]
+
+        assert (
+            new_client().post(
+                "/api/v1/auth/reset-password", json={"token": t1, "password": "NewLinkPassword9!"}
+            ).status_code
+            == 400
+        )
+        ok = user.post(
+            "/api/v1/auth/reset-password", json={"token": t2, "password": "NewLinkPassword9!"}
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.headers.get("Cache-Control") == "no-store"
+        assert not user.cookies.get("pdfchat_access")
+        assert changed_alerts == [data["email"]]
+        with SessionLocal() as db:
+            from app.models import ApiKey
+
+            api_key_row = db.get(ApiKey, created_key_id)
+            assert api_key_row is not None and api_key_row.revoked_at is not None
+
+        # Replay fails; old password fails; new password works.
+        assert (
+            new_client().post(
+                "/api/v1/auth/reset-password", json={"token": t2, "password": "AnotherPassword9!"}
+            ).status_code
+            == 400
+        )
+        assert login(new_client(), data["email"], "TestPass123").status_code == 401
+        fresh = new_client()
+        assert login(fresh, data["email"], "NewLinkPassword9!").status_code == 200
+
+        # Direct change-password in Settings also sends security alert.
+        ch = fresh.post(
+            "/api/v1/me/change-password",
+            json={"current_password": "NewLinkPassword9!", "new_password": "FinalPassword9!"},
+            headers=headers(fresh),
+        )
+        assert ch.status_code == 200, ch.text
+        assert ch.headers.get("Cache-Control") == "no-store"
+        assert len(changed_alerts) == 2
+    finally:
+        _set_runtime("smtp_host", "")
+
+
+def test_https_email_providers_brevo_and_resend(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import email as email_service
+
+    captured: list[dict] = []
+
+    def fake_post(url: str, *, headers=None, json=None, timeout=None):
+        captured.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return SimpleNamespace(status_code=201, text='{"id":"ok"}')
+
+    monkeypatch.setattr(email_service.httpx, "post", fake_post)
+
+    # Brevo HTTPS API works without SMTP_HOST.
+    brevo_settings = SimpleNamespace(
+        brevo_api_key="xkeysib-test-key",
+        resend_api_key="",
+        smtp_host="",
+        smtp_from="PDF Chatbot <sender@example.com>",
+        smtp_port=587,
+        smtp_user="",
+        smtp_password="",
+        smtp_tls=True,
+    )
+    monkeypatch.setattr(email_service, "get_settings", lambda: brevo_settings)
+    assert email_service.is_email_configured() is True
+    assert email_service.send_email("user@example.com", "Verify", "plain text", html="<p>hi</p>") is True
+    assert captured[-1]["url"] == "https://api.brevo.com/v3/smtp/email"
+    assert captured[-1]["headers"]["api-key"] == "xkeysib-test-key"
+    assert captured[-1]["json"]["sender"] == {"email": "sender@example.com", "name": "PDF Chatbot"}
+    assert captured[-1]["json"]["to"] == [{"email": "user@example.com"}]
+    assert captured[-1]["json"]["htmlContent"] == "<p>hi</p>"
+
+    # Resend HTTPS API works without SMTP_HOST.
+    resend_settings = SimpleNamespace(
+        brevo_api_key="",
+        resend_api_key="re_test_key",
+        smtp_host="",
+        smtp_from="noreply@pdfchatbot.dpdns.org",
+        smtp_port=587,
+        smtp_user="",
+        smtp_password="",
+        smtp_tls=True,
+    )
+    monkeypatch.setattr(email_service, "get_settings", lambda: resend_settings)
+    assert email_service.is_email_configured() is True
+    assert email_service.send_email("user@example.com", "Reset", "reset link", html="<p>reset</p>") is True
+    assert captured[-1]["url"] == "https://api.resend.com/emails"
+    assert captured[-1]["headers"]["Authorization"] == "Bearer re_test_key"
+    assert captured[-1]["json"]["from"] == "PDF Chatbot <noreply@pdfchatbot.dpdns.org>"
+    assert captured[-1]["json"]["to"] == ["user@example.com"]
+    assert captured[-1]["json"]["html"] == "<p>reset</p>"
+
+    # Non-2xx response returns False safely.
+    monkeypatch.setattr(
+        email_service.httpx,
+        "post",
+        lambda url, **kw: SimpleNamespace(status_code=401, text="unauthorized"),
+    )
+    assert email_service.send_email("user@example.com", "Reset", "reset link") is False
 
 
 def test_chat_grounding_bbox_and_daily_limit(client):

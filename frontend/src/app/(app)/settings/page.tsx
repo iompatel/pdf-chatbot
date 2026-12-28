@@ -7,6 +7,7 @@ import { useAuth, useTheme, useToast } from "@/components/providers";
 import { ModalSheet, PromptDialog, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
 import UndoButton from "@/components/kokonutui/undo-button";
 import { apiFetch } from "@/lib/api";
+import { firebaseSendPasswordReset, isFirebaseConfigured } from "@/lib/firebase";
 
 const AvatarPicker = dynamic(() => import("@/components/kokonutui/avatar-picker"), {
   ssr: false,
@@ -38,6 +39,7 @@ import {
   mfaEnable,
   mfaStatus,
   requestEmailVerification,
+  requestPasswordChangeLink,
   revokeSession as revokeSessionApi,
   revokeShare,
   updatePreferences,
@@ -81,6 +83,10 @@ export default function SettingsPage() {
   const [confirmPw, setConfirmPw] = useState("");
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwBusy, setPwBusy] = useState(false);
+  const [pwLinkBusy, setPwLinkBusy] = useState(false);
+  const [pwLinkCooldown, setPwLinkCooldown] = useState(0);
+  const [pwLinkNote, setPwLinkNote] = useState<string | null>(null);
+  const [pwLinkUrl, setPwLinkUrl] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState(userFullName);
   const [nameBusy, setNameBusy] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
@@ -347,6 +353,42 @@ export default function SettingsPage() {
     } finally {
       pwBusyRef.current = false;
       setPwBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (pwLinkCooldown <= 0) return;
+    const t = window.setTimeout(() => setPwLinkCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [pwLinkCooldown]);
+
+  const handleSendPasswordLink = async () => {
+    if (pwLinkBusy || pwLinkCooldown > 0) return;
+    setPwLinkBusy(true);
+    setPwError(null);
+    setPwLinkNote(null);
+    setPwLinkUrl(null);
+    try {
+      if (isFirebaseConfigured() && user?.email) {
+        const continueUrl =
+          typeof window !== "undefined" ? `${window.location.origin}/login` : undefined;
+        await firebaseSendPasswordReset(user.email, continueUrl);
+        setPwLinkCooldown(60);
+        setPwLinkNote(
+          `We sent a password change link to ${user.email} via Firebase. Check your inbox (and Spam/Promotions).`,
+        );
+        toast("Password change link sent! Check your email.", "success");
+        return;
+      }
+      const res = await requestPasswordChangeLink();
+      setPwLinkCooldown(60);
+      setPwLinkNote(res.message);
+      if (res.reset_url) setPwLinkUrl(res.reset_url);
+      toast("Password change link ready! Check your email.", "success");
+    } catch (err) {
+      setPwError((err as Error).message || "Could not send password change link.");
+    } finally {
+      setPwLinkBusy(false);
     }
   };
 
@@ -851,6 +893,34 @@ export default function SettingsPage() {
               <button type="submit" disabled={pwBusy} className="ios-btn-primary w-full rounded-full py-2.5 text-[13.5px] disabled:opacity-50">
                 {pwBusy ? "Updating…" : "Update Password"}
               </button>
+              <div className="space-y-2 border-t border-[var(--separator)] pt-3">
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  Forgot your current password or prefer email confirmation?
+                </p>
+                <button
+                  type="button"
+                  disabled={pwLinkBusy || pwLinkCooldown > 0}
+                  onClick={handleSendPasswordLink}
+                  className="ios-btn-secondary w-full rounded-full py-2 text-[13px] font-medium disabled:opacity-50"
+                >
+                  {pwLinkBusy
+                    ? "Sending link…"
+                    : pwLinkCooldown > 0
+                      ? `Resend link in ${pwLinkCooldown}s`
+                      : "Email me a password change link"}
+                </button>
+                {pwLinkNote && (
+                  <p className="text-[12px] text-[var(--success)]">{pwLinkNote}</p>
+                )}
+                {pwLinkUrl && (
+                  <a
+                    href={pwLinkUrl}
+                    className="block truncate text-[12px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Open password change link (local dev)
+                  </a>
+                )}
+              </div>
             </form>
           </section>
 

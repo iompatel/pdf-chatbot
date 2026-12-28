@@ -212,6 +212,7 @@ def _password_reset_gate(request: Request, user: User) -> None:
         (method, path)
         in {
             ("POST", f"{prefix}/me/change-password"),
+            ("POST", f"{prefix}/me/change-password/request-link"),
             ("POST", f"{prefix}/auth/logout"),
             ("POST", f"{prefix}/auth/refresh"),
             ("POST", f"{prefix}/admin/impersonation/stop"),
@@ -233,10 +234,10 @@ def _password_reset_gate(request: Request, user: User) -> None:
 def _email_verification_gate(request: Request, db: Session, user: User) -> None:
     if user.email_verified:
         return
-    from app.services.runtime_config import get_setting
+    from app.services.email import is_email_configured
 
     settings = get_settings()
-    if not bool(get_setting(db, "smtp_host", settings.smtp_host)):
+    if not is_email_configured(db):
         return
     prefix = _normalized_path(settings.api_prefix)
     path = _normalized_path(request.url.path)
@@ -251,6 +252,7 @@ def _email_verification_gate(request: Request, db: Session, user: User) -> None:
             ("GET", f"{prefix}/config/public"),
             ("POST", f"{prefix}/auth/verify-email/request"),
             ("POST", f"{prefix}/me/change-password"),
+            ("POST", f"{prefix}/me/change-password/request-link"),
             ("POST", f"{prefix}/auth/logout"),
             ("POST", f"{prefix}/auth/refresh"),
             ("POST", f"{prefix}/admin/impersonation/stop"),
