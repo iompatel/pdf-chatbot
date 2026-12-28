@@ -27,6 +27,7 @@ import {
 } from "lucide-react";
 import { useAuth, useTheme, useToast } from "@/components/providers";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { SidebarCreditsFooter } from "@/components/ui/SiteCredits";
 import CommandButton from "@/components/kokonutui/command-button";
 import { createConversation, listActivities, listCollections, listConversations, listDocuments } from "@/lib/backend";
 import type { ActivityItem, Collection, ConversationSummary, PdfDocument } from "@/lib/types";
@@ -499,6 +500,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </span>
             )}
           </button>
+          <SidebarCreditsFooter />
         </div>
       </aside>
 

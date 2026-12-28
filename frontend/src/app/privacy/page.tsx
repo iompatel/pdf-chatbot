@@ -1,5 +1,6 @@
 import React from "react";
 import Link from "next/link";
+import { CompactCreditsFooter } from "@/components/ui/SiteCredits";
 
 export const metadata = {
   title: "Privacy — PDF Chatbot",
@@ -48,6 +49,9 @@ export default function PrivacyPage() {
       <p className="mt-10 text-[12px] text-[var(--text-tertiary)]">
         This is a template description; have the deployment operator review it before public launch.
       </p>
+      <div className="mt-8 border-t border-[var(--separator)] pt-6">
+        <CompactCreditsFooter />
+      </div>
     </div>
   );
 }
