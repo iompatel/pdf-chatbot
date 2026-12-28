@@ -56,6 +56,10 @@ export default function SignupPage() {
   const finishFirebaseAuthRef = useRef<(signedIn: User) => Promise<void>>(async () => {});
 
   useEffect(() => {
+    return () => setPendingPassword("");
+  }, []);
+
+  useEffect(() => {
     if (resendCooldown <= 0) return;
     const t = window.setTimeout(() => setResendCooldown((v) => Math.max(0, v - 1)), 1000);
     return () => window.clearTimeout(t);
@@ -248,6 +252,7 @@ export default function SignupPage() {
         );
         setResendCooldown(60);
         if (alreadyVerified) {
+          setPendingPassword("");
           toast("Your email is already verified! You can sign in now.", "success");
         } else {
           toast("New verification link sent via Firebase! Check your inbox.", "success");
@@ -275,12 +280,24 @@ export default function SignupPage() {
             <MailCheck className="h-6 w-6" />
           </div>
           <p className="text-[14px] leading-relaxed text-[var(--text-secondary)]">
-            We sent a single-use verification link to{" "}
-            <strong className="text-[var(--text-primary)]">{pendingEmail}</strong>. Open the link
-            to verify your email and sign straight into PDF Chatbot.
+            {pendingViaFirebase ? (
+              <>
+                We sent a verification link to{" "}
+                <strong className="text-[var(--text-primary)]">{pendingEmail}</strong>. Open the
+                link to verify your email address, then sign in below.
+              </>
+            ) : (
+              <>
+                We sent a single-use verification link to{" "}
+                <strong className="text-[var(--text-primary)]">{pendingEmail}</strong>. Open the
+                link to verify your email and sign straight into PDF Chatbot.
+              </>
+            )}
           </p>
           <p className="text-[12px] text-[var(--text-tertiary)]">
-            The link expires in 24 hours. Check Spam/Promotions if you don&apos;t see it right away.
+            {pendingViaFirebase
+              ? "Check Spam/Promotions if you don't see it right away."
+              : "The link expires in 24 hours. Check Spam/Promotions if you don't see it right away."}
           </p>
           {error && (
             <div className="rounded-2xl bg-[var(--danger-soft)] px-4 py-3 text-[12.5px] font-medium text-[var(--danger)]">
@@ -299,9 +316,10 @@ export default function SignupPage() {
             </button>
             <Link
               href={inviteToken ? `/login?invite=${encodeURIComponent(inviteToken)}` : "/login"}
+              onClick={() => setPendingPassword("")}
               className="text-[13px] font-medium text-[var(--accent)] hover:underline"
             >
-              Back to Sign In
+              {pendingViaFirebase ? "Continue to Sign In" : "Back to Sign In"}
             </Link>
           </div>
         </div>

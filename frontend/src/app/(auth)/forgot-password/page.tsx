@@ -15,9 +15,14 @@ export default function ForgotPasswordPage() {
   const [step, setStep] = useState<"request" | "sent" | "reset" | "done">("request");
   const [loading, setLoading] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
+  const [viaFirebase, setViaFirebase] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
+
+  useEffect(() => {
+    setViaFirebase(isFirebaseConfigured());
+  }, []);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -105,7 +110,9 @@ export default function ForgotPasswordPage() {
         {step === "request" && (
           <form onSubmit={handleRequest} className="mt-6 space-y-4">
             <p className="text-center text-[13.5px] text-[var(--text-secondary)]">
-              Enter your email to receive a single-use password change link (expires in 30 minutes).
+              {viaFirebase
+                ? "Enter your email to receive a password reset link from Firebase."
+                : "Enter your email to receive a single-use password change link (expires in 30 minutes)."}
             </p>
             <input
               type="email"
@@ -131,7 +138,9 @@ export default function ForgotPasswordPage() {
               {message || "If an account exists for that email, we've sent a password reset link."}
             </p>
             <p className="text-[12px] text-[var(--text-tertiary)]">
-              The single-use link expires in 30 minutes. Check Spam/Promotions if you don&apos;t see it right away.
+              {viaFirebase
+                ? "Check Spam/Promotions if you don't see it right away."
+                : "The single-use link expires in 30 minutes. Check Spam/Promotions if you don't see it right away."}
             </p>
             {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
             <button
