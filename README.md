@@ -19,7 +19,7 @@
     <img src="https://img.shields.io/badge/PostgreSQL_18-pgvector-4169e1?style=flat-square&logo=postgresql&logoColor=white" alt="Neon PostgreSQL + pgvector" />
     <img src="https://img.shields.io/badge/Cloudflare_Workers-vinext-f38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" />
     <img src="https://img.shields.io/badge/Storage-Backblaze_B2-e21e29?style=flat-square" alt="Backblaze B2" />
-    <img src="https://img.shields.io/badge/Tests-242%2F242_Passing-10b981?style=flat-square&logo=pytest&logoColor=white" alt="Pytest Suite" />
+    <img src="https://img.shields.io/badge/Tests-245%2F245_Passing-10b981?style=flat-square&logo=pytest&logoColor=white" alt="Pytest Suite" />
   </p>
 
   <p>
@@ -39,7 +39,9 @@
 
 **PDF Chatbot** is a production-grade, **grounded Retrieval-Augmented Generation (RAG)** workspace for PDFs and office documents. Upload documents, ask questions, and receive streamed answers with **inline page citations** and refusal guardrails when evidence is missing — plus automated Q&A extraction, exam-style quizzes, SM-2 spaced-repetition flashcards, multi-document comparison matrices, and a **physically isolated 2FA Admin Console**.
 
-It works **offline / local-first** with zero API keys (local hash embeddings + BM25 + extractive answers), and scales seamlessly to **Neon PostgreSQL 18 + pgvector**, **Backblaze B2**, **NVIDIA NIM / OpenAI-compatible LLMs**, **Firebase Google Sign-In**, and **Cloudflare Workers**.
+It works **offline / local-first** with zero API keys (local hash embeddings + BM25 + extractive answers), and scales seamlessly to **Neon PostgreSQL 18 + pgvector**, **Backblaze B2**, **NVIDIA NIM / OpenAI-compatible LLMs**, **Firebase Auth (Email/Password + Google Sign-In)**, and **Cloudflare Workers**.
+
+**Production URLs:** [Web App](https://pdfchatbot.dpdns.org) · [Isolated Admin Console](https://admin.pdfchatbot.dpdns.org) · [API Proxy Health](https://api.pdfchatbot.dpdns.org/health)
 
 <img src="docs/assets/divider.svg" alt="" width="100%" />
 
@@ -131,9 +133,9 @@ It works **offline / local-first** with zero API keys (local hash embeddings + B
 | **Backend API** | FastAPI, SQLAlchemy 2, Alembic, PyMuPDF, Argon2, PyJWT, `httpx`, OpenAI SDK, Prometheus |
 | **Database** | **Neon PostgreSQL 18.7** (`pgcrypto`, `pgvector`, GIN + cosine indexes) · SQLite for local dev |
 | **Object Storage** | **Backblaze B2** (S3-compatible private bucket, short timeouts, `60s` health cache) · local disk for dev |
-| **Edge & Hosting** | **Cloudflare Workers** (`vinext` + `cf` CLI) · **Render** Docker Web Service · Cron keep-alive Worker |
-| **Auth & Email** | Firebase Google Sign-In (`preloadFirebaseAuth` + redirect fallback), TOTP 2FA, Gmail SMTP |
-| **CI/CD & Ops** | GitHub Actions (236 pytest + SQLite/PG migrations + Docker + audits + Worker deploys + Health Monitor) |
+| **Edge & Hosting** | **Cloudflare Workers** (`vinext` + `cf` CLI, custom domains on `pdfchatbot.dpdns.org`) · **API Proxy Worker** (`api.pdfchatbot.dpdns.org`, SSE-safe) · **Render** Docker Web Service · Cron keep-alive Worker |
+| **Auth & Email** | **Firebase Auth** (Email/Password verification & password-reset links + Google Sign-In over HTTPS), TOTP 2FA, optional **Brevo / Resend HTTPS APIs** & SMTP fallback |
+| **CI/CD & Ops** | GitHub Actions Node 24 (`9/9` jobs: **245** pytest + SQLite/PG migrations + Docker + audits + `api-proxy-worker` tests + Worker deploys + Health Monitor) |
 
 <img src="docs/assets/divider.svg" alt="" width="100%" />
 
@@ -147,14 +149,17 @@ It works **offline / local-first** with zero API keys (local hash embeddings + B
 │   │   ├── core/              # Config, DB, security, middleware (CSRF, SafeGZip, Backpressure), storage
 │   │   └── services/          # Ingestion, retrieval cache, LLM failover, EventBus SSE, RAG, exports
 │   ├── alembic/               # Schema migrations (through 0008_fk_indexes)
-│   ├── tests/                 # 242-test pytest suite (SQLite + PG/pgvector smoke tests in CI)
+│   ├── tests/                 # 245-test pytest suite (SQLite + PG/pgvector smoke tests in CI)
 │   └── Dockerfile             # Production container for Render / Cloudflare Containers
 ├── frontend/                  # Public Next.js 16 + vinext Worker (pdf-chatbot-web)
-│   ├── cloudflare.config.ts   # Typed cf config with observability & logs/traces
+│   ├── cloudflare.config.ts   # Typed cf config with custom domain & observability
 │   └── src/                   # App Router pages, RealtimeProvider, ScrollRestoration, Kokonut UI
 ├── admin-frontend/            # Isolated Staff Console Worker (pdf-chatbot-admin)
 │   ├── cloudflare.config.ts   # Separate origin, strict CSP & noindex headers
 │   └── src/                   # Login (2FA TOTP), Users, Moderation, Jobs, AI/RAG, System Health
+├── api-proxy-worker/          # Fixed-origin SSE-safe API proxy Worker (api.pdfchatbot.dpdns.org)
+│   ├── src/index.ts           # Streaming reverse proxy with origin & header safeguards
+│   └── test/proxy.test.mjs    # Proxy security unit tests
 ├── keepalive-worker/          # Cloudflare Cron Worker (*/5 * * * * -> /livez)
 ├── deploy/
 │   ├── load-balancer/         # Multi-replica Nginx & Caddy templates (for scaled deployments)
@@ -225,8 +230,9 @@ Settings load from environment variables or `.env` files at the repository root 
 | `LLM_FALLBACK_MODELS` | empty | Comma-separated backup models for `60s` circuit-breaker failover |
 | `LLM_CACHE_TTL_S` / `RETRIEVAL_CACHE_TTL_S` | `120` / `45` | Deterministic LLM (`temperature=0`) & hybrid retrieval LRU TTLs |
 | `MAX_CONCURRENT_REQUESTS` | `200` | `BackpressureMiddleware` limit returning `503` + `Retry-After: 2` |
-| `FIREBASE_PROJECT_ID` | empty | Enables Firebase Google Sign-In verification on the backend |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | empty | Verification, password reset & monitor digest email delivery |
+| `FIREBASE_PROJECT_ID` | empty | Enables Firebase Email/Password (verification & reset links) + Google Sign-In |
+| `BREVO_API_KEY` / `RESEND_API_KEY` | empty | Optional HTTPS transactional email APIs (port `443`, works on Render Free) |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` | empty | Optional SMTP fallback for local dev / self-hosted servers & monitor digests |
 | `REDIS_URL` / `INGESTION_MODE` | empty / `thread` | Optional shared rate limiting, embedding cache & `redis` queue |
 
 <img src="docs/assets/divider.svg" alt="" width="100%" />
@@ -234,15 +240,16 @@ Settings load from environment variables or `.env` files at the repository root 
 ## 🔒 Security & Reliability
 
 - **Isolated Admin Boundary:** Dedicated `pdf-chatbot-admin` Worker, separate `ADMIN_SECRET_KEY`, `SameSite=Strict` cookies, mandatory TOTP 2FA, `X-Robots-Tag: noindex, nofollow, noarchive`, cross-origin requests blocked (`403`), and `/admin` returns `404` publicly.
-- **Hardened Middleware & Headers:** Pure-ASGI CSRF double-submit verification, strict CSP (`frame-ancestors 'none'`, `object-src 'none'`), HSTS, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, and `SafeGZipMiddleware` (never compresses SSE streams or `Set-Cookie` responses).
-- **Cleaned Attack Surface:** Demo login/seeding and Apple Sign-In placeholder permanently removed; OpenAPI docs disabled in production; magic-byte/ZIP-bomb upload checks; atomic refresh-token rotation; single-use reset links.
+- **Hardened Verification & Password Flows:** Verification-first signup (no cookies issued before verifying), Firebase Email/Password verification & link-based password reset/change (`Settings → Email me a password change link`, plus `/forgot-password`), safe verified Firebase reclamation of stale `pending_verification` signups (wipes unverified password hash & revokes prior sessions/tokens/keys), constant-time Argon2id login check, URL `?token=` stripping, atomic conditional token consumption, full session & API-key revocation on password change/reset, anti-enumeration resend/forgot responses, and HTML-escaped `http(s)://`-validated email templates.
+- **Hardened Middleware & Headers:** Pure-ASGI CSRF double-submit verification, `Cache-Control: no-store` & `Pragma: no-cache` on every `/api/v1/auth/*` and `/api/v1/admin/*` response (including error responses), strict CSP (`frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`), HSTS, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, and `SafeGZipMiddleware` (never compresses SSE streams or `Set-Cookie` responses).
+- **Cleaned Attack Surface & Resilient Realtime:** Demo login/seeding and Apple Sign-In placeholder permanently removed; OpenAPI docs disabled in production (`/docs`, `/redoc`, `/openapi.json` → `404`); magic-byte/ZIP-bomb upload checks; atomic refresh-token rotation; non-blocking bounded Redis SSE publish queue with `30s` circuit breaker; `0` production `npm audit` vulnerabilities.
 - **Zero-Quota-Burn Health Probes:** `/livez` bypasses DB, storage, and access logs so Render health checks and the 5-minute keep-alive Worker never burn Backblaze B2 daily request caps.
 - **Read-Only Health & LLM Agent:** `health-monitor.yml` checks endpoints & LLM models with redacted logs (`LLM_AUTO_SWITCH` kept off by default) and sends daily Gmail digests.
 
 ## 🧪 Verification
 
 ```bash
-# Backend full suite (242 tests)
+# Backend full suite (245 tests)
 cd backend && .venv/bin/python -m pytest -q -p no:cacheprovider --disable-warnings
 
 # Public frontend typecheck, audit & Cloudflare build
@@ -250,6 +257,9 @@ cd frontend && npm run typecheck && npm run build:vinext
 
 # Isolated admin console typecheck, audit & Cloudflare build
 cd admin-frontend && npm run typecheck && npm run build:vinext
+
+# API proxy Worker typecheck & security tests
+cd api-proxy-worker && npm run typecheck && npm test
 ```
 
 Optional multi-replica load-balancer configs ([Nginx](deploy/load-balancer/nginx.conf), [Caddy](deploy/load-balancer/Caddyfile)) and a [`k6` load test](deploy/load-test/load_test.js) are included for scaling beyond single-instance hosting.
@@ -258,14 +268,14 @@ Optional multi-replica load-balancer configs ([Nginx](deploy/load-balancer/nginx
 
 ## 👥 Contributors & Credits
 
-Contributions below are tallied from non-merge repository commit history (`62` total non-merge commits across `main`).
+Contributions below are tallied from non-merge repository commit history (`76` total non-merge commits across `main`).
 
 | Contributor | GitHub | Commits | Diff (`+` / `−`) | Key Contributions |
 | --- | --- | :---: | :---: | --- |
-| **Om Patel** | [@iompatel](https://github.com/iompatel) | **56** | `+87,211` / `−56,171` | Fork maintainer & lead production engineer: repository restructuring (`backend/` + `frontend/`), full platform & RBAC suite, security/quota audits, Option A isolated Admin Console (`pdf-chatbot-admin`, TOTP 2FA), Neon PG18 + Backblaze B2 + Cloudflare infra, `/livez` split & keep-alive Worker, Gmail SMTP & Health/LLM Monitor Agent, demo/Apple removal, Google popup-blocked fix, 80-file performance optimization swarm, real-time SSE event bus, retrieval/LLM caching & failover, `BackpressureMiddleware`, LB templates, Kokonut UI (`AvatarPicker` + `NotificationStack`), responsive widget polish & CI fixes |
+| **Om Patel** | [@iompatel](https://github.com/iompatel) | **70** | `+92,735` / `−56,615` | Fork maintainer & lead production engineer: repository restructuring (`backend/` + `frontend/`), full platform & RBAC suite, security/quota audits, Option A isolated Admin Console (`pdf-chatbot-admin`, TOTP 2FA), Neon PG18 + Backblaze B2 + Cloudflare custom domains (`pdfchatbot.dpdns.org`), SSE-safe `api-proxy-worker`, `/livez` split & keep-alive Worker, Health/LLM Monitor Agent, Node 24 CI/CD (`9/9` jobs), Firebase Email/Password verification & link-based password change/reset, Brevo/Resend HTTPS email support, non-blocking Redis SSE fan-out, real-time caching & failover, `BackpressureMiddleware`, Kokonut UI (`AvatarPicker` + `NotificationStack`), responsive polish, site credits & MIT license |
 | **Jay Chavda** | [@ijaychavda](https://github.com/ijaychavda) | **6** | `+56,143` / `−288` | Original creator of [`ijaychavda/pdf-chatbot`](https://github.com/ijaychavda/pdf-chatbot): initial offline-first PDF RAG chatbot & quiz generator, Apple HIG-inspired UI v2, initial Firebase Auth integration, Cloudflare Workers (`vinext`) scaffold & initial GitHub Actions CI/CD workflow |
 
-<sub>Om Patel's commit count combines git author identities <code>Aum patel</code> (46), <code>ompatelaus</code> (9), and <code>iompatel</code> (1). Jay Chavda is credited under <code>Chavda Jay</code> (6).</sub>
+<sub>Om Patel's commit count combines git author identities <code>Aum patel</code> (59), <code>ompatelaus</code> (9), <code>Om Patel</code> (1), and <code>iompatel</code> (1). Jay Chavda is credited under <code>Chavda Jay</code> (6).</sub>
 
 ### Built With Open Source & Free-Tier Platforms
 
