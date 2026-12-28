@@ -6,7 +6,7 @@ import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
-from sqlalchemy import Float, func, select
+from sqlalchemy import Float, func, literal_column, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -14,7 +14,7 @@ from app.core.observability import observe_operation
 from app.models import Document, DocumentChunk
 from app.services.access import accessible_documents_clause
 from app.services.embeddings import cosine_similarity, get_embedder
-from app.services.text import content_terms, query_terms, split_sentences, tokenize, truncate
+from app.services.text import _expand_quarters, content_terms, query_terms, split_sentences, tokenize, truncate
 
 
 @dataclass
@@ -70,35 +70,54 @@ def _searchable_text(content: str) -> str:
     return re.sub(r"\|\s*-{3,}\s*", " ", content or "")
 
 
-def _bm25_scores(texts: dict[str, str], terms: list[str], top_k: int) -> list[tuple[str, float]]:
+def _bm25_scores(
+    texts: dict[str, str],
+    terms: list[str],
+    top_k: int,
+    *,
+    pretokenized: dict[str, list[str]] | None = None,
+) -> list[tuple[str, float]]:
     if not terms or not texts:
         return []
-    tokenized = {cid: tokenize(_searchable_text(text)) for cid, text in texts.items()}
+    tokenized = (
+        pretokenized
+        if pretokenized is not None
+        else {cid: tokenize(_searchable_text(text)) for cid, text in texts.items()}
+    )
     n_docs = len(tokenized)
+    if n_docs == 0:
+        return []
+    query_unique = list(dict.fromkeys(terms))
+    query_term_set = set(query_unique)
     avgdl = sum(len(t) for t in tokenized.values()) / max(1, n_docs)
     df: Counter[str] = Counter()
     tfs: dict[str, Counter[str]] = {}
+    doc_lens: dict[str, int] = {}
     for cid, tokens in tokenized.items():
+        doc_lens[cid] = len(tokens)
         tf = Counter(tokens)
         tfs[cid] = tf
-        for term in set(terms):
+        for term in query_term_set:
             if tf.get(term, 0) > 0:
                 df[term] += 1
     k1, b = 1.5, 0.75
     scored: list[tuple[str, float]] = []
-    query_unique = list(dict.fromkeys(terms))
+    idfs = {
+        term: math.log(1 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
+        for term in query_unique
+    }
+    inv_avgdl = 1.0 / max(1.0, avgdl)
     for cid, tf in tfs.items():
-        dl = len(tokenized[cid])
+        dl = doc_lens[cid]
         if dl == 0:
             continue
         score = 0.0
+        k1_norm = k1 * (1 - b + b * dl * inv_avgdl)
         for term in query_unique:
             f = tf.get(term, 0)
             if not f:
                 continue
-            idf = math.log(1 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
-            denom = f + k1 * (1 - b + b * dl / max(1.0, avgdl))
-            score += idf * (f * (k1 + 1) / denom)
+            score += idfs[term] * (f * (k1 + 1) / (f + k1_norm))
         if score > 0:
             scored.append((cid, score))
     scored.sort(key=lambda item: item[1], reverse=True)
@@ -120,7 +139,9 @@ def _dense_local(
     return scored[:top_k]
 
 
-def best_snippet(content: str, query: str, limit: int = 300) -> str:
+def best_snippet(
+    content: str, query: str, limit: int = 300, *, q_terms: set[str] | None = None
+) -> str:
     """Pick the most query-relevant sentence(s) as the verbatim citation snippet."""
     plain = re.sub(r"\n{2,}", "\n", content or "").strip()
     if not plain:
@@ -128,7 +149,7 @@ def best_snippet(content: str, query: str, limit: int = 300) -> str:
     plain = re.sub(r"\|?\s*:?-{3,}:?\s*\|?", " ", plain)
     plain = re.sub(r"\s*\|\s*", " · ", plain)
     plain = re.sub(r"[ \t]+", " ", plain)
-    q_terms = query_terms(query)
+    q_terms = query_terms(query) if q_terms is None else q_terms
     sentences = split_sentences(plain) or [plain]
     best_idx = 0
     best_score = -1.0
@@ -145,8 +166,7 @@ def best_snippet(content: str, query: str, limit: int = 300) -> str:
     return truncate(chosen, limit)
 
 
-def _token_jaccard(a: str, b: str) -> float:
-    ta, tb = set(tokenize(a)), set(tokenize(b))
+def _set_jaccard(ta: set[str], tb: set[str]) -> float:
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / max(1, len(ta | tb))
@@ -155,19 +175,25 @@ def _token_jaccard(a: str, b: str) -> float:
 def _mmr_order(chunks: list[RetrievedChunk], lam: float) -> list[RetrievedChunk]:
     """Maximal Marginal Relevance ordering: trade relevance for less redundant content."""
     remaining = list(chunks)
+    token_sets = {c.chunk_id: set(tokenize(c.content)) for c in remaining}
     ordered: list[RetrievedChunk] = []
+    chosen_sets: list[set[str]] = []
     max_score = max((c.score for c in remaining), default=1.0) or 1.0
     while remaining:
         best_idx = 0
         best_val = float("-inf")
         for idx, candidate in enumerate(remaining):
+            cand_tokens = token_sets[candidate.chunk_id]
             redundancy = max(
-                (_token_jaccard(candidate.content, chosen.content) for chosen in ordered), default=0.0
+                (_set_jaccard(cand_tokens, chosen_tokens) for chosen_tokens in chosen_sets),
+                default=0.0,
             )
             value = lam * (candidate.score / max_score) - (1.0 - lam) * redundancy
             if value > best_val:
                 best_val, best_idx = value, idx
-        ordered.append(remaining.pop(best_idx))
+        picked = remaining.pop(best_idx)
+        ordered.append(picked)
+        chosen_sets.append(token_sets[picked.chunk_id])
     return ordered
 
 
@@ -338,7 +364,7 @@ def retrieve(
     top_n = top_n or settings.rerank_top_n
     query_vector = embedder.embed_query(query) if content_q_terms else None
 
-    light_columns = (
+    pg_columns = (
         DocumentChunk.id,
         DocumentChunk.document_id,
         DocumentChunk.chunk_index,
@@ -350,9 +376,21 @@ def retrieve(
         Document.original_name,
         Document.title,
     )
-    full_columns = (*light_columns, DocumentChunk.embedding)
+    # On SQLite/local mode omit bbox_json during the full scan and load it only for final top_n.
+    sqlite_columns = (
+        DocumentChunk.id,
+        DocumentChunk.document_id,
+        DocumentChunk.chunk_index,
+        DocumentChunk.page_number,
+        DocumentChunk.section_title,
+        DocumentChunk.content,
+        DocumentChunk.embedding_model,
+        DocumentChunk.embedding,
+        Document.original_name,
+        Document.title,
+    )
     base_query = (
-        select(*(light_columns if settings.is_postgres else full_columns))
+        select(*(pg_columns if settings.is_postgres else sqlite_columns))
         .join(Document, Document.id == DocumentChunk.document_id)
         .where(
             accessible_documents_clause(user_id),
@@ -392,8 +430,13 @@ def retrieve(
                 query_ts = func.to_tsquery("english", " | ".join(safe_terms))
             else:
                 query_ts = func.plainto_tsquery("english", query)
-            searchable = func.coalesce(DocumentChunk.section_title, "") + " " + DocumentChunk.content
-            tsv = func.to_tsvector("english", searchable)
+            # Use SQL literals so PostgreSQL can match idx_chunks_tsv_section_gin directly.
+            searchable = (
+                func.coalesce(DocumentChunk.section_title, literal_column("''"))
+                .op("||")(literal_column("' '"))
+                .op("||")(DocumentChunk.content)
+            )
+            tsv = func.to_tsvector(literal_column("'english'"), searchable)
             kw_stmt = (
                 select(DocumentChunk.id, func.ts_rank_cd(tsv, query_ts).label("score"))
                 .join(Document, Document.id == DocumentChunk.document_id)
@@ -425,33 +468,52 @@ def retrieve(
         return RetrievalResult(chunks=chunks, sufficient_evidence=bool(chunks), terms=[])
 
     chunks_by_id: dict[str, RetrievedChunk] = {}
-    texts: dict[str, str] = {}
-    local_vecs: list[tuple[str, list[float] | None, str | None]] = []
-    for row in rows:
-        chunk = RetrievedChunk(
-            chunk_id=row.id,
-            document_id=row.document_id,
-            document_name=row.original_name,
-            document_title=row.title,
-            page_number=row.page_number,
-            section_title=row.section_title,
-            content=row.content,
-            chunk_index=int(row.chunk_index or 0),
-            bbox_json=row.bbox_json,
-        )
-        chunk.coverage = (
-            len(content_q_terms & content_terms(row.content)) / max(1, len(content_q_terms))
-            if content_q_terms
-            else 0.0
-        )
-        chunks_by_id[row.id] = chunk
-        texts[row.id] = row.content
-        if not settings.is_postgres:
-            local_vecs.append((row.id, row.embedding, row.embedding_model))
-
-    if not settings.is_postgres:
+    if settings.is_postgres:
+        for row in rows:
+            chunk = RetrievedChunk(
+                chunk_id=row.id,
+                document_id=row.document_id,
+                document_name=row.original_name,
+                document_title=row.title,
+                page_number=row.page_number,
+                section_title=row.section_title,
+                content=row.content,
+                chunk_index=int(row.chunk_index or 0),
+                bbox_json=row.bbox_json,
+            )
+            chunk.coverage = (
+                len(content_q_terms & content_terms(row.content)) / max(1, len(content_q_terms))
+                if content_q_terms
+                else 0.0
+            )
+            chunks_by_id[row.id] = chunk
+    else:
+        # Tokenize once per chunk and reuse tokens across BM25 and candidate coverage.
+        rows_by_id = {row.id: row for row in rows}
+        texts = {row.id: row.content for row in rows}
+        pretokenized = {row.id: tokenize(_searchable_text(row.content)) for row in rows}
+        local_vecs = [(row.id, row.embedding, row.embedding_model) for row in rows]
         dense = _dense_local(local_vecs, query_vector or [], active_model, settings.dense_top_k)
-        keyword = _bm25_scores(texts, terms, settings.keyword_top_k)
+        keyword = _bm25_scores(texts, terms, settings.keyword_top_k, pretokenized=pretokenized)
+        candidate_ids = {cid for cid, _ in dense} | {cid for cid, _ in keyword}
+        q_term_count = max(1, len(content_q_terms))
+        for cid in candidate_ids:
+            row = rows_by_id.get(cid)
+            if row is None:
+                continue
+            chunk = RetrievedChunk(
+                chunk_id=row.id,
+                document_id=row.document_id,
+                document_name=row.original_name,
+                document_title=row.title,
+                page_number=row.page_number,
+                section_title=row.section_title,
+                content=row.content,
+                chunk_index=int(row.chunk_index or 0),
+            )
+            chunk_terms = _expand_quarters(set(pretokenized.get(cid, ())))
+            chunk.coverage = len(content_q_terms & chunk_terms) / q_term_count if content_q_terms else 0.0
+            chunks_by_id[row.id] = chunk
 
     # If the embedding provider/model changed, dense search may be empty while keyword search
     # still works. This keeps documents usable until the user re-indexes them.
@@ -479,8 +541,17 @@ def retrieve(
     else:
         fused = fused[:top_n]
     observe_operation("retrieval.retrieve", time.perf_counter() - started, "ok")
+    if not settings.is_postgres and fused:
+        bbox_rows = db.execute(
+            select(DocumentChunk.id, DocumentChunk.bbox_json).where(
+                DocumentChunk.id.in_([c.chunk_id for c in fused])
+            )
+        ).all()
+        bbox_by_id = {row.id: row.bbox_json for row in bbox_rows}
+        for chunk in fused:
+            chunk.bbox_json = bbox_by_id.get(chunk.chunk_id)
     for chunk in fused:
-        chunk.snippet = best_snippet(chunk.content, query)
+        chunk.snippet = best_snippet(chunk.content, query, q_terms=content_q_terms)
 
     best_dense = max((c.dense_score for c in fused), default=0.0)
     best_keyword = max((c.keyword_score for c in fused), default=0.0)

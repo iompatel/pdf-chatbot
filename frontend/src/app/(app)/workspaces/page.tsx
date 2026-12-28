@@ -61,7 +61,16 @@ export default function WorkspacesPage() {
   const [addingMember, setAddingMember] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const detailReqIdRef = useRef(0);
+  const creatingWsRef = useRef(false);
+  const invitingRef = useRef(false);
+  const addingMemberRef = useRef(false);
+  const attachingRef = useRef(false);
+  const joiningRef = useRef(false);
+  const acceptingRef = useRef(false);
+  const busyRef = useRef(false);
   const canDirectAddMembers = user?.role === "admin" || user?.role === "super_admin";
 
   const load = useCallback(async () => {
@@ -73,13 +82,52 @@ export default function WorkspacesPage() {
       const nextItems = wsRes.items || [];
       setItems(nextItems);
       setPendingInvites(invRes.items || []);
+      setLoadError(null);
       setSelectedId((prev) => {
         if (prev && nextItems.some((item) => String(item.id) === prev)) return prev;
         return nextItems[0] ? String(nextItems[0].id) : "";
       });
     } catch (err) {
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Failed to load workspaces";
+      setLoadError(msg);
+      toast(msg, "error");
     }
+  }, [toast]);
+
+  const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    const [wsRes, invRes, docsRes] = await Promise.allSettled([
+      listWorkspaces(),
+      listWorkspaceInvites(),
+      listDocuments(),
+    ]);
+    if (wsRes.status === "fulfilled") {
+      const nextItems = wsRes.value.items || [];
+      setItems(nextItems);
+      setSelectedId((prev) => {
+        if (prev && nextItems.some((item) => String(item.id) === prev)) return prev;
+        return nextItems[0] ? String(nextItems[0].id) : "";
+      });
+    } else {
+      const msg = (wsRes.reason as Error)?.message || "Failed to load workspaces";
+      setLoadError(msg);
+      toast(msg, "error");
+    }
+    if (invRes.status === "fulfilled") {
+      setPendingInvites(invRes.value.items || []);
+    } else {
+      toast((invRes.reason as Error)?.message || "Failed to load workspace invites", "error");
+    }
+    if (docsRes.status === "fulfilled") {
+      setDocs(docsRes.value.documents);
+      if (docsRes.value.documents[0]) {
+        setAttachDocId((prev) => prev || docsRes.value.documents[0].id);
+      }
+    } else {
+      toast((docsRes.reason as Error)?.message || "Failed to load documents", "error");
+    }
+    setLoading(false);
   }, [toast]);
 
   const loadDetail = useCallback(
@@ -102,8 +150,8 @@ export default function WorkspacesPage() {
   );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void loadInitial();
+  }, [loadInitial]);
 
   useEffect(() => {
     setInviteToken("");
@@ -116,42 +164,34 @@ export default function WorkspacesPage() {
     }
   }, [selectedId, loadDetail]);
 
-  useEffect(() => {
-    let cancelled = false;
-    listDocuments()
-      .then((res) => {
-        if (cancelled) return;
-        setDocs(res.documents);
-        if (res.documents[0]) setAttachDocId(res.documents[0].id);
-      })
-      .catch((err) => {
-        if (!cancelled) toast((err as Error).message || "Failed to load documents", "error");
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [toast]);
-
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || creatingWs) return;
+    if (!name.trim() || creatingWsRef.current) return;
+    creatingWsRef.current = true;
     setCreatingWs(true);
     try {
       const res = await createWorkspace(name.trim());
+      const ws: Record<string, unknown> = {
+        member_count: 1,
+        document_count: 0,
+        ...res.workspace,
+      };
       setName("");
-      await load();
-      setSelectedId(String(res.workspace.id));
+      setItems((prev) => [ws, ...prev.filter((item) => String(item.id) !== String(ws.id))]);
+      setSelectedId(String(ws.id));
       toast("Workspace created", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      creatingWsRef.current = false;
       setCreatingWs(false);
     }
   };
 
   const invite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedId || !inviteEmail.trim() || inviting) return;
+    if (!selectedId || !inviteEmail.trim() || invitingRef.current) return;
+    invitingRef.current = true;
     setInviting(true);
     try {
       const res = await createWorkspaceInvite(selectedId, inviteEmail.trim(), inviteRole);
@@ -164,37 +204,47 @@ export default function WorkspacesPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      invitingRef.current = false;
       setInviting(false);
     }
   };
 
   const remove = async () => {
-    if (!selectedId || busyActionId || !window.confirm("Delete this workspace?")) return;
-    setBusyActionId(selectedId);
+    if (!selectedId || busyRef.current || !window.confirm("Delete this workspace?")) return;
+    busyRef.current = true;
+    const removeId = selectedId;
+    setBusyActionId(removeId);
     try {
-      await removeWorkspace(selectedId);
-      setSelectedId("");
+      await removeWorkspace(removeId);
+      const next = items.filter((item) => String(item.id) !== removeId);
+      setItems(next);
       setDetail(null);
-      await load();
+      setSelectedId(next[0] ? String(next[0].id) : "");
       toast("Workspace deleted", "info");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusyActionId(null);
     }
   };
 
   const handleAcceptPending = async (inviteId: string) => {
-    if (acceptingInviteId) return;
+    if (acceptingRef.current) return;
+    acceptingRef.current = true;
     setAcceptingInviteId(inviteId);
     try {
       const res = await acceptWorkspaceInviteById(inviteId);
-      await load();
+      setPendingInvites((prev) => prev.filter((inv) => String(inv.id) !== inviteId));
+      const wsRes = await listWorkspaces();
+      const nextItems = wsRes.items || [];
+      setItems(nextItems);
       if (res.workspace?.id) setSelectedId(String(res.workspace.id));
       toast("Workspace invite accepted", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      acceptingRef.current = false;
       setAcceptingInviteId(null);
     }
   };
@@ -202,7 +252,8 @@ export default function WorkspacesPage() {
   const handleJoinWithToken = async (e: React.FormEvent) => {
     e.preventDefault();
     const token = extractInviteToken(manualInviteInput);
-    if (!token || joiningManual) return;
+    if (!token || joiningRef.current) return;
+    joiningRef.current = true;
     setJoiningManual(true);
     try {
       await acceptWorkspaceInvite(token);
@@ -212,6 +263,7 @@ export default function WorkspacesPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      joiningRef.current = false;
       setJoiningManual(false);
     }
   };
@@ -305,6 +357,18 @@ export default function WorkspacesPage() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {loadError && items.length === 0 ? (
+          <div className="lg:col-span-12 ios-card p-6 text-center space-y-3">
+            <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => void loadInitial()}
+              className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
         <aside className="lg:col-span-4 space-y-3">
           <form onSubmit={create} className="ios-card flex gap-2 p-3">
             <input
@@ -313,7 +377,7 @@ export default function WorkspacesPage() {
               placeholder="New workspace name"
               className="ios-input flex-1 min-w-0 px-3 py-2 text-[13px]"
             />
-            <button type="submit" className="ios-btn-primary rounded-full px-3 py-2" aria-label="Create workspace">
+            <button type="submit" disabled={creatingWs || !name.trim()} className="ios-btn-primary rounded-full px-3 py-2 disabled:opacity-50" aria-label="Create workspace">
               <Plus className="h-3.5 w-3.5" />
             </button>
           </form>
@@ -336,8 +400,11 @@ export default function WorkspacesPage() {
                 </div>
               </button>
             ))}
-            {items.length === 0 ? (
+            {!loading && items.length === 0 ? (
               <p className="px-4 py-6 text-center text-[12.5px] text-[var(--text-tertiary)]">No workspaces yet.</p>
+            ) : null}
+            {loading && items.length === 0 ? (
+              <div className="h-20 animate-pulse bg-[var(--bg-secondary)]/50" />
             ) : null}
           </div>
         </aside>
@@ -358,10 +425,11 @@ export default function WorkspacesPage() {
                 </div>
                 {isOwner ? (
                   <button
+                    disabled={busyActionId === selectedId}
                     onClick={() => void remove()}
-                    className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--danger)]"
+                    className="rounded-full bg-[var(--danger-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--danger)] disabled:opacity-50"
                   >
-                    <Trash2 className="inline h-3.5 w-3.5" /> Delete
+                    <Trash2 className="inline h-3.5 w-3.5" /> {busyActionId === selectedId ? "Deleting…" : "Delete"}
                   </button>
                 ) : null}
               </div>
@@ -387,9 +455,10 @@ export default function WorkspacesPage() {
                     </select>
                     <button
                       type="submit"
-                      className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[12.5px] font-semibold"
+                      disabled={inviting || !inviteEmail.trim()}
+                      className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[12.5px] font-semibold disabled:opacity-50"
                     >
-                      <UserPlus className="h-3.5 w-3.5" /> Invite
+                      <UserPlus className="h-3.5 w-3.5" /> {inviting ? "Inviting…" : "Invite"}
                     </button>
 
                     {inviteToken ? (
@@ -448,15 +517,26 @@ export default function WorkspacesPage() {
                               type="button"
                               disabled={busyActionId === invId}
                               onClick={async () => {
-                                if (!window.confirm(`Revoke invite for ${String(inv.email || "")}?`)) return;
+                                if (busyRef.current || !window.confirm(`Revoke invite for ${String(inv.email || "")}?`)) return;
+                                busyRef.current = true;
                                 setBusyActionId(invId);
                                 try {
                                   await revokeWorkspaceInvite(selectedId, invId);
-                                  await loadDetail(selectedId);
+                                  setDetail((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          invites: ((prev.invites as Array<Record<string, unknown>>) || []).filter(
+                                            (item) => String(item.id) !== invId,
+                                          ),
+                                        }
+                                      : prev,
+                                  );
                                   toast("Invite revoked", "info");
                                 } catch (err) {
                                   toast((err as Error).message, "error");
                                 } finally {
+                                  busyRef.current = false;
                                   setBusyActionId(null);
                                 }
                               }}
@@ -475,7 +555,8 @@ export default function WorkspacesPage() {
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
-                        if (!selectedId || !memberEmail.trim() || addingMember) return;
+                        if (!selectedId || !memberEmail.trim() || addingMemberRef.current) return;
+                        addingMemberRef.current = true;
                         setAddingMember(true);
                         try {
                           await addWorkspaceMember(selectedId, memberEmail.trim(), memberRole);
@@ -485,6 +566,7 @@ export default function WorkspacesPage() {
                         } catch (err) {
                           toast((err as Error).message, "error");
                         } finally {
+                          addingMemberRef.current = false;
                           setAddingMember(false);
                         }
                       }}
@@ -539,7 +621,8 @@ export default function WorkspacesPage() {
                   <button
                     disabled={!attachDocId || attaching}
                     onClick={async () => {
-                      if (!selectedId || !attachDocId || attaching) return;
+                      if (!selectedId || !attachDocId || attachingRef.current) return;
+                      attachingRef.current = true;
                       setAttaching(true);
                       try {
                         await attachWorkspaceDocument(selectedId, attachDocId);
@@ -548,6 +631,7 @@ export default function WorkspacesPage() {
                       } catch (err) {
                         toast((err as Error).message, "error");
                       } finally {
+                        attachingRef.current = false;
                         setAttaching(false);
                       }
                     }}
@@ -585,15 +669,33 @@ export default function WorkspacesPage() {
                             type="button"
                             disabled={busyActionId === docId}
                             onClick={async () => {
-                              if (!window.confirm(`Detach “${String(doc.title || "this document")}” from this workspace?`)) return;
+                              if (busyRef.current || !window.confirm(`Detach “${String(doc.title || "this document")}” from this workspace?`)) return;
+                              busyRef.current = true;
                               setBusyActionId(docId);
                               try {
                                 await detachWorkspaceDocument(selectedId, docId);
-                                await Promise.all([loadDetail(selectedId), load()]);
+                                setDetail((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        documents: ((prev.documents as Array<Record<string, unknown>>) || []).filter(
+                                          (item) => String(item.id) !== docId,
+                                        ),
+                                      }
+                                    : prev,
+                                );
+                                setItems((prev) =>
+                                  prev.map((ws) =>
+                                    String(ws.id) === selectedId
+                                      ? { ...ws, document_count: Math.max(0, Number(ws.document_count ?? 1) - 1) }
+                                      : ws,
+                                  ),
+                                );
                                 toast("Document detached", "info");
                               } catch (err) {
                                 toast((err as Error).message, "error");
                               } finally {
+                                busyRef.current = false;
                                 setBusyActionId(null);
                               }
                             }}
@@ -630,26 +732,47 @@ export default function WorkspacesPage() {
                           <button
                             disabled={busyActionId === memberId}
                             onClick={async () => {
+                              if (busyRef.current) return;
                               const promptMsg =
                                 memberId === user?.id
                                   ? "Leave this workspace?"
                                   : `Remove ${String(member.email || member.full_name || "this member")} from the workspace?`;
                               if (!window.confirm(promptMsg)) return;
+                              busyRef.current = true;
                               setBusyActionId(memberId);
                               try {
                                 await removeWorkspaceMember(selectedId, memberId);
                                 if (memberId === user?.id) {
-                                  setSelectedId("");
+                                  const leftId = selectedId;
+                                  const next = items.filter((ws) => String(ws.id) !== leftId);
+                                  setItems(next);
                                   setDetail(null);
-                                  await load();
+                                  setSelectedId(next[0] ? String(next[0].id) : "");
                                   toast("Left workspace", "info");
                                 } else {
-                                  await Promise.all([loadDetail(selectedId), load()]);
+                                  setDetail((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          members: ((prev.members as Array<Record<string, unknown>>) || []).filter(
+                                            (item) => String(item.user_id) !== memberId,
+                                          ),
+                                        }
+                                      : prev,
+                                  );
+                                  setItems((prev) =>
+                                    prev.map((ws) =>
+                                      String(ws.id) === selectedId
+                                        ? { ...ws, member_count: Math.max(0, Number(ws.member_count ?? 1) - 1) }
+                                        : ws,
+                                    ),
+                                  );
                                   toast("Member removed", "info");
                                 }
                               } catch (err) {
                                 toast((err as Error).message, "error");
                               } finally {
+                                busyRef.current = false;
                                 setBusyActionId(null);
                               }
                             }}

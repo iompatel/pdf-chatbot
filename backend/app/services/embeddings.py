@@ -8,6 +8,8 @@ import re
 import threading
 import time
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from operator import mul
 from typing import Any, Protocol
 
 from app.core.config import get_settings
@@ -116,7 +118,7 @@ class LocalHashEmbedder:
             sign = 1.0 if (value >> 63) & 1 else -1.0
             weight = 1.0 + math.log1p(count)
             vector[index] += sign * weight
-        return _normalize(_fit_dim(vector, self.dim))
+        return _normalize(vector)
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return [self._embed_one(t) for t in texts]
@@ -206,15 +208,44 @@ class ProviderEmbedder:
         for item in ordered:
             raw = [float(v) for v in item.embedding]
             if raw and self.native_dim is None:
-                self.native_dim = len(raw)
+                with self._lock:
+                    if self.native_dim is None:
+                        self.native_dim = len(raw)
             vectors.append(_strict_fit_dim(raw, self.dim, self.model))
         return vectors
 
+    def close(self) -> None:
+        close_fn = getattr(self.client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                logger.debug("Ignoring error closing embedding client", exc_info=True)
+        with self._lock:
+            redis_client = self._redis
+            self._redis = None
+        redis_close = getattr(redis_client, "close", None)
+        if callable(redis_close):
+            try:
+                redis_close()
+            except Exception:
+                logger.debug("Ignoring error closing embedding Redis client", exc_info=True)
+
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        batches = [
+            [t if t.strip() else "(empty)" for t in texts[start : start + self.batch_size]]
+            for start in range(0, len(texts), self.batch_size)
+        ]
+        if len(batches) == 1:
+            return self._create(batches[0], input_type="passage")
+        # Run up to 2 independent embedding batches concurrently to overlap HTTP latency
+        # without overwhelming provider rate limits; results stay strictly ordered.
         results: list[list[float]] = []
-        for start in range(0, len(texts), self.batch_size):
-            batch = [t if t.strip() else "(empty)" for t in texts[start : start + self.batch_size]]
-            results.extend(self._create(batch, input_type="passage"))
+        with ThreadPoolExecutor(max_workers=min(2, len(batches)), thread_name_prefix="pdf-embed") as pool:
+            for batch_vectors in pool.map(lambda b: self._create(b, input_type="passage"), batches):
+                results.extend(batch_vectors)
         return results
 
     def _query_cache_key(self, query: str) -> str:
@@ -338,6 +369,8 @@ _embedder_lock = threading.Lock()
 
 def get_embedder() -> Embedder:
     global _embedder
+    if _embedder is not None:
+        return _embedder
     with _embedder_lock:
         if _embedder is None:
             settings = get_settings()
@@ -358,7 +391,11 @@ def get_embedder() -> Embedder:
 def reset_embedder() -> None:
     global _embedder
     with _embedder_lock:
+        old = _embedder
         _embedder = None
+    close_fn = getattr(old, "close", None)
+    if callable(close_fn):
+        close_fn()
 
 
 def stored_vector_dimension(db: Any) -> int | None:
@@ -388,10 +425,14 @@ def stored_vector_dimension(db: Any) -> int | None:
 def cosine_similarity(a: list[float], b: list[float]) -> float:
     if not a or not b:
         return 0.0
-    n = min(len(a), len(b))
-    dot = sum(a[i] * b[i] for i in range(n))
-    na = math.sqrt(sum(a[i] * a[i] for i in range(n)))
-    nb = math.sqrt(sum(b[i] * b[i] for i in range(n)))
-    if na <= 1e-12 or nb <= 1e-12:
+    if len(a) != len(b):
+        n = min(len(a), len(b))
+        a = a[:n]
+        b = b[:n]
+    dot = sum(map(mul, a, b))
+    na = sum(map(mul, a, a))
+    nb = sum(map(mul, b, b))
+    denom = math.sqrt(na * nb)
+    if denom <= 1e-12:
         return 0.0
-    return dot / (na * nb)
+    return dot / denom

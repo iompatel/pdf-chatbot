@@ -1,15 +1,26 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { memo, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ShieldAlert } from "lucide-react";
-import { useAuth, useToast } from "@/components/providers";
-import { getAdminOverview } from "@/lib/backend";
+import { RefreshCw, ShieldAlert } from "lucide-react";
+import { useAuth, useToast } from "@/components/AdminProviders";
+import { getAdminOverview } from "@/lib/admin-backend";
 import { canAccessAdminPath } from "@/lib/permissions";
 import type { AdminOverview } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-function DualLineTrendChart({ data }: { data: { day: string; queries: number; quizzes: number }[] }) {
+const DualLineTrendChart = memo(function DualLineTrendChart({
+  data,
+}: {
+  data: { day: string; queries: number; quizzes: number }[];
+}) {
+  if (data.length === 0) {
+    return (
+      <div className="flex h-[190px] items-center justify-center text-[12.5px] text-[var(--text-tertiary)]">
+        No activity in the last 7 days.
+      </div>
+    );
+  }
   const w = 520;
   const h = 190;
   const padL = 36;
@@ -50,7 +61,7 @@ function DualLineTrendChart({ data }: { data: { day: string; queries: number; qu
       ))}
     </svg>
   );
-}
+});
 
 export default function AdminOverviewPage() {
   const { user } = useAuth();
@@ -60,33 +71,44 @@ export default function AdminOverviewPage() {
   const isStaff = userRole === "admin" || userRole === "super_admin" || userRole === "moderator";
   const [data, setData] = useState<AdminOverview | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
 
-  useEffect(() => {
-    if (!isStaff) {
-      setLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    getAdminOverview()
-      .then((res) => {
-        if (!cancelled) setData(res);
-      })
-      .catch((err) => {
-        if (cancelled) return;
+  const loadOverview = useCallback(
+    async (fresh = false) => {
+      if (!isStaff) {
+        setLoading(false);
+        return;
+      }
+      const reqId = ++reqIdRef.current;
+      if (fresh) setRefreshing(true);
+      else setLoading(true);
+      setError(null);
+      try {
+        const res = await getAdminOverview({ fresh });
+        if (reqId === reqIdRef.current) setData(res);
+      } catch (err) {
+        if (reqId !== reqIdRef.current) return;
         const msg = (err as Error).message || "Failed to load admin overview";
         setError(msg);
         toast(msg, "error");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+      } finally {
+        if (reqId === reqIdRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [isStaff, toast],
+  );
+
+  useEffect(() => {
+    void loadOverview(false);
     return () => {
-      cancelled = true;
+      reqIdRef.current += 1;
     };
-  }, [userId, userRole, isStaff, toast]);
+  }, [userId, userRole, loadOverview]);
 
   if (!loading && !isStaff) {
     return (
@@ -94,7 +116,7 @@ export default function AdminOverviewPage() {
         <ShieldAlert className="mx-auto h-10 w-10 text-[var(--warning)]" />
         <h1 className="text-[22px] font-bold">Admin access required</h1>
         <p className="text-[13.5px] text-[var(--text-secondary)]">Sign in with an administrator account to open the Admin Console.</p>
-        <Link href="/dashboard" className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">Back to Home</Link>
+        <Link href="/" className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">Back to Home</Link>
       </div>
     );
   }
@@ -119,25 +141,34 @@ export default function AdminOverviewPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Link href="/admin/users" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <button
+            type="button"
+            disabled={loading || refreshing}
+            onClick={() => void loadOverview(true)}
+            className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-semibold disabled:opacity-50"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
+            Refresh
+          </button>
+          <Link href="/users" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Users &amp; Quotas
           </Link>
-          <Link href="/admin/content" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/content" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Content
           </Link>
-          <Link href="/admin/jobs" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/jobs" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Jobs
           </Link>
-          <Link href="/admin/security" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          <Link href="/security" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
             Security
           </Link>
-          {canAccessAdminPath(user?.role, "/admin/ai") ? (
-            <Link href="/admin/ai" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
+          {canAccessAdminPath(user?.role, "/ai") ? (
+            <Link href="/ai" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px] font-semibold">
               AI &amp; Plans
             </Link>
           ) : null}
-          {canAccessAdminPath(user?.role, "/admin/system") ? (
-            <Link href="/admin/system" className="ios-btn-primary rounded-full px-4 py-2 text-[13px]">
+          {canAccessAdminPath(user?.role, "/system") ? (
+            <Link href="/system" className="ios-btn-primary rounded-full px-4 py-2 text-[13px]">
               RAG Engine &amp; Logs
             </Link>
           ) : null}
@@ -149,8 +180,16 @@ export default function AdminOverviewPage() {
           {[1, 2, 3, 4].map((i) => <div key={i} className="ios-card h-28 animate-pulse" />)}
         </div>
       ) : error || !data ? (
-        <div className="ios-card p-6 text-center space-y-2">
+        <div className="ios-card p-6 text-center space-y-3">
           <p className="text-[14px] font-semibold text-[var(--danger)]">{error || "Overview unavailable."}</p>
+          <button
+            type="button"
+            disabled={loading || refreshing}
+            onClick={() => void loadOverview(true)}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[13px] font-semibold disabled:opacity-50"
+          >
+            Retry
+          </button>
         </div>
       ) : (
         <>
@@ -222,7 +261,9 @@ export default function AdminOverviewPage() {
                 </div>
 
                 <div className="space-y-3 pt-1">
-                  {data.queue.items.map((item) => (
+                  {data.queue.items.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--text-tertiary)]">No recent ingestion jobs.</p>
+                  ) : data.queue.items.map((item) => (
                     <div key={item.id} className="space-y-1">
                       <div className="flex items-center justify-between text-[12.5px]">
                         <span className="truncate font-semibold">{item.original_name}</span>

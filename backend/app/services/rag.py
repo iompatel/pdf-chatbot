@@ -530,16 +530,24 @@ def _select_diverse(
     Q4 revenue, gross margin, and customer churn").
     """
     chosen: list[_Candidate] = []
+    chosen_terms: list[set[str]] = []
     per_source: dict[int, int] = {}
     covered: set[str] = set()
     remaining = sorted(candidates, key=lambda c: (c.score, c.overlap), reverse=True)
+    # Precompute content terms once per candidate instead of re-tokenizing inside O(N^2) loops.
+    term_sets = {id(cand): content_terms(cand.text) for cand in remaining}
+
+    def _precomputed_jaccard(ta: set[str], tb: set[str]) -> float:
+        if not ta or not tb:
+            return 0.0
+        return len(ta & tb) / len(ta | tb)
 
     while remaining and len(chosen) < limit:
         best_index: int | None = None
         best_score = float("-inf")
         for index, cand in enumerate(remaining):
-            cand_terms = (terms & content_terms(cand.text)) if terms else set()
-            novelty = len(cand_terms - covered) if terms else 0
+            c_terms = term_sets[id(cand)]
+            novelty = len((terms & c_terms) - covered) if terms else 0
             effective = cand.score + coverage_bonus * novelty
             if effective > best_score:
                 best_score = effective
@@ -551,14 +559,22 @@ def _select_diverse(
             continue
         if per_source.get(cand.num, 0) >= max_per_chunk:
             continue
-        if any(c.num == cand.num and (c.text == cand.text or _jaccard(c.text, cand.text) > 0.62) for c in chosen):
+        c_terms = term_sets[id(cand)]
+        if any(
+            c.num == cand.num and (c.text == cand.text or _precomputed_jaccard(ct, c_terms) > 0.62)
+            for c, ct in zip(chosen, chosen_terms)
+        ):
             continue
-        if any(c.num != cand.num and _jaccard(c.text, cand.text) > 0.78 for c in chosen):
+        if any(
+            c.num != cand.num and _precomputed_jaccard(ct, c_terms) > 0.78
+            for c, ct in zip(chosen, chosen_terms)
+        ):
             continue
         chosen.append(cand)
+        chosen_terms.append(c_terms)
         per_source[cand.num] = per_source.get(cand.num, 0) + 1
         if terms:
-            covered |= content_terms(cand.text) & terms
+            covered |= c_terms & terms
     return chosen
 
 
@@ -756,6 +772,69 @@ def _stream_local_tokens(text: str, delay_ms: int) -> Iterator[str]:
         yield piece
 
 
+def _persist_assistant_with_citations(
+    db: Session,
+    *,
+    conversation: Conversation,
+    user_id: str,
+    content: str,
+    low_confidence: bool,
+    followups: list[str],
+    model_name: str,
+    sources: list[RetrievedChunk],
+    cited_refs: list[tuple[int, int]],
+    prompt_tokens: int,
+    output_tokens: int,
+    latency_ms: int,
+    valid_citation_nums: set[int] | None = None,
+    grounding: dict[str, Any] | None = None,
+) -> tuple[Message, list[MessageCitation]]:
+    assistant = Message(
+        conversation_id=conversation.id,
+        user_id=user_id,
+        role="assistant",
+        content=content,
+        model_name=model_name,
+        prompt_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        latency_ms=latency_ms,
+        low_confidence=low_confidence,
+        suggested_followups=followups,
+        grounding_json=grounding,
+    )
+    db.add(assistant)
+    db.flush()
+    created_citations: list[MessageCitation] = []
+    if not low_confidence:
+        for num, _offset in cited_refs:
+            if valid_citation_nums is not None and num not in valid_citation_nums:
+                continue
+            if not (1 <= num <= len(sources)):
+                continue
+            src = sources[num - 1]
+            created_citations.append(
+                MessageCitation(
+                    message_id=assistant.id,
+                    chunk_id=src.chunk_id,
+                    document_id=src.document_id,
+                    document_name=src.document_name,
+                    page_number=src.page_number,
+                    section_title=src.section_title,
+                    snippet=src.snippet or truncate(src.content, 280),
+                    citation_num=num,
+                    score=src.score,
+                    bbox_json=src.bbox_json,
+                )
+            )
+        if created_citations:
+            db.add_all(created_citations)
+    now = utcnow()
+    conversation.last_msg_at = now
+    conversation.updated_at = now
+    db.commit()
+    return assistant, created_citations
+
+
 def _persist_assistant(
     db: Session,
     *,
@@ -773,46 +852,22 @@ def _persist_assistant(
     valid_citation_nums: set[int] | None = None,
     grounding: dict[str, Any] | None = None,
 ) -> Message:
-    assistant = Message(
-        conversation_id=conversation.id,
+    assistant, _created = _persist_assistant_with_citations(
+        db,
+        conversation=conversation,
         user_id=user_id,
-        role="assistant",
         content=content,
+        low_confidence=low_confidence,
+        followups=followups,
         model_name=model_name,
+        sources=sources,
+        cited_refs=cited_refs,
         prompt_tokens=prompt_tokens,
         output_tokens=output_tokens,
         latency_ms=latency_ms,
-        low_confidence=low_confidence,
-        suggested_followups=followups,
-        grounding_json=grounding,
+        valid_citation_nums=valid_citation_nums,
+        grounding=grounding,
     )
-    db.add(assistant)
-    db.flush()
-    if not low_confidence:
-        for num, _offset in cited_refs:
-            if valid_citation_nums is not None and num not in valid_citation_nums:
-                continue
-            if not (1 <= num <= len(sources)):
-                continue
-            src = sources[num - 1]
-            db.add(
-                MessageCitation(
-                    message_id=assistant.id,
-                    chunk_id=src.chunk_id,
-                    document_id=src.document_id,
-                    document_name=src.document_name,
-                    page_number=src.page_number,
-                    section_title=src.section_title,
-                    snippet=src.snippet or truncate(src.content, 280),
-                    citation_num=num,
-                    score=src.score,
-                    bbox_json=src.bbox_json,
-                )
-            )
-    conversation.last_msg_at = utcnow()
-    conversation.updated_at = utcnow()
-    db.commit()
-    db.refresh(assistant)
     return assistant
 
 
@@ -1269,7 +1324,7 @@ def stream_rag_response(
                 if old is not None:
                     persist_db.delete(old)
                     persist_db.flush()
-            assistant = _persist_assistant(
+            assistant, created_citations = _persist_assistant_with_citations(
                 persist_db,
                 conversation=conv,
                 user_id=user_id,
@@ -1288,7 +1343,7 @@ def stream_rag_response(
             completed = True
             assistant_id = assistant.id
             conv_title = conv.title
-            cit_by_num = {c.citation_num: c for c in assistant.citations}
+            cit_by_num = {c.citation_num: c for c in created_citations}
             citations_payload = [
                 citation_out(cit_by_num[num])
                 for num, _offset in (refs if (used_citations and not low_confidence) else [])

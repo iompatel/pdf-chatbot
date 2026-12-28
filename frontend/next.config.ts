@@ -63,6 +63,7 @@ const nextConfig: NextConfig = {
     // Quiz/Q&A generation waits on the LLM; keep Next's dev/start rewrite proxy from
     // aborting slow provider responses at its 30s default.
     proxyTimeout: 120_000,
+    optimizePackageImports: ["lucide-react", "motion"],
   },
   async rewrites() {
     return [

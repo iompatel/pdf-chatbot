@@ -72,47 +72,85 @@ function QuizInner() {
   const [retaking, setRetaking] = useState(false);
   const [savingMistakes, setSavingMistakes] = useState(false);
   const [deletingQuizId, setDeletingQuizId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const quizReqIdRef = useRef(0);
+  const actionRef = useRef(false);
+  const deleteRef = useRef(false);
+  const deadlineRef = useRef<number | null>(null);
+  const secondsLeftRef = useRef(secondsLeft);
+  secondsLeftRef.current = secondsLeft;
+
+  const reqQuiz = params.get("quizId");
+
+  const applyQuizLoaded = useCallback((quiz: QuizSummary, attempt: QuizAttempt | null) => {
+    setActiveQuiz(quiz);
+    setLatestAttempt(attempt);
+    setQIdx(0);
+    setAnswers({});
+    setChecked(false);
+    const secs = quiz.time_limit_sec || 0;
+    setSecondsLeft(secs);
+    deadlineRef.current = secs > 0 ? Date.now() + secs * 1000 : null;
+  }, []);
 
   const loadQuiz = useCallback(async (quizId: string) => {
     const reqId = ++quizReqIdRef.current;
     try {
       const res = await getQuizAttempt(quizId);
       if (reqId !== quizReqIdRef.current) return;
-      setActiveQuiz(res.quiz);
-      setLatestAttempt(res.attempt ?? null);
-      setQIdx(0);
-      setAnswers({});
-      setChecked(false);
-      setSecondsLeft(res.quiz.time_limit_sec || 0);
+      applyQuizLoaded(res.quiz, res.attempt ?? null);
     } catch (err) {
       if (reqId !== quizReqIdRef.current) return;
       toast((err as Error).message, "error");
     }
-  }, [toast]);
+  }, [applyQuizLoaded, toast]);
 
   const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
     try {
-      const [dRes, qRes, aRes] = await Promise.all([
-        listDocuments({ status: "ready" }),
-        listQuizSummaries(),
-        listQuizAttempts(),
-      ]);
-      setDocs(dRes.documents);
-      setQuizzes(qRes);
-
-      const reqQuiz = params.get("quizId");
       if (reqQuiz) {
-        await loadQuiz(reqQuiz);
-      } else if (qRes[0]) {
-        await loadQuiz(qRes[0].id);
-      } else if (aRes.attempts[0]) {
-        setLatestAttempt(aRes.attempts[0]);
+        const [dRes, qRes, activeRes] = await Promise.all([
+          listDocuments({ status: "ready" }),
+          listQuizSummaries(),
+          getQuizAttempt(reqQuiz).catch(() => null),
+        ]);
+        setDocs(dRes.documents);
+        setQuizzes(qRes);
+        if (activeRes) {
+          applyQuizLoaded(activeRes.quiz, activeRes.attempt ?? null);
+        } else if (qRes[0]) {
+          await loadQuiz(qRes[0].id);
+        }
+      } else {
+        const [dRes, quizBranch] = await Promise.all([
+          listDocuments({ status: "ready" }),
+          listQuizSummaries().then(async (qRes) => {
+            if (qRes[0]) {
+              const activeRes = await getQuizAttempt(qRes[0].id).catch(() => null);
+              return { qRes, activeRes, latestAttempt: null as QuizAttempt | null };
+            }
+            const aRes = await listQuizAttempts().catch(() => ({ attempts: [] as QuizAttempt[] }));
+            return { qRes, activeRes: null, latestAttempt: aRes.attempts[0] ?? null };
+          }),
+        ]);
+        setDocs(dRes.documents);
+        setQuizzes(quizBranch.qRes);
+        if (quizBranch.activeRes) {
+          applyQuizLoaded(quizBranch.activeRes.quiz, quizBranch.activeRes.attempt ?? null);
+        } else if (quizBranch.latestAttempt) {
+          setLatestAttempt(quizBranch.latestAttempt);
+        }
       }
     } catch (err) {
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Failed to load quizzes";
+      setLoadError(msg);
+      toast(msg, "error");
+    } finally {
+      setLoading(false);
     }
-  }, [params, loadQuiz, toast]);
+  }, [reqQuiz, applyQuizLoaded, loadQuiz, toast]);
 
   useEffect(() => {
     void loadInitial();
@@ -127,21 +165,57 @@ function QuizInner() {
 
   useEffect(() => {
     if (!isQuizTimed) return;
-    const t = setInterval(() => {
-      setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
-    }, 1000);
-    return () => clearInterval(t);
+    if (deadlineRef.current === null) {
+      deadlineRef.current = Date.now() + secondsLeftRef.current * 1000;
+    }
+    let timerId: number | null = null;
+
+    const syncRemaining = () => {
+      if (deadlineRef.current === null) return;
+      const next = Math.max(0, Math.ceil((deadlineRef.current - Date.now()) / 1000));
+      setSecondsLeft(next);
+    };
+
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const startTimer = () => {
+      stopTimer();
+      if (document.visibilityState !== "visible") return;
+      syncRemaining();
+      timerId = window.setInterval(syncRemaining, 1000);
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState !== "visible") {
+        stopTimer();
+      } else {
+        startTimer();
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    startTimer();
+    return () => {
+      stopTimer();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [isQuizTimed]);
 
   const handleGenerate = async () => {
-    if (creating) return;
+    if (actionRef.current) return;
+    const docIds = selectedDocId === "all" ? docs.map((d) => d.id) : [selectedDocId];
+    if (docIds.length === 0) {
+      toast("Upload and index a PDF before generating a quiz.", "info");
+      return;
+    }
+    actionRef.current = true;
     setCreating(true);
     try {
-      const docIds = selectedDocId === "all" ? docs.map((d) => d.id) : [selectedDocId];
-      if (docIds.length === 0) {
-        toast("Upload and index a PDF before generating a quiz.", "info");
-        return;
-      }
       const res = await generateQuiz({
         document_ids: docIds,
         count,
@@ -149,22 +223,19 @@ function QuizInner() {
         quiz_type: quizType,
       });
       setQuizzes((p) => [res.quiz, ...p.filter((q) => q.id !== res.quiz.id)]);
-      setActiveQuiz(res.quiz);
-      setLatestAttempt(null);
-      setQIdx(0);
-      setAnswers({});
-      setChecked(false);
-      setSecondsLeft(res.quiz.time_limit_sec || 0);
+      applyQuizLoaded(res.quiz, null);
       toast(`Quiz ready (${res.quiz.question_count} questions)`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setCreating(false);
     }
   };
 
   const handleSubmit = async () => {
-    if (!activeQuiz || submitting) return;
+    if (!activeQuiz || actionRef.current) return;
+    actionRef.current = true;
     setSubmitting(true);
     try {
       const res = await submitQuiz(activeQuiz.id, answers, activeQuiz);
@@ -197,32 +268,30 @@ function QuizInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setSubmitting(false);
     }
   };
 
   const handleRetakeWrong = async () => {
-    if (!latestAttempt || retaking || latestAttempt.score_pct >= 100 || latestAttempt.correct_count >= latestAttempt.total_count) return;
+    if (!latestAttempt || actionRef.current || latestAttempt.score_pct >= 100 || latestAttempt.correct_count >= latestAttempt.total_count) return;
+    actionRef.current = true;
     setRetaking(true);
     try {
       const res = await generateWeakAreasQuiz();
-      setActiveQuiz(res.quiz);
-      setLatestAttempt(null);
       setQuizzes((p) => [res.quiz, ...p.filter((q) => q.id !== res.quiz.id)]);
-      setQIdx(0);
-      setAnswers({});
-      setChecked(false);
-      setSecondsLeft(res.quiz.time_limit_sec || 0);
+      applyQuizLoaded(res.quiz, null);
       toast("Loaded a practice quiz for your weak areas!", "success");
     } catch (err) {
       toast((err as Error).message, "info");
     } finally {
+      actionRef.current = false;
       setRetaking(false);
     }
   };
 
   const handleSaveMistakes = async () => {
-    if (!latestAttempt || savingMistakes) return;
+    if (!latestAttempt || actionRef.current) return;
     const mistakes = (latestAttempt.review_details || []).filter((item) => !item.is_correct);
     const lines = [
       `Scored **${latestAttempt.score_pct}%** (${latestAttempt.correct_count}/${latestAttempt.total_count} correct).`,
@@ -241,6 +310,7 @@ function QuizInner() {
     } else {
       lines.push("", "No mistakes recorded — every graded question was answered correctly.");
     }
+    actionRef.current = true;
     setSavingMistakes(true);
     try {
       await createSavedNote({
@@ -252,6 +322,7 @@ function QuizInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setSavingMistakes(false);
     }
   };
@@ -314,7 +385,20 @@ function QuizInner() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Live Quiz Card */}
         <div className="lg:col-span-6 ios-card p-6 flex flex-col justify-between space-y-5">
-          {!currentQ || !activeQuiz ? (
+          {loading ? (
+            <div className="h-56 animate-pulse rounded-2xl bg-[var(--bg-secondary)]" />
+          ) : loadError && !activeQuiz ? (
+            <div className="py-12 text-center space-y-3">
+              <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => void loadInitial()}
+                className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+              >
+                Retry
+              </button>
+            </div>
+          ) : !currentQ || !activeQuiz ? (
             <div className="py-16 text-center space-y-2">
               <ListChecks className="mx-auto h-10 w-10 text-[var(--accent)]" />
               <p className="font-semibold">Click New Quiz to start practicing</p>
@@ -554,7 +638,8 @@ function QuizInner() {
               <button
                 disabled={deletingQuizId === q.id}
                 onClick={async () => {
-                  if (!window.confirm(`Delete quiz “${q.title}”?`)) return;
+                  if (deleteRef.current || !window.confirm(`Delete quiz “${q.title}”?`)) return;
+                  deleteRef.current = true;
                   setDeletingQuizId(q.id);
                   try {
                     await deleteQuiz(q.id);
@@ -568,6 +653,7 @@ function QuizInner() {
                   } catch (err) {
                     toast((err as Error).message, "error");
                   } finally {
+                    deleteRef.current = false;
                     setDeletingQuizId(null);
                   }
                 }}

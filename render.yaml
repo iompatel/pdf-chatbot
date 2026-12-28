@@ -11,7 +11,7 @@ services:
     plan: free
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /health
+    healthCheckPath: /livez
     autoDeployTrigger: commit
     envVars:
       - key: ENVIRONMENT
@@ -44,6 +44,22 @@ services:
         value: https://pdf-chatbot-web.pdfchatbot5.workers.dev
       - key: CORS_ORIGINS
         value: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+      - key: ADMIN_LOGIN_ENABLED
+        value: "true"
+      - key: ADMIN_SECRET_KEY
+        generateValue: true
+      - key: ADMIN_FRONTEND_URL
+        value: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+      - key: ADMIN_CORS_ORIGINS
+        value: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+      - key: ADMIN_ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "15"
+      - key: ADMIN_SESSION_EXPIRE_HOURS
+        value: "8"
+      - key: ADMIN_REQUIRE_MFA
+        value: "true"
+      - key: ADMIN_IMPERSONATION_ENABLED
+        value: "false"
       - key: DATABASE_URL
         sync: false
       - key: STORAGE_BACKEND

@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { FileText, Megaphone, MessageSquareWarning, Plus, Trash2 } from "lucide-react";
-import { useToast } from "@/components/providers";
+import { FileText, Megaphone, MessageSquareWarning, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { useToast } from "@/components/AdminProviders";
 import {
   createAdminAnnouncement,
   createPromptTemplate,
@@ -14,7 +14,7 @@ import {
   listPromptTemplates,
   testProvider,
   updateAdminFeedback,
-} from "@/lib/backend";
+} from "@/lib/admin-backend";
 import { cn } from "@/lib/utils";
 
 export default function AdminAiPage() {
@@ -24,6 +24,8 @@ export default function AdminAiPage() {
   const [announcements, setAnnouncements] = useState<Array<Record<string, unknown>>>([]);
   const [plans, setPlans] = useState<Array<Record<string, unknown>>>([]);
   const [notesById, setNotesById] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
   const [tpl, setTpl] = useState({ slug: "", title: "", category: "general", body: "" });
   const [ann, setAnn] = useState({ title: "", body: "", severity: "info" });
@@ -32,17 +34,19 @@ export default function AdminAiPage() {
   const [busyFeedbackId, setBusyFeedbackId] = useState<string | null>(null);
   const [savingTpl, setSavingTpl] = useState(false);
   const [savingAnn, setSavingAnn] = useState(false);
-  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
   const reqIdRef = useRef(0);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh = false) => {
     const reqId = ++reqIdRef.current;
+    if (fresh) setRefreshing(true);
+    const opts = fresh ? { fresh: true } : undefined;
     const labels = ["feedback", "prompt templates", "announcements", "plans"];
     const results = await Promise.allSettled([
-      listAdminFeedback(),
-      listPromptTemplates(),
-      listAdminAnnouncements(),
-      listAdminPlans(),
+      listAdminFeedback(opts),
+      listPromptTemplates(opts),
+      listAdminAnnouncements(opts),
+      listAdminPlans(opts),
     ]);
     if (reqId !== reqIdRef.current) return;
     const errors: string[] = [];
@@ -55,13 +59,18 @@ export default function AdminAiPage() {
     if (results[3].status === "fulfilled") setPlans(results[3].value.items || []);
     else errors.push(`Failed to load ${labels[3]}: ${(results[3].reason as Error)?.message || "error"}`);
     setLoadErrors(errors);
+    setLoading(false);
+    setRefreshing(false);
     if (errors.length > 0) {
       toast(errors[0], "error");
     }
   }, [toast]);
 
   useEffect(() => {
-    void load();
+    void load(false);
+    return () => {
+      reqIdRef.current += 1;
+    };
   }, [load]);
 
   const feedbackNote = async (id: string, status: string) => {
@@ -82,16 +91,37 @@ export default function AdminAiPage() {
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 lg:px-8 space-y-5">
-      <div>
-        <h1 className="text-[32px] sm:text-[36px] font-bold tracking-[-0.03em] leading-tight">AI, Plans &amp; Announcements</h1>
-        <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">Provider health, prompt templates, feedback triage, plans, and announcements.</p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-[32px] sm:text-[36px] font-bold tracking-[-0.03em] leading-tight">AI, Plans &amp; Announcements</h1>
+          <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">Provider health, prompt templates, feedback triage, plans, and announcements.</p>
+        </div>
+        <button
+          type="button"
+          disabled={loading || refreshing}
+          onClick={() => void load(true)}
+          className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50"
+        >
+          <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
+          Refresh
+        </button>
       </div>
 
       {loadErrors.length > 0 ? (
-        <div className="rounded-2xl border border-[var(--danger)]/25 bg-[var(--danger-soft)] px-4 py-3 text-[12.5px] text-[var(--danger)] space-y-1">
-          {loadErrors.map((errMsg, idx) => (
-            <p key={idx}>{errMsg}</p>
-          ))}
+        <div className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-[var(--danger)]/25 bg-[var(--danger-soft)] px-4 py-3 text-[12.5px] text-[var(--danger)]">
+          <div className="space-y-1">
+            {loadErrors.map((errMsg, idx) => (
+              <p key={idx}>{errMsg}</p>
+            ))}
+          </div>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void load(true)}
+            className="ios-btn-secondary shrink-0 rounded-full px-3.5 py-1 text-[12px] font-semibold disabled:opacity-50"
+          >
+            Retry
+          </button>
         </div>
       ) : null}
 
@@ -102,6 +132,7 @@ export default function AdminAiPage() {
             key={kind}
             disabled={testingKind !== null}
             onClick={async () => {
+              if (testingKind !== null) return;
               setTestingKind(kind);
               try {
                 const res = await testProvider(kind);
@@ -168,7 +199,11 @@ export default function AdminAiPage() {
               </div>
               );
             })}
-            {feedback.length === 0 ? <p className="px-4 py-8 text-center text-[12.5px] text-[var(--text-tertiary)]">No feedback yet.</p> : null}
+            {feedback.length === 0 ? (
+              <p className="px-4 py-8 text-center text-[12.5px] text-[var(--text-tertiary)]">
+                {loading ? "Loading feedback…" : "No feedback yet."}
+              </p>
+            ) : null}
           </div>
         </section>
 
@@ -180,6 +215,7 @@ export default function AdminAiPage() {
             <div className="max-h-[30vh] divide-y divide-[var(--separator)] overflow-y-auto">
               {templates.map((t) => {
                 const tid = String(t.id);
+                const dKey = `tpl:${tid}`;
                 return (
                 <div key={tid} className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]">
                   <div className="min-w-0">
@@ -187,18 +223,19 @@ export default function AdminAiPage() {
                     <p className="truncate text-[11px] text-[var(--text-tertiary)]">{String(t.slug || "")} · {String(t.category || "")}</p>
                   </div>
                   <button
-                    disabled={deletingId === tid}
+                    disabled={deletingKey !== null}
                     onClick={async () => {
+                      if (deletingKey !== null) return;
                       if (!window.confirm(`Delete prompt template “${String(t.title || t.slug || "")}”?`)) return;
-                      setDeletingId(tid);
+                      setDeletingKey(dKey);
                       try {
                         await deletePromptTemplate(tid);
-                        await load();
+                        await load(true);
                         toast("Template deleted", "info");
                       } catch (err) {
                         toast((err as Error).message, "error");
                       } finally {
-                        setDeletingId(null);
+                        setDeletingKey(null);
                       }
                     }}
                     aria-label={`Delete template ${String(t.title || t.slug || "")}`}
@@ -209,7 +246,11 @@ export default function AdminAiPage() {
                 </div>
                 );
               })}
-              {templates.length === 0 ? <p className="px-4 py-5 text-center text-[12px] text-[var(--text-tertiary)]">No prompt templates yet.</p> : null}
+              {templates.length === 0 ? (
+                <p className="px-4 py-5 text-center text-[12px] text-[var(--text-tertiary)]">
+                  {loading ? "Loading templates…" : "No prompt templates yet."}
+                </p>
+              ) : null}
             </div>
             <form
               onSubmit={async (e) => {
@@ -262,6 +303,7 @@ export default function AdminAiPage() {
             <div className="max-h-[26vh] divide-y divide-[var(--separator)] overflow-y-auto">
               {announcements.map((a) => {
                 const aid = String(a.id);
+                const dKey = `ann:${aid}`;
                 return (
                 <div key={aid} className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]">
                   <div className="min-w-0">
@@ -269,18 +311,19 @@ export default function AdminAiPage() {
                     <p className="truncate text-[11px] text-[var(--text-tertiary)]">{String(a.severity || "info")} · {a.is_active === false ? "inactive" : "active"}</p>
                   </div>
                   <button
-                    disabled={deletingId === aid}
+                    disabled={deletingKey !== null}
                     onClick={async () => {
+                      if (deletingKey !== null) return;
                       if (!window.confirm(`Delete announcement “${String(a.title || "")}”?`)) return;
-                      setDeletingId(aid);
+                      setDeletingKey(dKey);
                       try {
                         await deleteAdminAnnouncement(aid);
-                        await load();
+                        await load(true);
                         toast("Announcement deleted", "info");
                       } catch (err) {
                         toast((err as Error).message, "error");
                       } finally {
-                        setDeletingId(null);
+                        setDeletingKey(null);
                       }
                     }}
                     aria-label={`Delete announcement ${String(a.title || "")}`}
@@ -291,7 +334,11 @@ export default function AdminAiPage() {
                 </div>
                 );
               })}
-              {announcements.length === 0 ? <p className="px-4 py-5 text-center text-[12px] text-[var(--text-tertiary)]">No announcements yet.</p> : null}
+              {announcements.length === 0 ? (
+                <p className="px-4 py-5 text-center text-[12px] text-[var(--text-tertiary)]">
+                  {loading ? "Loading announcements…" : "No announcements yet."}
+                </p>
+              ) : null}
             </div>
             <form
               onSubmit={async (e) => {
@@ -335,7 +382,11 @@ export default function AdminAiPage() {
       <section className="ios-card overflow-hidden">
         <p className="border-b border-[var(--separator)] px-4 py-3 text-[11px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Plans ({plans.length})</p>
         <div className="divide-y divide-[var(--separator)]">
-          {plans.map((p) => (
+          {plans.length === 0 ? (
+            <p className="px-4 py-6 text-center text-[12.5px] text-[var(--text-tertiary)]">
+              {loading ? "Loading plans…" : "No plans found."}
+            </p>
+          ) : plans.map((p) => (
             <div key={String(p.id || p.slug)} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-[13px]">
               <div>
                 <p className="font-semibold">{String(p.name || "")}</p>

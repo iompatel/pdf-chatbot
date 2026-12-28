@@ -27,10 +27,28 @@ def _sentences(text: str) -> list[str]:
     return out
 
 
+_MAX_SCAN_CHARS = 200_000
+_MAX_SUMMARY_SCAN_CHARS = 6_000
+
+
 def build_insights(chunks: list[Any], *, title: str = "Document") -> dict[str, Any]:
     """Extractive summary, key numbers/dates/entities, and starter questions."""
-    all_text = "\n\n".join(getattr(chunk, "content", "") or "" for chunk in chunks)
-    sentences = _sentences(all_text)
+    parts: list[str] = []
+    total_chars = 0
+    for chunk in chunks:
+        content = getattr(chunk, "content", "") or ""
+        if not content:
+            continue
+        remaining = _MAX_SCAN_CHARS - total_chars
+        if remaining <= 0:
+            break
+        if len(content) > remaining:
+            parts.append(content[:remaining])
+            break
+        parts.append(content)
+        total_chars += len(content) + 2
+    all_text = "\n\n".join(parts)
+    sentences = _sentences(all_text[:_MAX_SUMMARY_SCAN_CHARS])
     if not sentences:
         summary = " ".join(all_text.split())[:600]
     else:

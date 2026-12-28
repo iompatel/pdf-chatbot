@@ -42,23 +42,31 @@ def admin_list_shares(
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
-    stmt = select(ShareLink, User).join(User, User.id == ShareLink.owner_id)
+    filters = []
     visibility = manageable_owner_clause(actor, ShareLink.owner_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
-        stmt = stmt.where(or_(User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\")))
+        filters.append(or_(User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\")))
     if resource_type:
-        stmt = stmt.where(ShareLink.resource_type == resource_type)
+        filters.append(ShareLink.resource_type == resource_type)
     now = utcnow()
     if active is True:
-        stmt = stmt.where(ShareLink.revoked_at.is_(None), or_(ShareLink.expires_at.is_(None), ShareLink.expires_at > now))
+        filters.extend([ShareLink.revoked_at.is_(None), or_(ShareLink.expires_at.is_(None), ShareLink.expires_at > now)])
     elif active is False:
-        stmt = stmt.where(or_(ShareLink.revoked_at.is_not(None), ShareLink.expires_at <= now))
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        filters.append(or_(ShareLink.revoked_at.is_not(None), ShareLink.expires_at <= now))
+    total = int(
+        db.scalar(select(func.count(ShareLink.id)).join(User, User.id == ShareLink.owner_id).where(*filters))
+        or 0
+    )
     rows = db.execute(
-        stmt.order_by(ShareLink.created_at.desc()).limit(limit).offset(offset)
+        select(ShareLink, User.id, User.email, User.full_name)
+        .join(User, User.id == ShareLink.owner_id)
+        .where(*filters)
+        .order_by(ShareLink.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     return {
         "items": [
@@ -66,7 +74,7 @@ def admin_list_shares(
                 "id": link.id,
                 "resource_type": link.resource_type,
                 "resource_id": link.resource_id,
-                "owner": {"id": owner.id, "email": owner.email, "full_name": owner.full_name},
+                "owner": {"id": uid, "email": uemail, "full_name": ufull_name},
                 "has_password": bool(link.password_hash),
                 "expires_at": iso(link.expires_at),
                 "revoked_at": iso(link.revoked_at),
@@ -74,7 +82,7 @@ def admin_list_shares(
                 "created_at": iso(link.created_at),
                 "active": link.revoked_at is None and (link.expires_at is None or link.expires_at > now),
             }
-            for link, owner in rows
+            for link, uid, uemail, ufull_name in rows
         ],
         "total": total,
         "limit": limit,
@@ -120,21 +128,35 @@ def admin_list_decks(
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
-    stmt = select(FlashcardDeck, User).join(User, User.id == FlashcardDeck.user_id)
+    filters = []
     visibility = manageable_owner_clause(actor, FlashcardDeck.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
-        stmt = stmt.where(
-            or_(FlashcardDeck.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\"))
+        filters.append(
+            or_(
+                FlashcardDeck.title.ilike(needle, escape="\\"),
+                User.email.ilike(needle, escape="\\"),
+                User.full_name.ilike(needle, escape="\\"),
+            )
         )
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
-    rows = db.execute(stmt.order_by(FlashcardDeck.updated_at.desc()).limit(limit).offset(offset)).all()
+    total = int(
+        db.scalar(select(func.count(FlashcardDeck.id)).join(User, User.id == FlashcardDeck.user_id).where(*filters))
+        or 0
+    )
+    rows = db.execute(
+        select(FlashcardDeck, User.id, User.email, User.full_name)
+        .join(User, User.id == FlashcardDeck.user_id)
+        .where(*filters)
+        .order_by(FlashcardDeck.updated_at.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
     counts = dict(
         db.execute(
             select(Flashcard.deck_id, func.count(Flashcard.id))
-            .where(Flashcard.deck_id.in_([deck.id for deck, _ in rows]))
+            .where(Flashcard.deck_id.in_([deck.id for deck, *_ in rows]))
             .group_by(Flashcard.deck_id)
         ).all()
     ) if rows else {}
@@ -145,12 +167,12 @@ def admin_list_decks(
                 "title": deck.title,
                 "description": deck.description,
                 "document_id": deck.document_id,
-                "owner": {"id": owner.id, "email": owner.email, "full_name": owner.full_name},
+                "owner": {"id": uid, "email": uemail, "full_name": ufull_name},
                 "card_count": int(counts.get(deck.id, 0)),
                 "created_at": iso(deck.created_at),
                 "updated_at": iso(deck.updated_at),
             }
-            for deck, owner in rows
+            for deck, uid, uemail, ufull_name in rows
         ],
         "total": total,
         "limit": limit,

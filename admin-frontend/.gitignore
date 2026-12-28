@@ -1,0 +1,12 @@
+node_modules
+.next
+.vinext
+.cloudflare
+.wrangler
+dist
+out
+.env
+.env.local
+.env*.local
+*.tsbuildinfo
+next-env.d.ts

@@ -102,7 +102,7 @@ def list_saved(
     if folder and folder.strip():
         stmt = stmt.where(SavedNote.folder == folder.strip())
 
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    total = int(db.scalar(stmt.with_only_columns(func.count(SavedNote.id)).order_by(None)) or 0)
     notes = list(
         db.scalars(
             stmt.order_by(SavedNote.created_at.desc(), SavedNote.id.desc())
@@ -110,7 +110,21 @@ def list_saved(
             .offset(offset)
         ).all()
     )
-    available = _available_docs(db, user.id)
+    cited_doc_ids = {
+        str(cit.get("document_id"))
+        for note in notes
+        for cit in (note.citations_json or [])
+        if isinstance(cit, dict) and cit.get("document_id")
+    }
+    available: set[str] = set()
+    if cited_doc_ids:
+        available = set(
+            db.scalars(
+                select(Document.id).where(
+                    accessible_documents_clause(user.id), Document.id.in_(cited_doc_ids)
+                )
+            ).all()
+        )
     items = [saved_out(n, available_doc_ids=available) for n in notes]
     return {"items": items, "total": total, "limit": limit, "offset": offset, "tags": all_tags}
 

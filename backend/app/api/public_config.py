@@ -32,18 +32,20 @@ def _viewer_role(db: Session, request: Request) -> str | None:
     payload = decode_access_token(token)
     if not payload:
         return None
-    session = db.get(UserSession, payload.get("sid"))
-    if (
-        session is None
-        or session.user_id != payload.get("sub")
-        or session.revoked_at is not None
-        or session.expires_at <= utcnow()
-    ):
+    row = db.execute(
+        select(User.role)
+        .join(UserSession, UserSession.user_id == User.id)
+        .where(
+            UserSession.id == payload.get("sid"),
+            UserSession.user_id == payload.get("sub"),
+            UserSession.revoked_at.is_(None),
+            UserSession.expires_at > utcnow(),
+            User.status == "active",
+        )
+    ).one_or_none()
+    if row is None:
         return None
-    user = db.get(User, payload["sub"])
-    if user is None or (user.status or "active") != "active":
-        return None
-    return user.role or "user"
+    return row[0] or "user"
 
 
 @router.get("/config/public")

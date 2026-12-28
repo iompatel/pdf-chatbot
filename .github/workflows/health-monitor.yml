@@ -1,0 +1,63 @@
+name: Health & LLM Monitor Agent
+
+on:
+  schedule:
+    # Daily morning digest at 09:00 AM IST (03:30 UTC)
+    - cron: "30 3 * * *"
+    # Additional silent checks every 6 hours (alerts by email only on issue/switch)
+    - cron: "30 9,15,21 * * *"
+  workflow_dispatch:
+    inputs:
+      report_mode:
+        description: "Email mode: 'always' sends a summary even when healthy; 'failures' alerts only on WARN/FAIL/switch"
+        required: false
+        default: "always"
+        type: choice
+        options:
+          - always
+          - failures
+
+permissions:
+  contents: read
+
+concurrency:
+  group: health-monitor-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    name: Check API, DB, Storage, Workers & LLM Model
+    # Safety guard: never run scheduled monitor inside third-party forks.
+    if: github.repository == 'iompatel/pdf-chatbot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run health & LLM monitor
+        env:
+          API_URL: ${{ vars.API_PROXY_TARGET || 'https://pdf-chatbot-api-2qym.onrender.com' }}
+          WEB_URL: ${{ vars.FRONTEND_URL || 'https://pdf-chatbot-web.pdfchatbot5.workers.dev' }}
+          ADMIN_URL: ${{ vars.ADMIN_FRONTEND_URL || 'https://pdf-chatbot-admin.pdfchatbot5.workers.dev' }}
+          LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://integrate.api.nvidia.com/v1' }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+          LLM_FALLBACK_MODELS: ${{ vars.LLM_FALLBACK_MODELS || '' }}
+          LLM_AUTO_SWITCH: ${{ vars.LLM_AUTO_SWITCH || 'false' }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT || '587' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          SMTP_TO: ${{ secrets.SMTP_TO }}
+          SMTP_TLS: ${{ secrets.SMTP_TLS || 'true' }}
+          REPORT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.report_mode || (github.event.schedule == '30 3 * * *' && 'always' || 'failures') }}
+        run: python3 scripts/health_monitor.py

@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import lru_cache
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -28,6 +29,7 @@ _rag_durations: dict[tuple[str, str], float] = defaultdict(float)
 _rag_events: dict[str, int] = defaultdict(int)
 
 
+@lru_cache(maxsize=1024)
 def normalize_metric_path(path: str) -> str:
     """Collapse identifier-like path segments so metric label cardinality stays bounded."""
     parts = []
@@ -187,8 +189,11 @@ class ObservabilityMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
-        incoming_id = headers.get("x-request-id", "").strip()
+        incoming_id = ""
+        for raw_key, raw_value in scope.get("headers", []):
+            if raw_key.lower() == b"x-request-id":
+                incoming_id = raw_value.decode("latin-1").strip()
+                break
         request_id = incoming_id if _REQUEST_ID_RE.fullmatch(incoming_id) else uuid.uuid4().hex[:16]
         scope.setdefault("state", {})["request_id"] = request_id
         started = time.perf_counter()
@@ -200,9 +205,12 @@ class ObservabilityMiddleware:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = int(message.get("status", 500))
-                existing = {k.lower() for k, _ in message.get("headers", [])}
-                if b"x-request-id" not in existing:
-                    message.setdefault("headers", []).append((b"x-request-id", request_id.encode("latin-1")))
+                raw_headers = message.get("headers")
+                if raw_headers is None:
+                    raw_headers = []
+                    message["headers"] = raw_headers
+                if not any(k.lower() == b"x-request-id" for k, _ in raw_headers):
+                    raw_headers.append((b"x-request-id", request_id.encode("latin-1")))
             await send(message)
 
         try:
@@ -210,11 +218,14 @@ class ObservabilityMiddleware:
         finally:
             duration = time.perf_counter() - started
             # Normalize IDs out of the label so path cardinality stays bounded.
-            label_path = normalize_metric_path(path if len(path) < 120 else "/<long-path>")
             if status_code in {404, 405}:
                 label_path = "/{not_found}"
+            elif len(path) < 120:
+                label_path = normalize_metric_path(path)
+            else:
+                label_path = "/<long-path>"
             observe_request(method, label_path, status_code, duration)
-            if path not in {"/metrics", "/health"}:
+            if path not in {"/metrics", "/health", "/livez"}:
                 event_payload = {
                     "event": "request",
                     "request_id": request_id,

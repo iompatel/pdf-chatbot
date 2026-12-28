@@ -51,6 +51,7 @@ from app.models import (
     ApiKey,
     EmailVerificationToken,
     PasswordResetToken,
+    STAFF_ROLES,
     User,
     UserMfa,
     UserSession,
@@ -71,6 +72,7 @@ from app.schemas import (
     VerifyEmailRequest,
 )
 from app.serializers import storage_used_bytes, user_out
+from app.services.audit import record_audit
 from app.services.email import send_password_reset_email, send_verification_email
 from app.services.mfa import consume_recovery_code, verify_totp_step
 from app.services.runtime_config import decrypt_secret, get_setting
@@ -364,6 +366,22 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password. Please check your details and try again.",
         )
+    if (user.role or "user") in STAFF_ROLES:
+        # Staff accounts cannot sign in on the public user frontend (generic 401 prevents role leakage).
+        record_audit(
+            db,
+            actor=user,
+            action="auth.staff_blocked_public_login",
+            target_type="user",
+            target_id=user.id,
+            after={"channel": "password"},
+            request=request,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password. Please check your details and try again.",
+        )
     if (getattr(user, "status", "active") or "active") != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -435,11 +453,17 @@ def refresh(
             session.last_used_at = now
             db.commit()
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=SESSION_EXPIRED_DETAIL)
-    elif is_mfa_enforced_for(db, user) and not has_enabled_mfa(db, user.id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Two-factor authentication must be enabled for your role before continuing.",
-        )
+    else:
+        if (user.role or "user") in STAFF_ROLES:
+            session.revoked_at = now
+            session.last_used_at = now
+            db.commit()
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=SESSION_EXPIRED_DETAIL)
+        if is_mfa_enforced_for(db, user) and not has_enabled_mfa(db, user.id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Two-factor authentication must be enabled for your role before continuing.",
+            )
 
     # Rotate atomically: only the request that revokes the old session may issue a new one.
     rotated = db.execute(
@@ -546,19 +570,19 @@ def forgot_password(
     enforce_rate_limit(request, "auth:forgot:email", 5, 900, suffix=email)
     generic = "If an account exists for that email, we've sent a password reset link."
     user = db.scalar(select(User).where(User.email == email))
-    if user is None or (user.status or "active") in {"suspended", "deleted"}:
+    if user is None or (user.status or "active") in {"suspended", "deleted"} or (user.role or "user") in STAFF_ROLES:
         return {"message": generic}
 
     now = utcnow()
     # Invalidate any older unused reset tokens for this account.
-    previous = db.scalars(
-        select(PasswordResetToken).where(
+    db.execute(
+        update(PasswordResetToken)
+        .where(
             PasswordResetToken.user_id == user.id,
             PasswordResetToken.used_at.is_(None),
         )
-    ).all()
-    for old in previous:
-        old.used_at = now
+        .values(used_at=now)
+    )
 
     token = generate_token(32)
     db.add(
@@ -644,14 +668,14 @@ def request_email_verification(
     if user.email_verified:
         return {"message": "Your email address is already verified.", "email_verified": True}
     now = utcnow()
-    previous = db.scalars(
-        select(EmailVerificationToken).where(
+    db.execute(
+        update(EmailVerificationToken)
+        .where(
             EmailVerificationToken.user_id == user.id,
             EmailVerificationToken.used_at.is_(None),
         )
-    ).all()
-    for row in previous:
-        row.used_at = now
+        .values(used_at=now)
+    )
     token = generate_token(32)
     db.add(
         EmailVerificationToken(
@@ -756,7 +780,7 @@ def mfa_challenge(
             detail="Your two-factor verification challenge has expired. Please sign in again.",
         )
     user = db.get(User, str(decoded["sub"]))
-    if user is None:
+    if user is None or (user.role or "user") in STAFF_ROLES:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Your two-factor verification challenge is no longer valid. Please sign in again.",
@@ -960,6 +984,21 @@ def firebase_login(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=account_status_detail(user.status),
+            )
+        if (user.role or "user") in STAFF_ROLES:
+            record_audit(
+                db,
+                actor=user,
+                action="auth.staff_blocked_public_login",
+                target_type="user",
+                target_id=user.id,
+                after={"channel": "firebase"},
+                request=request,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unable to sign in with this account here.",
             )
         if not user.email_verified:
             raise HTTPException(
@@ -1176,6 +1215,21 @@ def _google_exchange_code(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=account_status_detail(user.status),
+            )
+        if (user.role or "user") in STAFF_ROLES:
+            record_audit(
+                db,
+                actor=user,
+                action="auth.staff_blocked_public_login",
+                target_type="user",
+                target_id=user.id,
+                after={"channel": "google_oauth"},
+                request=request,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unable to sign in with this account here.",
             )
         if not user.email_verified:
             raise HTTPException(

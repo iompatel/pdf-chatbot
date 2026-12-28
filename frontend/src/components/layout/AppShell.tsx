@@ -1,16 +1,14 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { AnimatePresence, motion } from "motion/react";
 import {
   Activity,
   Bell,
   Bookmark,
   Clock,
   Code2,
-  Cpu,
   Files,
   Folder,
   GitCompareArrows,
@@ -30,11 +28,80 @@ import {
 import { useAuth, useTheme, useToast } from "@/components/providers";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import CommandButton from "@/components/kokonutui/command-button";
-import ProfileDropdown from "@/components/kokonutui/profile-dropdown";
 import { createConversation, listActivities, listCollections, listConversations, listDocuments } from "@/lib/backend";
 import type { ActivityItem, Collection, ConversationSummary, PdfDocument } from "@/lib/types";
-import { canAccessAdminPath } from "@/lib/permissions";
 import { cn, formatRelativeTime, getInitials, safeHttpUrl } from "@/lib/utils";
+
+const ProfileDropdown = lazy(() => import("@/components/kokonutui/profile-dropdown"));
+
+const SHELL_VISIBILITY_STALE_MS = 60_000;
+const ACTIVITY_OPEN_STALE_MS = 20_000;
+
+function RouteTransition({
+  routeKey,
+  className,
+  children,
+}: {
+  routeKey: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const firstMountRef = useRef(true);
+  const [entered, setEntered] = useState(true);
+
+  useEffect(() => {
+    if (firstMountRef.current) {
+      firstMountRef.current = false;
+      return;
+    }
+    setEntered(false);
+    const raf = window.requestAnimationFrame(() => setEntered(true));
+    return () => window.cancelAnimationFrame(raf);
+  }, [routeKey]);
+
+  return (
+    <div
+      style={{
+        transition: entered
+          ? "opacity 180ms cubic-bezier(0.23, 1, 0.32, 1), transform 200ms cubic-bezier(0.23, 1, 0.32, 1)"
+          : "none",
+      }}
+      className={cn(className, entered ? "translate-y-0 opacity-100" : "translate-y-1.5 opacity-0")}
+    >
+      {children}
+    </div>
+  );
+}
+
+function PopoverSurface({
+  className,
+  style,
+  children,
+  ...rest
+}: React.ComponentProps<"div">) {
+  const [entered, setEntered] = useState(false);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => setEntered(true));
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
+
+  return (
+    <div
+      {...rest}
+      style={{
+        transition: "opacity 160ms cubic-bezier(0.23, 1, 0.32, 1), transform 180ms cubic-bezier(0.23, 1, 0.32, 1)",
+        ...style,
+      }}
+      className={cn(
+        className,
+        entered ? "translate-y-0 scale-100 opacity-100" : "translate-y-1.5 scale-[0.97] opacity-0",
+      )}
+    >
+      {children}
+    </div>
+  );
+}
 
 const USER_NAV = [
   { href: "/dashboard", label: "Home", icon: Home },
@@ -51,17 +118,6 @@ const USER_NAV = [
   { href: "/workspaces", label: "Workspaces", icon: Users },
   { href: "/developer", label: "Developer", icon: Code2 },
   { href: "/settings", label: "Settings", icon: Settings },
-];
-
-const ADMIN_NAV = [
-  { href: "/admin", label: "Overview", icon: Activity, exact: true },
-  { href: "/admin/users", label: "Users & Quotas", icon: Users, exact: false },
-  { href: "/admin/content", label: "Content", icon: Files, exact: false },
-  { href: "/admin/jobs", label: "Jobs", icon: Clock, exact: false },
-  { href: "/admin/ai", label: "AI & Plans", icon: Cpu, exact: false },
-  { href: "/admin/rag", label: "RAG Playground", icon: Search, exact: false },
-  { href: "/admin/security", label: "Security", icon: Shield, exact: false },
-  { href: "/admin/system", label: "RAG Engine & Audit", icon: Cpu, exact: false },
 ];
 
 const MOBILE_TABS = [
@@ -88,52 +144,119 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [cmdChats, setCmdChats] = useState<ConversationSummary[]>([]);
   const [stoppingImpersonation, setStoppingImpersonation] = useState(false);
   const [mobileAvatarBroken, setMobileAvatarBroken] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(false);
   const cmdPanelRef = useRef<HTMLDivElement>(null);
   const cmdPrevFocusRef = useRef<HTMLElement | null>(null);
+  const lastShellFetchRef = useRef(0);
+  const lastActivitiesFetchRef = useRef(0);
+  const creatingChatRef = useRef(false);
+  const mountedRef = useRef(true);
 
+  const userId = user?.id ?? null;
   const safeMobileAvatar = safeHttpUrl(user?.avatar_url);
   useEffect(() => {
     setMobileAvatarBroken(false);
   }, [safeMobileAvatar]);
 
-  const unreadCount = useMemo(() => activities.filter((a) => !a.is_read).length, [activities]);
-  const isAdmin = user?.role === "admin" || user?.role === "super_admin" || user?.role === "moderator";
-  const inAdminArea = pathname.startsWith("/admin");
-  const canAccessCurrentAdmin = !inAdminArea || canAccessAdminPath(user?.role, pathname);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
-    let mounted = true;
-    const loadShellData = async () => {
-      try {
-        const [cols, acts] = await Promise.all([
-          listCollections(),
-          listActivities().catch(() => ({ items: [] })),
-        ]);
-        if (!mounted) return;
-        setCollections(cols.collections);
-        setActivities(
-          (acts.items || []).map((raw) => {
-            const item = raw as Record<string, unknown>;
-            return {
-              id: String(item.id || ""),
-              kind: String(item.kind || "activity"),
-              title: String(item.title || ""),
-              detail: (item.detail as string | null) ?? null,
-              status: (item.status as ActivityItem["status"]) || "info",
-              is_read: Boolean(item.is_read),
-              created_at: String(item.created_at || new Date().toISOString()),
-            };
-          }),
-        );
-      } catch {
-        // ignore if unauthorized
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  const unreadCount = useMemo(() => activities.filter((a) => !a.is_read).length, [activities]);
+
+  const mapActivities = useCallback((items: Array<Record<string, unknown>>): ActivityItem[] => {
+    return items.map((item) => ({
+      id: String(item.id || ""),
+      kind: String(item.kind || "activity"),
+      title: String(item.title || ""),
+      detail: (item.detail as string | null) ?? null,
+      status: (item.status as ActivityItem["status"]) || "info",
+      is_read: Boolean(item.is_read),
+      created_at: String(item.created_at || new Date().toISOString()),
+    }));
+  }, []);
+
+  const loadCollections = useCallback(async () => {
+    try {
+      const cols = await listCollections();
+      if (mountedRef.current) setCollections(cols.collections);
+    } catch {
+      // ignore if unauthorized
+    }
+  }, []);
+
+  const loadActivities = useCallback(async () => {
+    try {
+      const acts = await listActivities();
+      if (mountedRef.current) {
+        lastActivitiesFetchRef.current = Date.now();
+        setActivities(mapActivities(acts.items || []));
+      }
+    } catch {
+      // ignore if unauthorized
+    }
+  }, [mapActivities]);
+
+  const loadShellData = useCallback(async () => {
+    lastShellFetchRef.current = Date.now();
+    try {
+      const [cols, acts] = await Promise.all([
+        listCollections(),
+        listActivities().catch(() => ({ items: [] })),
+      ]);
+      if (!mountedRef.current) return;
+      lastActivitiesFetchRef.current = Date.now();
+      setCollections(cols.collections);
+      setActivities(mapActivities(acts.items || []));
+    } catch {
+      // ignore if unauthorized
+    }
+  }, [mapActivities]);
+
+  useEffect(() => {
+    if (!userId) {
+      setCollections([]);
+      setActivities([]);
+      lastShellFetchRef.current = 0;
+      lastActivitiesFetchRef.current = 0;
+      return;
+    }
+    void loadShellData();
+
+    const onCollectionsChanged = () => {
+      void loadCollections();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastShellFetchRef.current > SHELL_VISIBILITY_STALE_MS) {
+        void loadShellData();
       }
     };
-    if (user) loadShellData();
+    window.addEventListener("pdfchat:collections-changed", onCollectionsChanged);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      mounted = false;
+      window.removeEventListener("pdfchat:collections-changed", onCollectionsChanged);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [user, pathname]);
+  }, [userId, loadShellData, loadCollections]);
+
+  useEffect(() => {
+    if (!showNotif || !userId) return;
+    if (Date.now() - lastActivitiesFetchRef.current > ACTIVITY_OPEN_STALE_MS) {
+      void loadActivities();
+    }
+  }, [showNotif, userId, loadActivities]);
 
   useEffect(() => {
     if (!cmdOpen) {
@@ -207,7 +330,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     try {
       await stopImpersonating();
       toast("Stopped impersonating", "info");
-      router.replace("/admin/users");
+      router.replace("/dashboard");
     } catch (err) {
       toast((err as Error).message || "Could not stop impersonating", "error");
     } finally {
@@ -215,21 +338,73 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     await logout();
     toast("Signed out", "info");
     router.replace("/login");
-  };
+  }, [logout, toast, router]);
 
   const handleQuickNewChat = async () => {
+    if (creatingChatRef.current) return;
+    creatingChatRef.current = true;
     try {
       const res = await createConversation({ scope_mode: "all", document_ids: [] });
       setCmdOpen(false);
       router.push(`/chat/${res.conversation.id}`);
     } catch (err) {
       toast((err as Error).message || "Could not create chat", "error");
+    } finally {
+      creatingChatRef.current = false;
     }
   };
+
+  const handleQuickDocChat = async (doc: PdfDocument) => {
+    if (creatingChatRef.current) return;
+    creatingChatRef.current = true;
+    setCmdOpen(false);
+    try {
+      const res = await createConversation({
+        scope_mode: "selected",
+        document_ids: [doc.id],
+        title: doc.title,
+      });
+      router.push(`/chat/${res.conversation.id}`);
+    } catch (err) {
+      toast((err as Error).message || "Could not create chat", "error");
+    } finally {
+      creatingChatRef.current = false;
+    }
+  };
+
+  const dropdownAccounts = useMemo(() => {
+    if (!user) return [];
+    return [
+      {
+        id: user.id,
+        name: user.full_name,
+        email: user.email,
+        initials: getInitials(user.full_name),
+        avatarUrl: safeHttpUrl(user.avatar_url),
+        plan:
+          user.role === "super_admin"
+            ? "Super Admin"
+            : user.role === "admin"
+              ? "Admin"
+              : user.role === "moderator"
+                ? "Moderator"
+                : "Member",
+      },
+    ];
+  }, [user]);
+
+  const dropdownItems = useMemo(
+    () => [
+      { label: "Dashboard", icon: <Home className="size-4" />, onSelect: () => router.push("/dashboard") },
+      { label: "Profile & Settings", icon: <Settings className="size-4" />, onSelect: () => router.push("/settings") },
+      { label: "Library", icon: <Files className="size-4" />, onSelect: () => router.push("/library") },
+    ],
+    [router],
+  );
 
   const isChatRoom = /^\/chat\/[^/]+/.test(pathname);
 
@@ -241,14 +416,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <Link href="/dashboard" className="flex items-center gap-2.5">
             <span className="truncate text-[15px] font-semibold tracking-[-0.02em]">PDF Chatbot</span>
           </Link>
-          {isAdmin && (
-            <Link
-              href={inAdminArea ? "/dashboard" : "/admin"}
-              className="rounded-full border border-[var(--separator)] bg-[var(--bg-surface)]/70 px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)] transition hover:text-[var(--accent)]"
-            >
-              {inAdminArea ? "App" : "Admin"}
-            </Link>
-          )}
         </div>
 
         <CommandButton
@@ -264,8 +431,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </CommandButton>
 
         <nav className="mt-5 flex-1 overflow-y-auto space-y-0.5 pr-0.5">
-          {!inAdminArea ? (
-            <>
               {USER_NAV.map((item) => {
                 const Icon = item.icon;
                 const active =
@@ -312,61 +477,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   ))}
                 </div>
               )}
-
-              {isAdmin && (
-                <div className="pt-5">
-                  <p className="apple-eyebrow px-3 pb-1 text-[9.5px]">
-                    Admin Console
-                  </p>
-                  <Link
-                    href="/admin"
-                    className="flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-secondary)]/65 hover:text-[var(--text-primary)]"
-                  >
-                    <Shield className="h-4 w-4 text-[var(--text-tertiary)]" />
-                    Open Admin Panel
-                  </Link>
-                </div>
-              )}
-            </>
-          ) : (
-            <>
-              <p className="apple-eyebrow px-3 pb-1 text-[9.5px]">
-                Admin Console
-              </p>
-              {ADMIN_NAV.filter((item) => canAccessAdminPath(user?.role, item.href)).map((item) => {
-                const Icon = item.icon;
-                const active = item.exact ? pathname === item.href : pathname.startsWith(item.href);
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={cn(
-                      "flex items-center gap-2.5 rounded-[14px] px-3 py-2.5 text-[13.5px] font-medium transition-all duration-200",
-                      active
-                        ? "bg-[var(--bg-secondary)] text-[var(--text-primary)] font-semibold [&_svg]:text-[var(--accent)]"
-                        : "border border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-secondary)]/65 hover:text-[var(--text-primary)] [&_svg]:text-[var(--text-tertiary)]",
-                    )}
-                  >
-                    <Icon className="h-[16px] w-[16px] stroke-[2.1]" />
-                    {item.label}
-                  </Link>
-                );
-              })}
-
-              <div className="pt-5">
-                <p className="apple-eyebrow px-3 pb-1 text-[9.5px]">
-                  Switch App
-                </p>
-                <Link
-                  href="/dashboard"
-                  className="flex items-center gap-2.5 rounded-[12px] px-3 py-2 text-[13px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-secondary)]/65 hover:text-[var(--text-primary)]"
-                >
-                  <Home className="h-4 w-4" />
-                  Back to User App
-                </Link>
-              </div>
-            </>
-          )}
         </nav>
 
         <div className="mt-2 pt-3">
@@ -421,39 +531,35 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         {!isChatRoom && user && (
           <header className="hidden shrink-0 items-center justify-end gap-2 px-6 pt-4 lg:flex">
             <ThemeToggle />
-            <ProfileDropdown
-              accounts={[
-                {
-                  id: user.id,
-                  name: user.full_name,
-                  email: user.email,
-                  initials: getInitials(user.full_name),
-                  avatarUrl: safeHttpUrl(user.avatar_url),
-                  plan:
-                    user.role === "super_admin"
-                      ? "Super Admin"
-                      : user.role === "admin"
-                        ? "Admin"
-                        : user.role === "moderator"
-                          ? "Moderator"
-                          : "Member",
-                },
-              ]}
-              defaultAccountId={user.id}
-              items={[
-                { label: "Dashboard", icon: <Home className="size-4" />, onSelect: () => router.push("/dashboard") },
-                { label: "Profile & Settings", icon: <Settings className="size-4" />, onSelect: () => router.push("/settings") },
-                { label: "Library", icon: <Files className="size-4" />, onSelect: () => router.push("/library") },
-                ...(isAdmin
-                  ? [{ label: "Admin Console", icon: <Shield className="size-4" />, onSelect: () => router.push("/admin") }]
-                  : []),
-              ]}
-              theme={theme}
-              onThemeChange={(next) => setTheme(next)}
-              onSignOut={handleLogout}
-              holdDuration={600}
-              className="[&>button]:rounded-2xl [&>button]:border-[var(--separator)] [&>button]:bg-[var(--bg-surface)]/65 [&>button]:p-2 [&>button]:backdrop-blur-xl"
-            />
+            {isDesktop ? (
+              <Suspense
+                fallback={
+                  <Link
+                    href="/settings"
+                    className="flex h-[50px] min-w-[168px] items-center gap-2.5 rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)]/65 p-2 backdrop-blur-xl"
+                  >
+                    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-zinc-900 text-[11px] font-medium text-white dark:bg-zinc-100 dark:text-zinc-900">
+                      {getInitials(user.full_name)}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium leading-5">{user.full_name}</span>
+                      <span className="block truncate text-xs text-[var(--text-tertiary)] leading-4">{user.email}</span>
+                    </span>
+                  </Link>
+                }
+              >
+                <ProfileDropdown
+                  accounts={dropdownAccounts}
+                  defaultAccountId={user.id}
+                  items={dropdownItems}
+                  theme={theme}
+                  onThemeChange={setTheme}
+                  onSignOut={handleLogout}
+                  holdDuration={600}
+                  className="[&>button]:rounded-2xl [&>button]:border-[var(--separator)] [&>button]:bg-[var(--bg-surface)]/65 [&>button]:p-2 [&>button]:backdrop-blur-xl"
+                />
+              </Suspense>
+            ) : null}
           </header>
         )}
 
@@ -463,14 +569,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <span className="text-[15px] font-semibold tracking-[-0.02em]">PDF Chatbot</span>
             </Link>
             <div className="flex items-center gap-1.5">
-              {isAdmin && (
-                <Link
-                  href={inAdminArea ? "/dashboard" : "/admin"}
-                  className="rounded-full border border-[var(--separator)] bg-[var(--bg-surface)]/70 px-2.5 py-1 text-[11px] font-semibold text-[var(--text-secondary)]"
-                >
-                  {inAdminArea ? "App" : "Admin"}
-                </Link>
-              )}
               <button
                 onClick={() => setCmdOpen(true)}
                 className="flex h-8.5 w-8.5 items-center justify-center rounded-full bg-[var(--bg-secondary)] text-[var(--text-secondary)]"
@@ -499,30 +597,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         )}
 
         <main className={cn("flex-1 min-h-0", isChatRoom ? "overflow-hidden" : "overflow-y-auto pb-24 lg:pb-10")}>
-          {inAdminArea && !canAccessCurrentAdmin ? (
-            <div className="mx-auto max-w-md px-4 py-20 text-center space-y-3">
-              <Shield className="mx-auto h-10 w-10 text-[var(--warning)]" />
-              <h1 className="text-[22px] font-semibold tracking-[-0.03em]">Admin access required</h1>
-              <p className="text-[13.5px] text-[var(--text-secondary)]">
-                {isAdmin
-                  ? "This section requires an admin account."
-                  : "Sign in with an administrator account to open the Admin Console."}
-              </p>
-              <Link href={isAdmin ? "/admin" : "/dashboard"} className="ios-btn-primary inline-block rounded-full px-5 py-2 text-[13.5px]">
-                {isAdmin ? "Back to Admin Overview" : "Back to Home"}
-              </Link>
-            </div>
-          ) : (
-            <motion.div
-              key={pathname}
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.38, ease: [0.23, 1, 0.32, 1] }}
-              className={isChatRoom ? "h-full" : undefined}
-            >
-              {children}
-            </motion.div>
-          )}
+          <RouteTransition routeKey={pathname} className={isChatRoom ? "h-full" : undefined}>
+            {children}
+          </RouteTransition>
         </main>
 
         {/* Mobile tab bar */}
@@ -553,166 +630,128 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </div>
 
       {/* Activity Popover */}
-      <AnimatePresence>
-        {showNotif && (
-          <>
-            <div className="fixed inset-0 z-40" onClick={() => setShowNotif(false)} />
-            <motion.div
-              initial={{ opacity: 0, y: 12, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.96 }}
-              transition={{ type: "spring", stiffness: 420, damping: 32 }}
-              className="fixed bottom-16 left-4 z-50 w-[320px] ios-glass-strong rounded-[22px] overflow-hidden"
-            >
-              <div className="flex items-center justify-between border-b border-[var(--separator)] px-4 py-3">
-                <span className="text-[14px] font-semibold">Activity</span>
-              </div>
-              <div className="max-h-72 overflow-y-auto divide-y divide-[var(--separator)]">
-                {activities.length === 0 ? (
-                  <p className="px-4 py-6 text-center text-[13px] text-[var(--text-tertiary)]">No activity yet.</p>
-                ) : (
-                  activities.map((a) => (
-                    <div key={a.id} className="px-4 py-3 text-[13px]">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="font-medium leading-snug">{a.title}</p>
-                        <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">
-                          {formatRelativeTime(a.created_at)}
-                        </span>
-                      </div>
-                      {a.detail && <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{a.detail}</p>}
+      {showNotif && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setShowNotif(false)} />
+          <PopoverSurface className="fixed bottom-16 left-4 z-50 w-[320px] ios-glass-strong rounded-[22px] overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[var(--separator)] px-4 py-3">
+              <span className="text-[14px] font-semibold">Activity</span>
+            </div>
+            <div className="max-h-72 overflow-y-auto divide-y divide-[var(--separator)]">
+              {activities.length === 0 ? (
+                <p className="px-4 py-6 text-center text-[13px] text-[var(--text-tertiary)]">No activity yet.</p>
+              ) : (
+                activities.map((a) => (
+                  <div key={a.id} className="px-4 py-3 text-[13px]">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-medium leading-snug">{a.title}</p>
+                      <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">
+                        {formatRelativeTime(a.created_at)}
+                      </span>
                     </div>
-                  ))
-                )}
-              </div>
-            </motion.div>
-          </>
-        )}
-      </AnimatePresence>
+                    {a.detail && <p className="mt-0.5 text-[12px] text-[var(--text-secondary)]">{a.detail}</p>}
+                  </div>
+                ))
+              )}
+            </div>
+          </PopoverSurface>
+        </>
+      )}
 
       {/* Command Palette (Cmd+K) */}
-      <AnimatePresence>
-        {cmdOpen && (
-          <div className="fixed inset-0 z-[70] flex items-start justify-center pt-[12vh] px-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              onClick={() => setCmdOpen(false)}
-              className="absolute inset-0 bg-black/35 backdrop-blur-[4px]"
-            />
-            <motion.div
-              ref={cmdPanelRef}
-              role="dialog"
-              aria-modal="true"
-              aria-label="Command palette"
-              initial={{ opacity: 0, scale: 0.96, y: -12 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.96, y: -8 }}
-              transition={{ type: "spring", stiffness: 420, damping: 32 }}
-              className="relative z-10 w-full max-w-xl ios-glass-strong rounded-[24px] overflow-hidden"
-            >
-              <div className="flex items-center gap-3 border-b border-[var(--separator)] px-4 py-3.5">
-                <Search className="h-4.5 w-4.5 text-[var(--text-tertiary)]" />
-                <input
-                  autoFocus
-                  value={cmdQuery}
-                  onChange={(e) => setCmdQuery(e.target.value)}
-                  placeholder="Jump to PDF, Q&A bank, quiz, chat, or admin..."
-                  className="flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--text-tertiary)]"
-                />
+      {cmdOpen && (
+        <div className="fixed inset-0 z-[70] flex items-start justify-center pt-[12vh] px-4">
+          <div
+            onClick={() => setCmdOpen(false)}
+            className="absolute inset-0 bg-black/35 backdrop-blur-[4px]"
+          />
+          <PopoverSurface
+            ref={cmdPanelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Command palette"
+            className="relative z-10 w-full max-w-xl ios-glass-strong rounded-[24px] overflow-hidden"
+          >
+            <div className="flex items-center gap-3 border-b border-[var(--separator)] px-4 py-3.5">
+              <Search className="h-4.5 w-4.5 text-[var(--text-tertiary)]" />
+              <input
+                autoFocus
+                value={cmdQuery}
+                onChange={(e) => setCmdQuery(e.target.value)}
+                placeholder="Jump to PDF, Q&A bank, quiz, chat, or admin..."
+                className="flex-1 bg-transparent text-[15px] outline-none placeholder:text-[var(--text-tertiary)]"
+              />
+              <button
+                onClick={() => setCmdOpen(false)}
+                aria-label="Close search"
+                className="rounded-full p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-secondary)]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="max-h-[60vh] overflow-y-auto p-2 space-y-2">
+              <div className="px-2 pt-1 space-y-0.5">
+                <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
+                  Quick Actions
+                </p>
                 <button
-                  onClick={() => setCmdOpen(false)}
-                  aria-label="Close search"
-                  className="rounded-full p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-secondary)]"
+                  onClick={handleQuickNewChat}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
                 >
-                  <X className="h-4 w-4" />
+                  <MessageSquarePlus className="h-4 w-4" />
+                  New Chat across all PDFs
+                </button>
+                <button
+                  onClick={() => { setCmdOpen(false); router.push("/qa"); }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                >
+                  <HelpCircle className="h-4 w-4" />
+                  Extract All Q&amp;As from PDF
+                </button>
+                <button
+                  onClick={() => { setCmdOpen(false); router.push("/quiz"); }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                >
+                  <MessageSquareText className="h-4 w-4" />
+                  Create Quiz
                 </button>
               </div>
-              <div className="max-h-[60vh] overflow-y-auto p-2 space-y-2">
-                <div className="px-2 pt-1 space-y-0.5">
-                  <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">
-                    Quick Actions
-                  </p>
-                  <button
-                    onClick={handleQuickNewChat}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                  >
-                    <MessageSquarePlus className="h-4 w-4" />
-                    New Chat across all PDFs
-                  </button>
-                  <button
-                    onClick={() => { setCmdOpen(false); router.push("/qa"); }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                  >
-                    <HelpCircle className="h-4 w-4" />
-                    Extract All Q&amp;As from PDF
-                  </button>
-                  <button
-                    onClick={() => { setCmdOpen(false); router.push("/quiz"); }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
-                  >
-                    <MessageSquareText className="h-4 w-4" />
-                    Create Quiz
-                  </button>
-                  {isAdmin && (
+
+              {cmdDocs.length > 0 && (
+                <div className="px-2">
+                  <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">PDFs</p>
+                  {cmdDocs.map((d) => (
                     <button
-                      onClick={() => { setCmdOpen(false); router.push("/admin"); }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                      key={d.id}
+                      onClick={() => void handleQuickDocChat(d)}
+                      className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-[13.5px] hover:bg-[var(--bg-secondary)]"
                     >
-                      <Folder className="h-4 w-4" />
-                      Open Admin Console
+                      <span className="truncate font-medium">{d.title}</span>
+                      <span className="text-[11.5px] text-[var(--text-tertiary)]">{d.page_count}p</span>
                     </button>
-                  )}
+                  ))}
                 </div>
+              )}
 
-                {cmdDocs.length > 0 && (
-                  <div className="px-2">
-                    <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">PDFs</p>
-                    {cmdDocs.map((d) => (
-                      <button
-                        key={d.id}
-                        onClick={async () => {
-                          setCmdOpen(false);
-                          try {
-                            const res = await createConversation({
-                              scope_mode: "selected",
-                              document_ids: [d.id],
-                              title: d.title,
-                            });
-                            router.push(`/chat/${res.conversation.id}`);
-                          } catch (err) {
-                            toast((err as Error).message || "Could not create chat", "error");
-                          }
-                        }}
-                        className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-[13.5px] hover:bg-[var(--bg-secondary)]"
-                      >
-                        <span className="truncate font-medium">{d.title}</span>
-                        <span className="text-[11.5px] text-[var(--text-tertiary)]">{d.page_count}p</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {cmdChats.length > 0 && (
-                  <div className="px-2 pb-2">
-                    <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">Chats</p>
-                    {cmdChats.map((c) => (
-                      <button
-                        key={c.id}
-                        onClick={() => { setCmdOpen(false); router.push(`/chat/${c.id}`); }}
-                        className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-[13.5px] hover:bg-[var(--bg-secondary)]"
-                      >
-                        <span className="truncate font-medium">{c.title}</span>
-                        <span className="text-[11.5px] text-[var(--text-tertiary)]">{formatRelativeTime(c.last_msg_at)}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+              {cmdChats.length > 0 && (
+                <div className="px-2 pb-2">
+                  <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">Chats</p>
+                  {cmdChats.map((c) => (
+                    <button
+                      key={c.id}
+                      onClick={() => { setCmdOpen(false); router.push(`/chat/${c.id}`); }}
+                      className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-2 text-left text-[13.5px] hover:bg-[var(--bg-secondary)]"
+                    >
+                      <span className="truncate font-medium">{c.title}</span>
+                      <span className="text-[11.5px] text-[var(--text-tertiary)]">{formatRelativeTime(c.last_msg_at)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </PopoverSurface>
+        </div>
+      )}
     </div>
   );
 }

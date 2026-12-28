@@ -23,6 +23,7 @@ from app.schemas import Preferences
 from app.services.mfa import totp_code
 from app.services.runtime_config import apply_runtime_overrides, invalidate_cache, set_setting
 from tests.utils import (
+    admin_login,
     done_event,
     headers,
     login,
@@ -53,7 +54,7 @@ def _staff(role: str = "super_admin") -> tuple[TestClient, dict]:
         db.add(user)
         db.commit()
     client = new_client()
-    res = login(client, email, STAFF_PASSWORD)
+    res = admin_login(client, email, STAFF_PASSWORD)
     assert res.status_code == 200, res.text
     return client, {"id": res.json()["user"]["id"], "email": email, "password": STAFF_PASSWORD}
 

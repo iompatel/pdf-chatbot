@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff, Loader2 } from "lucide-react";
@@ -9,7 +9,15 @@ import { AuthShell } from "@/components/auth/AuthShell";
 import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import { apiFetch } from "@/lib/api";
 import { firebaseLogin, normalizeUser } from "@/lib/backend";
+import {
+  consumeFirebaseRedirectResult,
+  isFirebaseConfigured,
+  preloadFirebaseAuth,
+  startFirebaseGoogleSignIn,
+} from "@/lib/firebase";
 import type { User } from "@/lib/types";
+
+const REDIRECT_CTX_KEY = "pdfchat_fb_redirect_ctx";
 
 function GoogleLogo() {
   return (
@@ -37,10 +45,55 @@ export default function SignupPage() {
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const redirectCheckedRef = useRef(false);
+  const finishFirebaseAuthRef = useRef<(signedIn: User) => Promise<void>>(async () => {});
 
   useEffect(() => {
-    setInviteToken(new URLSearchParams(window.location.search).get("invite") || "");
-    import("@/lib/firebase").then((mod) => setFirebaseConfigured(mod.isFirebaseConfigured())).catch(() => {});
+    const token = new URLSearchParams(window.location.search).get("invite") || "";
+    setInviteToken(token);
+    const configured = isFirebaseConfigured();
+    setFirebaseConfigured(configured);
+    if (!configured) return;
+    preloadFirebaseAuth().catch(() => {});
+    if (redirectCheckedRef.current) return;
+    redirectCheckedRef.current = true;
+    consumeFirebaseRedirectResult()
+      .then(async (idToken) => {
+        if (!idToken) return;
+        setFirebaseBusy(true);
+        setError(null);
+        let savedInvite = token;
+        try {
+          const raw = window.sessionStorage.getItem(REDIRECT_CTX_KEY);
+          window.sessionStorage.removeItem(REDIRECT_CTX_KEY);
+          if (!savedInvite && raw) {
+            const parsed = JSON.parse(raw) as { invite?: string | null };
+            if (typeof parsed.invite === "string" && parsed.invite) savedInvite = parsed.invite;
+          }
+        } catch {
+          // ignore storage failures
+        }
+        try {
+          const result = await firebaseLogin(idToken, savedInvite || null);
+          if (result.mfa_required) {
+            setMfaChallengeToken(result.mfa_token);
+            return;
+          }
+          await finishFirebaseAuthRef.current(result.user);
+        } catch (err) {
+          setError((err as Error).message || "Google sign-in failed.");
+        } finally {
+          setFirebaseBusy(false);
+        }
+      })
+      .catch((err) => {
+        try {
+          window.sessionStorage.removeItem(REDIRECT_CTX_KEY);
+        } catch {
+          // ignore
+        }
+        if (err instanceof Error && err.message) setError(err.message);
+      });
   }, []);
 
   const finishFirebaseAuth = async (signedIn: User) => {
@@ -57,29 +110,42 @@ export default function SignupPage() {
     }
     router.replace(token ? "/workspaces" : "/dashboard");
   };
+  finishFirebaseAuthRef.current = finishFirebaseAuth;
 
-  const handleFirebaseGoogle = async () => {
+  const handleFirebaseGoogle = () => {
     if (firebaseBusy) return;
     setFirebaseBusy(true);
     setError(null);
-    try {
-      const { signInWithFirebaseGoogle } = await import("@/lib/firebase");
-      const idToken = await signInWithFirebaseGoogle();
-      const token =
-        inviteToken ||
-        (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") : null) ||
-        "";
-      const result = await firebaseLogin(idToken, token || null);
-      if (result.mfa_required) {
-        setMfaChallengeToken(result.mfa_token);
-        return;
+    const token =
+      inviteToken ||
+      (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") : null) ||
+      "";
+    // Must stay synchronous before signInWithPopup so browsers keep the click user gesture.
+    startFirebaseGoogleSignIn(() => {
+      try {
+        window.sessionStorage.setItem(
+          REDIRECT_CTX_KEY,
+          JSON.stringify({ remember: true, invite: token || null }),
+        );
+      } catch {
+        // ignore storage failures
       }
-      await finishFirebaseAuth(result.user);
-    } catch (err) {
-      setError((err as Error).message || "Google sign-in failed.");
-    } finally {
-      setFirebaseBusy(false);
-    }
+    })
+      .then(async (outcome) => {
+        if (outcome.redirected) return;
+        const result = await firebaseLogin(outcome.idToken, token || null);
+        if (result.mfa_required) {
+          setMfaChallengeToken(result.mfa_token);
+          return;
+        }
+        await finishFirebaseAuth(result.user);
+      })
+      .catch((err) => {
+        setError((err as Error).message || "Google sign-in failed.");
+      })
+      .finally(() => {
+        setFirebaseBusy(false);
+      });
   };
 
   const strength = useMemo(() => {

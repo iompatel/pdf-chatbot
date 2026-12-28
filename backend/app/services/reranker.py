@@ -24,10 +24,13 @@ _lock = threading.Lock()
 
 def _get_http_client() -> httpx.Client:
     global _http_client
+    if _http_client is not None:
+        return _http_client
     with _lock:
         if _http_client is None:
             _http_client = httpx.Client(
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10)
+                timeout=15.0,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
             )
         return _http_client
 

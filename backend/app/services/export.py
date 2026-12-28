@@ -149,7 +149,10 @@ def build_pdf(
         "role_ai": ParagraphStyle("PdfRoleAi", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=9, leading=12, textColor=colors.HexColor("#5856D6"), spaceBefore=12, spaceAfter=3),
         "body": ParagraphStyle("PdfBody", parent=base["Normal"], fontName="Helvetica", fontSize=10, leading=14.5, textColor=colors.HexColor("#1C1C1E"), spaceAfter=4),
         "bullet": ParagraphStyle("PdfBullet", parent=base["Normal"], fontName="Helvetica", fontSize=10, leading=14.5, leftIndent=12, bulletIndent=2, textColor=colors.HexColor("#1C1C1E"), spaceAfter=3),
+        "quote": ParagraphStyle("PdfQuote", parent=base["Normal"], fontName="Helvetica-Oblique", fontSize=10, leading=14.5, leftIndent=14, textColor=colors.HexColor("#636366"), spaceAfter=4),
         "table": ParagraphStyle("PdfTable", parent=base["Normal"], fontName="Courier", fontSize=7.2, leading=9.6, textColor=colors.HexColor("#3A3A3C"), spaceAfter=4),
+        "table_cell": ParagraphStyle("PdfTableCell", parent=base["Normal"], fontName="Helvetica", fontSize=7.8, leading=10.2, textColor=colors.HexColor("#3A3A3C"), spaceAfter=0, wordWrap="CJK"),
+        "table_head": ParagraphStyle("PdfTableHead", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=7.8, leading=10.2, textColor=colors.HexColor("#1C1C1E"), spaceAfter=0, wordWrap="CJK"),
         "source_head": ParagraphStyle("PdfSourceHead", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=11, textColor=colors.HexColor("#636366"), spaceBefore=8, spaceAfter=2),
         "source": ParagraphStyle("PdfSource", parent=base["Normal"], fontName="Helvetica", fontSize=8.5, leading=11.5, textColor=colors.HexColor("#3A3A3C"), leftIndent=10, spaceAfter=3),
     }
@@ -176,8 +179,8 @@ def build_pdf(
             story.append(Preformatted("\n".join(rows_raw), styles["table"], maxLineLength=95))
             return
         normalized = [r + [""] * (col_count - len(r)) for r in parsed_rows]
-        cell_style = ParagraphStyle("PdfTableCell", parent=styles["table"], fontName="Helvetica", fontSize=7.8, leading=10.2, spaceAfter=0, wordWrap="CJK")
-        head_style = ParagraphStyle("PdfTableHead", parent=cell_style, fontName="Helvetica-Bold", textColor=colors.HexColor("#1C1C1E"))
+        cell_style = styles["table_cell"]
+        head_style = styles["table_head"]
         data = [
             [
                 Paragraph(escape(_md_inline_to_plain(cell)), head_style if r_idx == 0 else cell_style)
@@ -223,7 +226,7 @@ def build_pdf(
                 continue
             if stripped.startswith(">"):
                 content = _md_inline_to_plain(stripped.lstrip("> ").strip())
-                story.append(Paragraph(escape(content), ParagraphStyle("quote", parent=styles["body"], leftIndent=14, textColor=colors.HexColor("#636366"), fontName="Helvetica-Oblique")))
+                story.append(Paragraph(escape(content), styles["quote"]))
                 continue
             bullet = re.match(r"^\s*[-*•]\s+(.*)$", line)
             if bullet:

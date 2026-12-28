@@ -11,7 +11,15 @@ import { MfaChallengeForm } from "@/components/auth/MfaChallengeForm";
 import Loader from "@/components/kokonutui/loader";
 import { ApiError, apiFetch } from "@/lib/api";
 import { acceptWorkspaceInvite, firebaseLogin, getGoogleAuthInfo, normalizeUser, startGoogleOAuth } from "@/lib/backend";
+import {
+  consumeFirebaseRedirectResult,
+  isFirebaseConfigured,
+  preloadFirebaseAuth,
+  startFirebaseGoogleSignIn,
+} from "@/lib/firebase";
 import type { User } from "@/lib/types";
+
+const REDIRECT_CTX_KEY = "pdfchat_fb_redirect_ctx";
 
 function GoogleLogo() {
   return (
@@ -53,10 +61,57 @@ function LoginFormInner() {
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const inviteAcceptedRef = useRef<string | null>(null);
+  const redirectCheckedRef = useRef(false);
+
+  const finishSignedInRef = useRef<(signedIn: User, welcomeLabel: string, inviteAlreadyHandled?: boolean) => Promise<void>>(async () => {});
 
   useEffect(() => {
-    import("@/lib/firebase").then((mod) => setFirebaseConfigured(mod.isFirebaseConfigured())).catch(() => {});
-  }, []);
+    const configured = isFirebaseConfigured();
+    setFirebaseConfigured(configured);
+    if (!configured) return;
+    preloadFirebaseAuth().catch(() => {});
+    if (redirectCheckedRef.current) return;
+    redirectCheckedRef.current = true;
+    consumeFirebaseRedirectResult()
+      .then(async (idToken) => {
+        if (!idToken) return;
+        setFirebaseBusy(true);
+        setError(null);
+        let savedRemember = true;
+        let savedInvite: string | null = params.get("invite");
+        try {
+          const raw = window.sessionStorage.getItem(REDIRECT_CTX_KEY);
+          window.sessionStorage.removeItem(REDIRECT_CTX_KEY);
+          if (raw) {
+            const parsed = JSON.parse(raw) as { remember?: boolean; invite?: string | null };
+            if (typeof parsed.remember === "boolean") savedRemember = parsed.remember;
+            if (!savedInvite && typeof parsed.invite === "string" && parsed.invite) savedInvite = parsed.invite;
+          }
+        } catch {
+          // ignore storage failures
+        }
+        try {
+          const result = await firebaseLogin(idToken, savedInvite, savedRemember);
+          if (result.mfa_required) {
+            setMfaChallengeToken(result.mfa_token);
+            return;
+          }
+          await finishSignedInRef.current(result.user, "Signed in with Google", Boolean(savedInvite));
+        } catch (err) {
+          setError((err as Error).message || "Google sign-in failed.");
+        } finally {
+          setFirebaseBusy(false);
+        }
+      })
+      .catch((err) => {
+        try {
+          window.sessionStorage.removeItem(REDIRECT_CTX_KEY);
+        } catch {
+          // ignore
+        }
+        if (err instanceof Error && err.message) setError(err.message);
+      });
+  }, [params]);
 
   useEffect(() => {
     if (loading || !user) return;
@@ -127,6 +182,7 @@ function LoginFormInner() {
     }
     router.replace(acceptedInvite ? "/workspaces" : "/dashboard");
   };
+  finishSignedInRef.current = finishSignedIn;
 
   const submitCredentials = async (em: string, pw: string) => {
     setError(null);
@@ -163,63 +219,69 @@ function LoginFormInner() {
     }
   };
 
-  const handleFirebaseGoogle = async () => {
+  const handleFirebaseGoogle = () => {
     if (firebaseBusy) return;
     setFirebaseBusy(true);
     setError(null);
-    try {
-      const { signInWithFirebaseGoogle } = await import("@/lib/firebase");
-      const idToken = await signInWithFirebaseGoogle();
-      const inviteToken = params.get("invite");
-      const result = await firebaseLogin(idToken, inviteToken, remember);
-      if (result.mfa_required) {
-        setMfaChallengeToken(result.mfa_token);
-        return;
+    const inviteToken = params.get("invite");
+    // Must stay synchronous before signInWithPopup so browsers keep the click user gesture.
+    startFirebaseGoogleSignIn(() => {
+      try {
+        window.sessionStorage.setItem(
+          REDIRECT_CTX_KEY,
+          JSON.stringify({ remember, invite: inviteToken || null }),
+        );
+      } catch {
+        // ignore storage failures
       }
-      await finishSignedIn(result.user, "Signed in with Google", Boolean(inviteToken));
-    } catch (err) {
-      setError((err as Error).message || "Google sign-in failed.");
-    } finally {
-      setFirebaseBusy(false);
-    }
+    })
+      .then(async (outcome) => {
+        if (outcome.redirected) return;
+        const result = await firebaseLogin(outcome.idToken, inviteToken, remember);
+        if (result.mfa_required) {
+          setMfaChallengeToken(result.mfa_token);
+          return;
+        }
+        await finishSignedIn(result.user, "Signed in with Google", Boolean(inviteToken));
+      })
+      .catch((err) => {
+        setError((err as Error).message || "Google sign-in failed.");
+      })
+      .finally(() => {
+        setFirebaseBusy(false);
+      });
   };
 
-  const handleGoogleClick = async () => {
+  const handleGoogleClick = () => {
     if (firebaseBusy || submitting) return;
-    let useFirebase = firebaseConfigured;
-    if (!useFirebase) {
-      try {
-        const mod = await import("@/lib/firebase");
-        useFirebase = mod.isFirebaseConfigured();
-        if (useFirebase) setFirebaseConfigured(true);
-      } catch {
-        useFirebase = false;
-      }
-    }
-    if (useFirebase) {
-      await handleFirebaseGoogle();
+    if (firebaseConfigured || isFirebaseConfigured()) {
+      if (!firebaseConfigured) setFirebaseConfigured(true);
+      handleFirebaseGoogle();
       return;
     }
     if (!googleInfo?.configured) {
       setGoogleSheet(true);
       return;
     }
-    try {
-      const url = await startGoogleOAuth();
-      if (url) {
-        try {
-          const parsed = new URL(url);
-          if (parsed.protocol !== "https:" || parsed.hostname !== "accounts.google.com") {
-            throw new Error("Unexpected OAuth URL");
+    startGoogleOAuth()
+      .then((url) => {
+        if (url) {
+          try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== "https:" || parsed.hostname !== "accounts.google.com") {
+              throw new Error("Unexpected OAuth URL");
+            }
+            window.location.assign(parsed.toString());
+          } catch {
+            toast("Google sign-in returned an unexpected URL.", "error");
           }
-          window.location.assign(parsed.toString());
-        } catch {
-          toast("Google sign-in returned an unexpected URL.", "error");
+        } else {
+          setGoogleSheet(true);
         }
-      } else setGoogleSheet(true);
-    } catch (err) {
-      toast((err as Error).message || "Couldn't start Google sign-in.", "error");
-    }
+      })
+      .catch((err) => {
+        toast((err as Error).message || "Couldn't start Google sign-in.", "error");
+      });
   };
 
   const handleCopy = async (text: string) => {

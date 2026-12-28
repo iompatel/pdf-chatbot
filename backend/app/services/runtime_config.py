@@ -8,12 +8,13 @@ import os
 import threading
 import time
 from datetime import timezone
+from functools import lru_cache
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-from sqlalchemy import event, select
+from sqlalchemy import event, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -85,12 +86,31 @@ SETTING_CATEGORIES: dict[str, str] = {
 }
 
 DEFAULT_KEYS = list(SETTING_CATEGORIES.keys())
+_DEFAULT_KEY_SET = frozenset(DEFAULT_KEYS)
+_LLM_RESET_KEYS = frozenset({"llm_base_url", "llm_api_key", "llm_model"})
+_EMBEDDER_RESET_KEYS = frozenset(
+    {
+        "embedding_base_url",
+        "embedding_api_key",
+        "embedding_model",
+        "embedding_backend",
+        "local_embedding_model",
+        "embedding_input_type",
+        "embedding_truncate",
+        "embedding_batch_size",
+        "llm_base_url",
+        "llm_api_key",
+    }
+)
 
 _cache_lock = threading.Lock()
 _apply_lock = threading.Lock()
 _cache: dict[str, Any] | None = None
 _cache_at = 0.0
 _cache_generation = 0
+_cache_snapshot_id = 0
+_applied_snapshot_id = -1
+_applied_settings_id = 0
 _CACHE_TTL_SECONDS = 5.0
 _original_defaults: dict[str, Any] | None = None
 
@@ -108,19 +128,29 @@ def _original_default(key: str) -> Any:
 # --------------------------------------------------------------------------- secret encryption
 
 
+@lru_cache(maxsize=4)
+def _derive_key_for(secret_key: str) -> bytes:
+    return hashlib.sha256(("pdfchat-secret:" + secret_key).encode("utf-8")).digest()
+
+
 def _derive_key() -> bytes:
     """Legacy v1 key derivation (kept only to read existing enc:v1 values)."""
-    return hashlib.sha256(("pdfchat-secret:" + get_settings().secret_key).encode("utf-8")).digest()
+    return _derive_key_for(get_settings().secret_key)
 
 
-def _aead_key() -> bytes:
+@lru_cache(maxsize=4)
+def _aead_key_for(secret_key: str) -> bytes:
     hkdf = HKDF(
         algorithm=hashes.SHA256(),
         length=32,
         salt=None,
         info=b"pdfchat-secret-v2",
     )
-    return hkdf.derive(get_settings().secret_key.encode("utf-8"))
+    return hkdf.derive(secret_key.encode("utf-8"))
+
+
+def _aead_key() -> bytes:
+    return _aead_key_for(get_settings().secret_key)
 
 
 def _keystream(nonce: bytes, length: int) -> bytes:
@@ -191,11 +221,13 @@ def mask_secret(value: Any) -> str:
 
 
 def invalidate_cache() -> None:
-    global _cache, _cache_at, _cache_generation
+    global _cache, _cache_at, _cache_generation, _applied_snapshot_id, _applied_settings_id
     with _cache_lock:
         _cache = None
         _cache_at = 0.0
         _cache_generation += 1
+        _applied_snapshot_id = -1
+        _applied_settings_id = 0
 
 
 def _schedule_post_commit_invalidation(db: Session) -> None:
@@ -222,7 +254,7 @@ def _default_value(key: str) -> Any:
 def _load_overrides(db: Session) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for row in db.scalars(select(SystemSetting)).all():
-        if row.key not in DEFAULT_KEYS:
+        if row.key not in _DEFAULT_KEY_SET:
             continue
         if row.is_secret and isinstance(row.value_json, str):
             value, ok = _decrypt_secret_strict(row.value_json)
@@ -238,28 +270,36 @@ def _load_overrides(db: Session) -> dict[str, Any]:
     return out
 
 
-def get_effective_settings(db: Session) -> dict[str, Any]:
-    """Merged runtime configuration: DB overrides with .env fallback, short TTL cache."""
-    global _cache, _cache_at
+def _get_effective_snapshot(db: Session) -> tuple[dict[str, Any], int]:
+    """Return (snapshot_dict, snapshot_id) without copying on cache hit. Callers must not mutate."""
+    global _cache, _cache_at, _cache_snapshot_id
     now = time.monotonic()
     with _cache_lock:
         if _cache is not None and now - _cache_at < _CACHE_TTL_SECONDS:
-            return dict(_cache)
+            return _cache, _cache_snapshot_id
         gen = _cache_generation
-        previous = dict(_cache) if _cache is not None else None
+        previous = _cache
     merged: dict[str, Any] = {key: _default_value(key) for key in DEFAULT_KEYS}
     try:
         overrides = _load_overrides(db)
     except Exception:
         logger.exception("Could not load runtime settings overrides; refusing to cache fallback defaults")
         # Preserve the last known-good snapshot (if any) without refreshing TTL so next request retries DB.
-        return previous if previous is not None else dict(merged)
+        return (previous if previous is not None else merged), -1
     merged.update(overrides)
     with _cache_lock:
         if _cache_generation == gen:
             _cache = merged
             _cache_at = time.monotonic()
-    return dict(merged)
+            _cache_snapshot_id += 1
+            return _cache, _cache_snapshot_id
+    return merged, -1
+
+
+def get_effective_settings(db: Session) -> dict[str, Any]:
+    """Merged runtime configuration: DB overrides with .env fallback, short TTL cache."""
+    snapshot, _snapshot_id = _get_effective_snapshot(db)
+    return dict(snapshot)
 
 
 def get_setting(db: Session, key: str, default: Any = None) -> Any:
@@ -349,7 +389,14 @@ def active_announcements(db: Session, *, role: str | None = None) -> list[dict[s
         return value
 
     now = utcnow()
-    rows = db.scalars(select(Announcement).where(Announcement.is_active.is_(True))).all()
+    role_filter = (
+        or_(Announcement.target_role.is_(None), Announcement.target_role == "", Announcement.target_role == role)
+        if role
+        else or_(Announcement.target_role.is_(None), Announcement.target_role == "")
+    )
+    rows = db.scalars(
+        select(Announcement).where(Announcement.is_active.is_(True), role_filter)
+    ).all()
     out: list[dict[str, Any]] = []
     for row in rows:
         if row.target_role and row.target_role != role:
@@ -374,6 +421,17 @@ def active_announcements(db: Session, *, role: str | None = None) -> list[dict[s
 
 def apply_runtime_overrides(db: Session | None = None) -> bool:
     """Apply DB runtime overrides onto the cached Settings object. Returns True when values changed."""
+    global _applied_snapshot_id, _applied_settings_id
+    settings = get_settings()
+    settings_id = id(settings)
+    with _cache_lock:
+        if (
+            _cache is not None
+            and _applied_snapshot_id == _cache_snapshot_id
+            and _applied_settings_id == settings_id
+            and time.monotonic() - _cache_at < _CACHE_TTL_SECONDS
+        ):
+            return False
     own = False
     if db is None:
         from app.core.db import SessionLocal
@@ -381,14 +439,13 @@ def apply_runtime_overrides(db: Session | None = None) -> bool:
         db = SessionLocal()
         own = True
     try:
-        merged = get_effective_settings(db)
+        merged, snapshot_id = _get_effective_snapshot(db)
     finally:
         if own:
             db.close()
-    settings = get_settings()
     updates: dict[str, Any] = {}
     for key, value in merged.items():
-        if key not in DEFAULT_KEYS or value is None:
+        if key not in _DEFAULT_KEY_SET or value is None:
             continue
         if not hasattr(settings, key):
             continue
@@ -409,23 +466,31 @@ def apply_runtime_overrides(db: Session | None = None) -> bool:
             logger.warning("Ignoring invalid runtime override for %s", key)
             continue
         updates[key] = value
-    changed = False
+    changed_keys: set[str] = set()
     with _apply_lock:
         for key, value in updates.items():
             current = getattr(settings, key)
             if current != value:
                 try:
                     setattr(settings, key, value)
-                    changed = True
+                    changed_keys.add(key)
                 except Exception:
                     logger.exception("Could not apply runtime override for %s", key)
-    if changed:
+    if snapshot_id >= 0:
+        with _cache_lock:
+            if snapshot_id == _cache_snapshot_id:
+                _applied_snapshot_id = snapshot_id
+                _applied_settings_id = settings_id
+    if changed_keys:
         try:
-            from app.services.embeddings import reset_embedder
-            from app.services.llm import reset_llm
+            if changed_keys & _EMBEDDER_RESET_KEYS:
+                from app.services.embeddings import reset_embedder
 
-            reset_embedder()
-            reset_llm()
+                reset_embedder()
+            if changed_keys & _LLM_RESET_KEYS:
+                from app.services.llm import reset_llm
+
+                reset_llm()
         except Exception:
             pass
-    return changed
+    return bool(changed_keys)

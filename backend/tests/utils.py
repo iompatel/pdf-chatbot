@@ -13,11 +13,19 @@ from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer
 
 
 def csrf(client: TestClient) -> str:
-    return client.cookies.get("pdfchat_csrf") or ""
+    return client.cookies.get("pdfchat_csrf") or client.cookies.get("pdfchat_admin_csrf") or ""
+
+
+def admin_csrf(client: TestClient) -> str:
+    return client.cookies.get("pdfchat_admin_csrf") or ""
 
 
 def headers(client: TestClient) -> dict[str, str]:
     return {"X-CSRF-Token": csrf(client)}
+
+
+def admin_headers(client: TestClient) -> dict[str, str]:
+    return {"X-CSRF-Token": admin_csrf(client)}
 
 
 def new_client() -> TestClient:
@@ -44,6 +52,22 @@ def register(client: TestClient, prefix: str = "user", password: str = "TestPass
 
 def login(client: TestClient, email: str, password: str) -> Any:
     return client.post("/api/v1/auth/login", json={"email": email, "password": password})
+
+
+def admin_login(
+    client: TestClient,
+    email: str,
+    password: str,
+    *,
+    mfa_code: str | None = None,
+    recovery_code: str | None = None,
+) -> Any:
+    body: dict[str, Any] = {"email": email, "password": password}
+    if mfa_code is not None:
+        body["mfa_code"] = mfa_code
+    if recovery_code is not None:
+        body["recovery_code"] = recovery_code
+    return client.post("/api/v1/admin/auth/login", json=body)
 
 
 def make_pdf(sections: list[tuple[str, str]], *, title: str = "Test Document", author: str = "Tester") -> bytes:

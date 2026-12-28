@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { ArrowLeft, FileText } from "lucide-react";
@@ -21,40 +21,42 @@ export default function CollectionDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const reqIdRef = useRef(0);
+  const busyRef = useRef(false);
 
-  useEffect(() => {
+  const load = useCallback(async () => {
     if (!id) {
       setError("Collection not found.");
       setLoading(false);
       return;
     }
-    let cancelled = false;
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
-    apiFetch<{ collection: Record<string, unknown>; documents: Array<Record<string, unknown>> }>(
-      `/api/v1/collections/${encodeURIComponent(id)}`,
-    )
-      .then((res) => {
-        if (cancelled) return;
-        setName(String(res.collection.name || "Collection"));
-        setDocs((res.documents || []).map((d) => normalizeDocument(d)));
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = (err as Error).message || "Collection not found.";
-        setError(msg);
-        toast(msg, "error");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+    try {
+      const res = await apiFetch<{ collection: Record<string, unknown>; documents: Array<Record<string, unknown>> }>(
+        `/api/v1/collections/${encodeURIComponent(id)}`,
+      );
+      if (reqId !== reqIdRef.current) return;
+      setName(String(res.collection.name || "Collection"));
+      setDocs((res.documents || []).map((d) => normalizeDocument(d)));
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      const msg = (err as Error).message || "Collection not found.";
+      setError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === reqIdRef.current) setLoading(false);
+    }
   }, [id, toast]);
 
+  useEffect(() => {
+    void load();
+  }, [load]);
+
   const startChat = async () => {
-    if (!id || busy) return;
+    if (!id || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     try {
       const res = await createConversation({
@@ -67,6 +69,7 @@ export default function CollectionDetailPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -79,12 +82,23 @@ export default function CollectionDetailPage() {
         </Link>
         <EmptyState
           icon={<FileText className="h-6 w-6" />}
-          title="Collection not found"
+          title="Collection unavailable"
           description={error}
           action={
-            <Link href="/library" className="ios-btn-primary rounded-full px-5 py-2 text-[13.5px]">
-              Back to Library
-            </Link>
+            <div className="flex flex-wrap justify-center gap-2">
+              {id ? (
+                <button
+                  type="button"
+                  onClick={() => void load()}
+                  className="ios-btn-secondary rounded-full px-5 py-2 text-[13.5px]"
+                >
+                  Retry
+                </button>
+              ) : null}
+              <Link href="/library" className="ios-btn-primary rounded-full px-5 py-2 text-[13.5px]">
+                Back to Library
+              </Link>
+            </div>
           }
         />
       </div>
@@ -112,7 +126,8 @@ export default function CollectionDetailPage() {
           <button
             disabled={busy || loading}
             onClick={async () => {
-              if (!window.confirm("Delete this collection? Documents stay in your library.")) return;
+              if (busyRef.current || !window.confirm("Delete this collection? Documents stay in your library.")) return;
+              busyRef.current = true;
               setBusy(true);
               try {
                 await deleteCollection(id);
@@ -120,6 +135,7 @@ export default function CollectionDetailPage() {
               } catch (err) {
                 toast((err as Error).message, "error");
               } finally {
+                busyRef.current = false;
                 setBusy(false);
               }
             }}
@@ -158,11 +174,14 @@ export default function CollectionDetailPage() {
         required
         confirmLabel="Save"
         onSubmit={async (value) => {
+          if (busyRef.current) return;
           const next = value.trim();
           if (!next || next === name) {
             setRenameOpen(false);
             return;
           }
+          busyRef.current = true;
+          setBusy(true);
           try {
             await renameCollection(id, next);
             setName(next);
@@ -170,6 +189,9 @@ export default function CollectionDetailPage() {
             toast("Collection renamed", "success");
           } catch (err) {
             toast((err as Error).message, "error");
+          } finally {
+            busyRef.current = false;
+            setBusy(false);
           }
         }}
       />

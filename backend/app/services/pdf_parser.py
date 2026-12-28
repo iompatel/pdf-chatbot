@@ -112,9 +112,11 @@ def _normalize_span_text(text: str) -> str:
     return text.strip()
 
 
-def _extract_page_blocks(page, page_number: int, body_size: float) -> list[TextBlock]:
+def _extract_page_blocks(
+    page, page_number: int, body_size: float, *, raw_dict: dict | None = None
+) -> list[TextBlock]:
     blocks: list[TextBlock] = []
-    raw = page.get_text("dict", sort=True)
+    raw = raw_dict if raw_dict is not None else page.get_text("dict", sort=True)
     for block in raw.get("blocks", []):
         if block.get("type") != 0:
             continue
@@ -192,14 +194,9 @@ def _extract_page_tables(page) -> list[tuple[str, list[float]]]:
     return tables_out
 
 
-def _compute_body_size(doc) -> float:
+def _compute_body_size_from_dicts(raw_pages: list[dict]) -> float:
     sizes: Counter[float] = Counter()
-    sample_pages = min(doc.page_count, 12)
-    for index in range(sample_pages):
-        try:
-            data = doc[index].get_text("dict")
-        except Exception:
-            continue
+    for data in raw_pages:
         for block in data.get("blocks", []):
             if block.get("type") != 0:
                 continue
@@ -218,6 +215,17 @@ def _compute_body_size(doc) -> float:
         if running >= total * 0.5:
             return size
     return 10.0
+
+
+def _compute_body_size(doc) -> float:
+    sample_pages = min(doc.page_count, 12)
+    raw_pages: list[dict] = []
+    for index in range(sample_pages):
+        try:
+            raw_pages.append(doc[index].get_text("dict"))
+        except Exception:
+            continue
+    return _compute_body_size_from_dicts(raw_pages)
 
 
 def _tesseract_available() -> bool:
@@ -304,11 +312,12 @@ def _render_ocr_png(page) -> bytes:
     return pixmap.tobytes("png")
 
 
-def _ocr_page(page, *, ocr_client: Any = None) -> str:
+def _ocr_page(page, *, ocr_client: Any = None, tesseract_ok: bool | None = None) -> str:
     """OCR a rendered page using Tesseract locally or a configured vision model."""
     settings = get_settings()
     png_bytes = _render_ocr_png(page)
-    if _tesseract_available():
+    use_tesseract = _tesseract_available() if tesseract_ok is None else tesseract_ok
+    if use_tesseract:
         import pytesseract
         from PIL import Image
 
@@ -401,14 +410,24 @@ def parse_pdf(
                 f"This PDF has {doc.page_count} pages, above the {page_limit}-page limit."
             )
 
-        body_size = _compute_body_size(doc)
+        # Extract layout dicts once for the first 12 pages and reuse them for block extraction
+        # so PyMuPDF does not parse the same page layout twice.
+        sample_pages = min(doc.page_count, 12)
+        cached_raw_dicts: dict[int, dict] = {}
+        for index in range(sample_pages):
+            try:
+                cached_raw_dicts[index] = doc[index].get_text("dict", sort=True)
+            except Exception:
+                continue
+        body_size = _compute_body_size_from_dicts(list(cached_raw_dicts.values()))
         current_section: str | None = None
         pages: list[ParsedPage] = []
 
         for index in range(doc.page_count):
             page = doc[index]
             page_number = index + 1
-            blocks = _extract_page_blocks(page, page_number, body_size)
+            raw_dict = cached_raw_dicts.pop(index, None)
+            blocks = _extract_page_blocks(page, page_number, body_size, raw_dict=raw_dict)
             for block in blocks:
                 if block.is_heading:
                     block.section_title = block.text
@@ -417,8 +436,7 @@ def parse_pdf(
                     block.section_title = current_section
 
             raw_text_len = sum(len(b.text) for b in blocks if not b.is_heading)
-            image_count = len(page.get_images(full=True))
-            needs_ocr = raw_text_len < 25 and image_count > 0
+            needs_ocr = raw_text_len < 25 and len(page.get_images(full=True)) > 0
 
             tables = _extract_page_tables(page)
             table_bboxes = [bbox for _, bbox in tables]
@@ -470,7 +488,11 @@ def parse_pdf(
                         if progress_callback:
                             progress_callback("ocr", 48)
                         ocr_attempts += 1
-                        ocr_text = _ocr_page(doc[candidate.page_number - 1], ocr_client=ocr_client)
+                        ocr_text = _ocr_page(
+                            doc[candidate.page_number - 1],
+                            ocr_client=ocr_client,
+                            tesseract_ok=tesseract_ok,
+                        )
                         if ocr_text:
                             candidate.ocr_applied = True
                             candidate.blocks = _ocr_blocks(ocr_text, candidate.page_number)

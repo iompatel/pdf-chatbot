@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { ArrowLeft, CheckCircle2, Loader2 } from "lucide-react";
@@ -15,6 +15,7 @@ function ResetInner() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     const t = params.get("token");
@@ -23,7 +24,7 @@ function ResetInner() {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (loading) return;
+    if (submittingRef.current) return;
     if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
       setError("Use at least 8 characters, including a letter and a number.");
       return;
@@ -32,6 +33,7 @@ function ResetInner() {
       setError("The passwords do not match.");
       return;
     }
+    submittingRef.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -43,6 +45,7 @@ function ResetInner() {
     } catch (err) {
       setError((err as Error).message || "Could not reset password.");
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

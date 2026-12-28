@@ -7,6 +7,7 @@ import mimetypes
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import BinaryIO
 
@@ -102,13 +103,22 @@ class S3Storage(StorageBackend):
         self.bucket = (settings.s3_bucket or "").strip()
         self.endpoint_url = (settings.s3_endpoint_url or "").strip() or None
         self.region = (settings.s3_region or "").strip() or "us-east-1"
+        self._health_lock = threading.Lock()
+        self._health_cache: tuple[float, tuple[bool, str]] | None = None
         self.client = boto3.client(
             "s3",
             endpoint_url=self.endpoint_url,
             aws_access_key_id=(settings.s3_access_key_id or "").strip() or None,
             aws_secret_access_key=(settings.s3_secret_access_key or "").strip() or None,
             region_name=self.region,
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+            config=Config(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                connect_timeout=5,
+                read_timeout=15,
+                max_pool_connections=25,
+                retries={"max_attempts": 2, "mode": "standard"},
+            ),
         )
 
     @staticmethod
@@ -172,11 +182,18 @@ class S3Storage(StorageBackend):
             raise
 
     def health(self) -> tuple[bool, str]:
+        now = time.monotonic()
+        with self._health_lock:
+            if self._health_cache is not None and now - self._health_cache[0] < 60.0:
+                return self._health_cache[1]
         try:
             self.client.head_bucket(Bucket=self.bucket)
-            return True, f"s3://{self.bucket}"
+            result = (True, f"s3://{self.bucket}")
         except Exception as exc:  # pragma: no cover - infra dependent
-            return False, str(exc)
+            result = (False, str(exc))
+        with self._health_lock:
+            self._health_cache = (time.monotonic(), result)
+        return result
 
 
 _storage: StorageBackend | None = None

@@ -12,6 +12,7 @@ from sqlalchemy import text
 
 from app.api import (
     admin_ai,
+    admin_auth,
     admin_content,
     admin_jobs,
     admin_plans,
@@ -38,7 +39,7 @@ from app.api import (
 )
 from app.core.config import get_settings
 from app.core.db import engine, init_db
-from app.core.middleware import RuntimeConfigMiddleware, SecurityMiddleware
+from app.core.middleware import RuntimeConfigMiddleware, SafeGZipMiddleware, SecurityMiddleware
 from app.core.observability import JsonFormatter, ObservabilityMiddleware, render_prometheus
 from app.core.storage import get_storage
 from app.services.ingestion import ingestion_manager
@@ -82,18 +83,31 @@ async def lifespan(app: FastAPI):
             apply_runtime_overrides(_cfg_db)
     except Exception:
         logger.exception("Could not apply runtime configuration overrides")
-    try:
-        ok, info = get_storage().health()
-        if not ok:
-            logger.warning("Storage backend is not ready: %s", info)
-    except Exception:
-        logger.exception("Storage backend health check failed")
-    try:
-        recovered = ingestion_manager.recover_pending()
-        if recovered:
-            logger.info("Re-queued %d interrupted ingestion job(s)", recovered)
-    except Exception:
-        logger.exception("Could not recover pending ingestion jobs")
+    import threading
+
+    def _background_startup_checks() -> None:
+        try:
+            ok, info = get_storage().health()
+            if not ok:
+                logger.warning("Storage backend is not ready: %s", info)
+        except Exception:
+            logger.exception("Storage backend health check failed")
+        try:
+            recovered = ingestion_manager.recover_pending()
+            if recovered:
+                logger.info("Re-queued %d interrupted ingestion job(s)", recovered)
+        except Exception:
+            logger.exception("Could not recover pending ingestion jobs")
+
+    # Skip blocking startup port-bind on external B2 storage health checks during cold starts.
+    if settings.environment.lower() != "test":
+        threading.Thread(
+            target=_background_startup_checks,
+            name="startup-checks",
+            daemon=True,
+        ).start()
+    else:
+        _background_startup_checks()
     logger.info(
         "API ready · ai_mode=%s · embedding_mode=%s · db=%s",
         settings.ai_mode,
@@ -145,6 +159,7 @@ def create_app() -> FastAPI:
         ],
     )
     app.add_middleware(SecurityMiddleware)
+    app.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
     app.add_middleware(ObservabilityMiddleware)
 
     @app.exception_handler(RequestValidationError)
@@ -241,6 +256,16 @@ def create_app() -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/livez", tags=["ops"])
+    def livez() -> JSONResponse:
+        # Process liveness only (no DB or external storage calls) so transient
+        # object-storage outages or daily quota caps never mark the API unroutable.
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ok"},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/health", tags=["ops"])
     @app.get(f"{settings.api_prefix}/health", tags=["ops"])
     def health() -> JSONResponse:
@@ -271,6 +296,7 @@ def create_app() -> FastAPI:
     app.include_router(saved.router, prefix=prefix)
     app.include_router(qa.router, prefix=prefix)
     app.include_router(quiz.router, prefix=prefix)
+    app.include_router(admin_auth.router, prefix=prefix)
     app.include_router(admin_users.router, prefix=prefix)
     app.include_router(admin_system.router, prefix=prefix)
     app.include_router(admin_content.router, prefix=prefix)

@@ -24,6 +24,7 @@ export default function HistoryPage() {
   const { toast } = useToast();
   const [tab, setTab] = useState<TabType>("chats");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [docFilter, setDocFilter] = useState("all");
 
   const [chats, setChats] = useState<ConversationSummary[]>([]);
@@ -31,8 +32,25 @@ export default function HistoryPage() {
   const [attempts, setAttempts] = useState<QuizAttempt[]>([]);
   const [docs, setDocs] = useState<PdfDocument[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const reqIdRef = useRef(0);
+  const busyRef = useRef(false);
+  const chatsReqIdRef = useRef(0);
+  const chatsAbortRef = useRef<AbortController | null>(null);
+  const banksReqIdRef = useRef(0);
+  const attemptsLoadedRef = useRef(false);
+  const lastChatsKeyRef = useRef<string | null>(null);
+  const lastBanksQueryRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const t = window.setTimeout(() => setDebouncedQuery(trimmed), 200);
+    return () => window.clearTimeout(t);
+  }, [query]);
 
   useEffect(() => {
     let cancelled = false;
@@ -48,37 +66,110 @@ export default function HistoryPage() {
     };
   }, [toast]);
 
-  const load = useCallback(async () => {
-    const reqId = ++reqIdRef.current;
-    try {
-      const [cRes, bRes, aRes] = await Promise.all([
-        listConversations({
-          search: query.trim(),
-          document_id: docFilter !== "all" ? docFilter : undefined,
-        }),
-        listQABanks(query.trim()),
-        listQuizAttempts(),
-      ]);
-      if (reqId !== reqIdRef.current) return;
-      setChats(cRes.conversations);
-      setBanks(bRes.banks);
-      setAttempts(
-        query.trim()
-          ? aRes.attempts.filter((a) => a.quiz_title.toLowerCase().includes(query.trim().toLowerCase()))
-          : aRes.attempts,
-      );
-    } catch (err) {
-      if (reqId !== reqIdRef.current) return;
-      toast((err as Error).message, "error");
-    } finally {
-      if (reqId === reqIdRef.current) setLoading(false);
+  const loadChats = useCallback(async (force = false) => {
+    const key = `${debouncedQuery}::${docFilter}`;
+    if (!force && lastChatsKeyRef.current === key) {
+      setLoading(false);
+      setLoadError(null);
+      return;
     }
-  }, [query, docFilter, toast]);
+    chatsAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatsAbortRef.current = controller;
+    const reqId = ++chatsReqIdRef.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const cRes = await listConversations(
+        {
+          search: debouncedQuery,
+          document_id: docFilter !== "all" ? docFilter : undefined,
+        },
+        controller.signal,
+      );
+      if (reqId !== chatsReqIdRef.current) return;
+      lastChatsKeyRef.current = key;
+      setChats(cRes.conversations);
+    } catch (err) {
+      if ((err as Error).name === "AbortError" || reqId !== chatsReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load chats";
+      setLoadError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === chatsReqIdRef.current) setLoading(false);
+    }
+  }, [debouncedQuery, docFilter, toast]);
+
+  const loadBanks = useCallback(async (force = false) => {
+    if (!force && lastBanksQueryRef.current === debouncedQuery) {
+      setLoading(false);
+      setLoadError(null);
+      return;
+    }
+    const reqId = ++banksReqIdRef.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const bRes = await listQABanks(debouncedQuery);
+      if (reqId !== banksReqIdRef.current) return;
+      lastBanksQueryRef.current = debouncedQuery;
+      setBanks(bRes.banks);
+    } catch (err) {
+      if (reqId !== banksReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load Q&A banks";
+      setLoadError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === banksReqIdRef.current) setLoading(false);
+    }
+  }, [debouncedQuery, toast]);
+
+  const loadAttempts = useCallback(async (force = false) => {
+    if (!force && attemptsLoadedRef.current) {
+      setLoading(false);
+      setLoadError(null);
+      return;
+    }
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const aRes = await listQuizAttempts();
+      attemptsLoadedRef.current = true;
+      setAttempts(aRes.attempts);
+    } catch (err) {
+      const msg = (err as Error).message || "Failed to load quiz attempts";
+      setLoadError(msg);
+      toast(msg, "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  const reloadActiveTab = useCallback(() => {
+    if (tab === "chats") void loadChats(true);
+    else if (tab === "qa") void loadBanks(true);
+    else void loadAttempts(true);
+  }, [tab, loadChats, loadBanks, loadAttempts]);
 
   useEffect(() => {
-    const t = setTimeout(() => void load(), 120);
-    return () => clearTimeout(t);
-  }, [load]);
+    if (tab === "chats") {
+      void loadChats();
+      return () => {
+        chatsAbortRef.current?.abort();
+      };
+    }
+    if (tab === "qa") {
+      void loadBanks();
+      return;
+    }
+    void loadAttempts();
+  }, [tab, loadChats, loadBanks, loadAttempts]);
+
+  const filteredAttempts = useMemo(() => {
+    const needle = debouncedQuery.toLowerCase();
+    if (!needle) return attempts;
+    return attempts.filter((a) => a.quiz_title.toLowerCase().includes(needle));
+  }, [attempts, debouncedQuery]);
 
   const groupedChats = useMemo(() => {
     const order = ["Pinned", "Today", "Yesterday", "Last 7 Days", "Older"];
@@ -92,49 +183,57 @@ export default function HistoryPage() {
   }, [chats]);
 
   const handlePinChat = async (cv: ConversationSummary) => {
-    if (busyId) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusyId(cv.id);
+    const nextPinned = !cv.is_pinned;
     try {
-      await updateConversation(cv.id, { is_pinned: !cv.is_pinned });
+      await updateConversation(cv.id, { is_pinned: nextPinned });
+      setChats((prev) => prev.map((item) => (item.id === cv.id ? { ...item, is_pinned: nextPinned } : item)));
       toast(cv.is_pinned ? "Unpinned" : "Pinned", "info");
-      await load();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusyId(null);
     }
   };
 
   const handleDeleteChat = async (id: string) => {
-    if (busyId || !window.confirm("Delete this conversation?")) return;
+    if (busyRef.current || !window.confirm("Delete this conversation?")) return;
+    busyRef.current = true;
     setBusyId(id);
     try {
       await deleteConversation(id);
+      setChats((prev) => prev.filter((item) => item.id !== id));
       toast("Deleted", "info");
-      await load();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusyId(null);
     }
   };
 
   const handleDeleteBank = async (id: string) => {
-    if (busyId || !window.confirm("Delete this Q&A bank?")) return;
+    if (busyRef.current || !window.confirm("Delete this Q&A bank?")) return;
+    busyRef.current = true;
     setBusyId(id);
     try {
       await deleteQABank(id);
+      setBanks((prev) => prev.filter((item) => item.id !== id));
       toast("Deleted Q&A bank", "info");
-      await load();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusyId(null);
     }
   };
 
   const handleExportChat = async (cv: ConversationSummary) => {
-    if (busyId) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusyId(cv.id);
     try {
       await downloadConversationExport(cv.id, "md", cv.title);
@@ -142,6 +241,7 @@ export default function HistoryPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusyId(null);
     }
   };
@@ -197,6 +297,17 @@ export default function HistoryPage() {
 
       {loading ? (
         <div className="ios-card h-40 animate-pulse" />
+      ) : loadError ? (
+        <div className="ios-card p-6 text-center space-y-3">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+          <button
+            type="button"
+            onClick={reloadActiveTab}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
+        </div>
       ) : tab === "chats" ? (
         groupedChats.length === 0 ? (
           <EmptyState icon={<Search className="h-6 w-6" />} title="No chats found" description="Start a new PDF chat to populate your history." />
@@ -262,11 +373,11 @@ export default function HistoryPage() {
             ))}
           </div>
         )
-      ) : attempts.length === 0 ? (
+      ) : filteredAttempts.length === 0 ? (
         <EmptyState icon={<Search className="h-6 w-6" />} title="No quiz attempts yet" description="Take a quiz from your PDFs to track scores and progress." />
       ) : (
         <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
-          {attempts.map((a) => (
+          {filteredAttempts.map((a) => (
             <div key={a.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[14.5px] font-semibold">{a.quiz_title}</p>

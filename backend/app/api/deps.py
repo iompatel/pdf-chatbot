@@ -15,12 +15,14 @@ from app.core.db import SessionLocal
 from app.core.rate_limit import limiter
 from app.core.security import (
     ACCESS_COOKIE,
+    ADMIN_ACCESS_COOKIE,
     REFRESH_COOKIE,
     decode_access_token,
+    decode_admin_access_token,
     hash_token,
     verify_password,
 )
-from app.models import ADMIN_ROLES, User, UserMfa, UserSession, utcnow
+from app.models import ADMIN_ROLES, STAFF_ROLES, User, UserMfa, UserSession, utcnow
 
 SESSION_EXPIRED_DETAIL = "Your session has expired. Please sign in again."
 
@@ -362,13 +364,17 @@ def _api_key_user(request: Request) -> User:
     now = utcnow()
     db = SessionLocal()
     try:
-        key = db.scalar(select(ApiKey).where(ApiKey.prefix == prefix))
-        if key is None or key.revoked_at is not None or (key.expires_at is not None and key.expires_at <= now):
+        api_row = db.execute(
+            select(ApiKey, User)
+            .join(User, User.id == ApiKey.user_id)
+            .where(ApiKey.prefix == prefix)
+        ).one_or_none()
+        if api_row is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
+        key, user = api_row
+        if key.revoked_at is not None or (key.expires_at is not None and key.expires_at <= now):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
         if not hmac.compare_digest(key.key_hash, hash_token(raw)):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
-        user = db.get(User, key.user_id)
-        if user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
         if (user.status or "active") != "active":
             raise HTTPException(
@@ -425,20 +431,18 @@ def get_current_user(request: Request) -> User:
     now = utcnow()
     db = SessionLocal()
     try:
-        session = db.get(UserSession, payload["sid"])
-        if session is None or session.user_id != payload["sub"]:
+        row = db.execute(
+            select(UserSession, User)
+            .join(User, User.id == UserSession.user_id)
+            .where(UserSession.id == payload["sid"], UserSession.user_id == payload["sub"])
+        ).one_or_none()
+        if row is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=SESSION_EXPIRED_DETAIL,
                 headers={"WWW-Authenticate": "Cookie"},
             )
-        user = db.get(User, payload["sub"])
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=SESSION_EXPIRED_DETAIL,
-                headers={"WWW-Authenticate": "Cookie"},
-            )
+        session, user = row
         # Account-status checks come before session validity so suspended/deleted accounts
         # always receive a clear 403 (even after their sessions were revoked).
         if (user.status or "active") != "active":
@@ -452,6 +456,13 @@ def get_current_user(request: Request) -> User:
                 detail="The service is temporarily under maintenance. Please try again shortly.",
             )
         if session.revoked_at is not None or session.expires_at <= now:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        if (user.role or "user") in STAFF_ROLES and not session.impersonator_id:
+            # Staff accounts (moderator, admin, super_admin) must use the isolated Admin Console.
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=SESSION_EXPIRED_DETAIL,
@@ -500,14 +511,129 @@ def get_current_user(request: Request) -> User:
         db.close()
 
 
-# --------------------------------------------------------------------------- RBAC / admin guards
+# --------------------------------------------------------------------------- isolated admin auth & RBAC
+
+
+def check_admin_ip_allowlist(request: Request, settings: Any = None) -> None:
+    """Enforce optional ADMIN_IP_ALLOWLIST (comma-separated IPs or CIDRs)."""
+    settings = settings or get_settings()
+    entries = settings.admin_ip_allowlist_entries
+    if not entries:
+        return
+    ip_str = client_ip(request)
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    for raw in entries:
+        try:
+            net = ipaddress.ip_network(raw, strict=False)
+            if addr in net:
+                return
+        except ValueError:
+            continue
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+
+
+def check_admin_origin(request: Request, settings: Any = None) -> None:
+    """Allow only configured Admin Console origins when an Origin header is supplied."""
+    settings = settings or get_settings()
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return
+    if origin not in settings.admin_cors_origin_list:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Origin not allowed.")
+
+
+def get_current_admin_user(request: Request) -> User:
+    """Authenticate strictly via isolated admin cookies signed with ADMIN_SECRET_KEY."""
+    settings = get_settings()
+    if not settings.admin_login_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin access is temporarily disabled.",
+        )
+    check_admin_ip_allowlist(request, settings)
+    check_admin_origin(request, settings)
+    if settings.is_production and not settings.admin_secret_configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication is not configured.",
+        )
+    token = request.cookies.get(ADMIN_ACCESS_COOKIE)
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=SESSION_EXPIRED_DETAIL,
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+    payload = decode_admin_access_token(token, settings)
+    if payload is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=SESSION_EXPIRED_DETAIL,
+            headers={"WWW-Authenticate": "Cookie"},
+        )
+    now = utcnow()
+    db = SessionLocal()
+    try:
+        if settings.admin_require_mfa:
+            admin_row = db.execute(
+                select(UserSession, User, UserMfa.enabled)
+                .join(User, User.id == UserSession.user_id)
+                .outerjoin(UserMfa, UserMfa.user_id == User.id)
+                .where(UserSession.id == payload["sid"], UserSession.user_id == payload["sub"])
+            ).one_or_none()
+        else:
+            pair = db.execute(
+                select(UserSession, User)
+                .join(User, User.id == UserSession.user_id)
+                .where(UserSession.id == payload["sid"], UserSession.user_id == payload["sub"])
+            ).one_or_none()
+            admin_row = (pair[0], pair[1], None) if pair is not None else None
+        if admin_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        session, user, mfa_enabled = admin_row
+        if (
+            session.revoked_at is not None
+            or session.expires_at <= now
+            or session.impersonator_id is not None
+            or (user.status or "active") != "active"
+            or (user.role or "user") not in STAFF_ROLES
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Cookie"},
+            )
+        if settings.admin_require_mfa and not bool(mfa_enabled):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Two-factor authentication must be enabled to access the Admin Console.",
+            )
+        if user.last_active_at is None or (now - user.last_active_at).total_seconds() >= 60:
+            user.last_active_at = now
+            db.commit()
+        request.state.admin_session_id = session.id
+        request.state.admin_user_id = user.id
+        request.state.session_id = session.id
+        request.state.user_id = user.id
+        request.state.impersonator_id = None
+        db.expunge(user)
+        return user
+    finally:
+        db.close()
 
 
 def require_role(*allowed_roles: str):
-    """Dependency factory restricting a route to the listed roles."""
+    """Dependency factory restricting an admin route to the listed staff roles."""
     allowed = frozenset(allowed_roles)
 
-    def _dependency(user: User = Depends(get_current_user)) -> User:
+    def _dependency(user: User = Depends(get_current_admin_user)) -> User:
         if (user.role or "user") not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

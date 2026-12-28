@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Flame, TrendingUp } from "lucide-react";
 import { apiFetch } from "@/lib/api";
 import { EmptyState, SkeletonCard } from "@/components/ui/primitives";
@@ -9,27 +9,28 @@ export default function StudyPage() {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
 
-  const load = useCallback(async (isCancelled?: () => boolean) => {
+  const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await apiFetch<Record<string, unknown>>("/api/v1/quiz/study-analytics");
-      if (!isCancelled?.()) setData(res);
+      if (reqId === reqIdRef.current) setData(res);
     } catch (err) {
-      if (!isCancelled?.()) {
+      if (reqId === reqIdRef.current) {
         setError((err as Error).message || "Failed to load study analytics.");
       }
     } finally {
-      if (!isCancelled?.()) setLoading(false);
+      if (reqId === reqIdRef.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    void load(() => cancelled);
+    void load();
     return () => {
-      cancelled = true;
+      reqIdRef.current += 1;
     };
   }, [load]);
 

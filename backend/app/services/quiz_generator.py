@@ -14,6 +14,7 @@ Question strategies:
 
 from __future__ import annotations
 
+import bisect
 import calendar
 import math
 import random
@@ -569,10 +570,11 @@ def _build_term_pools(
     chunks: Sequence[SourceChunk], *, fallback: bool = False
 ) -> dict[str, TermPool]:
     """Extract candidate key terms (proper phrases + frequent long words) per document."""
-    text_by_doc: dict[str, str] = {}
+    parts_by_doc: dict[str, list[str]] = {}
     for chunk in chunks:
         title = (chunk.document_title or "Document").strip()
-        text_by_doc[title] = text_by_doc.get(title, "") + "\n" + _clean_chunk_text(chunk.content)
+        parts_by_doc.setdefault(title, []).append(_clean_chunk_text(chunk.content))
+    text_by_doc = {title: "\n".join(parts) for title, parts in parts_by_doc.items()}
 
     pools: dict[str, TermPool] = {}
     for title, text in text_by_doc.items():
@@ -608,8 +610,13 @@ def _build_term_pools(
         if fallback:
             # Tiny docs rarely repeat terms; proper nouns, acronyms and distinctive
             # single words keep key-term questions possible without inventing facts.
+            phrase_starts = [span[0] for span in phrase_spans]
+
             def inside_phrase(start: int, end: int) -> bool:
-                return any(start < p_end and end > p_start for p_start, p_end in phrase_spans)
+                idx = bisect.bisect_left(phrase_starts, end)
+                if idx > 0 and phrase_spans[idx - 1][1] > start:
+                    return True
+                return False
 
             for pattern, skip in ((_PROPER_WORD_RE, _PROPER_SKIP), (_ACRONYM_RE, _ACRONYM_SKIP)):
                 for match in pattern.finditer(text):
@@ -684,22 +691,34 @@ def _build_term_items(
 ) -> list[TermItem]:
     items: list[TermItem] = []
     seen: set[str] = set()
+    compiled_by_doc: dict[str, list[tuple[str, str, re.Pattern[str]]]] = {}
+    for doc_title, pool_entry in term_pools.items():
+        if not pool_entry.answers:
+            continue
+        compiled_by_doc[doc_title] = [
+            (
+                term,
+                term.lower(),
+                re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", re.I),
+            )
+            for term in pool_entry.answers
+        ]
     for chunk in chunks:
         doc_title = (chunk.document_title or "Document").strip()
-        pool_entry = term_pools.get(doc_title)
-        pool = pool_entry.answers if pool_entry else []
-        if not pool:
+        pool_patterns = compiled_by_doc.get(doc_title)
+        if not pool_patterns:
             continue
         topic = _title_topic(chunk.section_title, doc_title)
-        pool_lower = [(t, t.lower()) for t in pool]
 
         for sentence in _split_sentences(chunk.content):
             sentence = _strip_sentence(sentence)
             if not (min_sentence_len <= len(sentence) <= 300):
                 continue
+            sentence_low = sentence.lower()
             matches: list[tuple[int, str, str]] = []  # (len, term, masked)
-            for term, term_low in pool_lower:
-                pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", re.I)
+            for term, term_low, pattern in pool_patterns:
+                if term_low not in sentence_low:
+                    continue
                 found = pattern.search(sentence)
                 if not found:
                     continue

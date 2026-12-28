@@ -27,6 +27,7 @@ from tests.utils import (
     login,
     make_pdf,
     new_client,
+    admin_login,
     register,
     stream_chat,
     unique_email,
@@ -51,7 +52,7 @@ def _create_super_admin() -> tuple[TestClient, str]:
         db.add(user)
         db.commit()
     client = new_client()
-    assert login(client, email, password).status_code == 200
+    assert admin_login(client, email, password).status_code == 200
     return client, password
 
 

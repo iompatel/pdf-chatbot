@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
@@ -29,9 +29,8 @@ import {
 import { useToast } from "@/components/providers";
 import { MessageMarkdown } from "@/components/chat/MessageMarkdown";
 import { ModalSheet, PromptDialog, SegmentedControl } from "@/components/ui/primitives";
-import HelpfulRating from "@/components/kokonutui/helpful-rating";
 import LiquidGlassButton from "@/components/kokonutui/liquid-glass-button";
-import { apiFetch, streamChatMessage } from "@/lib/api";
+import { apiFetch, ApiError, streamChatMessage } from "@/lib/api";
 import {
   createSavedNote,
   createShareLink,
@@ -51,6 +50,18 @@ const PdfViewer = dynamic(
     loading: () => (
       <div className="flex h-full items-center justify-center bg-[var(--bg-secondary)]/50 text-[13px] text-[var(--text-tertiary)]">
         Loading PDF viewer...
+      </div>
+    ),
+  },
+);
+
+const HelpfulRating = dynamic(
+  () => import("@/components/kokonutui/helpful-rating"),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-36 items-center justify-center text-[13px] text-[var(--text-tertiary)]">
+        Loading rating form...
       </div>
     ),
   },
@@ -87,6 +98,7 @@ function ChatWorkspaceInner() {
   const [conv, setConv] = useState<ConversationDetail | null>(null);
   const [allDocs, setAllDocs] = useState<PdfDocument[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [showPdfDesktop, setShowPdfDesktop] = useState(true);
   const [mobileTab, setMobileTab] = useState<"chat" | "pdf">("chat");
@@ -109,6 +121,11 @@ function ChatWorkspaceInner() {
   const streamingRef = useRef(false);
   const activeStreamIdRef = useRef(0);
   const loadReqIdRef = useRef(0);
+  const mutatingRef = useRef(false);
+  const bookmarkRef = useRef(false);
+  const feedbackRef = useRef(false);
+  const exportRef = useRef(false);
+  const shareRef = useRef(false);
   const appliedPromptConvRef = useRef<string | null>(null);
   const messagesScrollRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
@@ -118,6 +135,7 @@ function ChatWorkspaceInner() {
   const loadWorkspace = useCallback(async () => {
     const reqId = ++loadReqIdRef.current;
     setLoading(true);
+    setLoadError(null);
     try {
       const [cRes, dRes] = await Promise.all([
         getConversationDetail(convId),
@@ -139,8 +157,14 @@ function ChatWorkspaceInner() {
       forceScrollRef.current = true;
     } catch (err) {
       if (reqId !== loadReqIdRef.current) return;
-      toast((err as Error).message || "Conversation not found", "error");
-      router.replace("/history");
+      const msg = (err as Error).message || "Conversation not found";
+      if (err instanceof ApiError && err.status === 404) {
+        toast(msg, "error");
+        router.replace("/history");
+        return;
+      }
+      setLoadError(msg);
+      toast(msg, "error");
     } finally {
       if (reqId === loadReqIdRef.current) setLoading(false);
     }
@@ -181,13 +205,21 @@ function ChatWorkspaceInner() {
     isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
 
-  const viewerDocs = conv
-    ? conv.scope_mode === "all"
-      ? allDocs
-      : conv.documents
-    : [];
+  const viewerDocs = useMemo(
+    () => (conv ? (conv.scope_mode === "all" ? allDocs : conv.documents) : []),
+    [conv, allDocs],
+  );
 
-  const handleCitationClick = (cit: Citation) => {
+  const handleViewerDocChange = useCallback((id: string) => {
+    setActiveDocId(id);
+    setHighlightSnippet(null);
+  }, []);
+
+  const handleClearHighlight = useCallback(() => {
+    setHighlightSnippet(null);
+  }, []);
+
+  const handleCitationClick = useCallback((cit: Citation) => {
     const targetDoc = cit.document_id
       ? viewerDocs.find((d) => d.id === cit.document_id)
       : viewerDocs.find((d) => d.title === cit.document_name);
@@ -200,7 +232,7 @@ function ChatWorkspaceInner() {
     setHighlightSnippet(cit.snippet);
     setShowPdfDesktop(true);
     setMobileTab("pdf");
-  };
+  }, [viewerDocs, toast]);
 
   const handleSend = async (customText?: string, customMode?: typeof mode, regenerate = false) => {
     const text = regenerate ? "" : (customText ?? input).trim();
@@ -375,12 +407,13 @@ function ChatWorkspaceInner() {
   };
 
   const createConversationShare = async (password: string) => {
-    if (!conv) return;
+    if (!conv || shareRef.current) return;
     const trimmedPw = password.trim();
     if (trimmedPw.length > 0 && trimmedPw.length < 8) {
       toast("Share password must be at least 8 characters.", "error");
       return;
     }
+    shareRef.current = true;
     try {
       const res = await createShareLink({
         resource_type: "conversation",
@@ -402,11 +435,14 @@ function ChatWorkspaceInner() {
       }
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      shareRef.current = false;
     }
   };
 
   const handleTogglePin = async () => {
-    if (!conv || mutating) return;
+    if (!conv || mutatingRef.current) return;
+    mutatingRef.current = true;
     setMutating(true);
     try {
       const res = await updateConversation(conv.id, { is_pinned: !conv.is_pinned });
@@ -415,6 +451,7 @@ function ChatWorkspaceInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   };
@@ -425,12 +462,14 @@ function ChatWorkspaceInner() {
   };
 
   const renameConversationTo = async (title: string) => {
-    if (!conv) return;
+    if (!conv || mutatingRef.current) return;
     const trimmed = title.trim();
     if (!trimmed || trimmed === conv.title) {
       setRenameOpen(false);
       return;
     }
+    mutatingRef.current = true;
+    setMutating(true);
     try {
       const res = await updateConversation(conv.id, { title: trimmed });
       setConv((prev) => (prev && prev.id === conv.id ? res.conversation : prev));
@@ -438,11 +477,15 @@ function ChatWorkspaceInner() {
       toast("Conversation renamed", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      mutatingRef.current = false;
+      setMutating(false);
     }
   };
 
   const handleArchiveConversation = async () => {
-    if (!conv || mutating) return;
+    if (!conv || mutatingRef.current) return;
+    mutatingRef.current = true;
     setMutating(true);
     try {
       await updateConversation(conv.id, { is_archived: true });
@@ -451,12 +494,14 @@ function ChatWorkspaceInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   };
 
   const handleDeleteConversation = async () => {
-    if (!conv || mutating || !window.confirm("Delete this conversation permanently?")) return;
+    if (!conv || mutatingRef.current || !window.confirm("Delete this conversation permanently?")) return;
+    mutatingRef.current = true;
     setMutating(true);
     try {
       await deleteConversation(conv.id);
@@ -465,12 +510,14 @@ function ChatWorkspaceInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   };
 
   const handleUpdateScopeDocs = async (nextIds: string[]) => {
-    if (!conv || mutating) return;
+    if (!conv || mutatingRef.current) return;
+    mutatingRef.current = true;
     setMutating(true);
     try {
       const res = await updateConversation(conv.id, { scope_mode: "selected", document_ids: nextIds });
@@ -482,11 +529,14 @@ function ChatWorkspaceInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   };
 
   const handleBookmark = async (msg: ChatMessage) => {
+    if (bookmarkRef.current) return;
+    bookmarkRef.current = true;
     try {
       await createSavedNote({
         message_id: msg.id.startsWith("temp-") ? null : msg.id,
@@ -498,10 +548,14 @@ function ChatWorkspaceInner() {
       toast("Saved to Bookmarks", "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      bookmarkRef.current = false;
     }
   };
 
   const handleFeedback = async (msgId: string, val: 1 | -1) => {
+    if (feedbackRef.current) return;
+    feedbackRef.current = true;
     const targetConvId = conv?.id;
     try {
       await apiFetch(`/api/v1/messages/${encodeURIComponent(msgId)}/feedback`, {
@@ -519,24 +573,53 @@ function ChatWorkspaceInner() {
       toast("Thanks for the feedback!", "info");
     } catch (err) {
       toast((err as Error).message || "Could not save feedback", "error");
+    } finally {
+      feedbackRef.current = false;
     }
   };
 
   const handleExport = async (format: "md" | "txt" | "pdf") => {
-    if (!conv) return;
+    if (!conv || exportRef.current) return;
+    exportRef.current = true;
     try {
       await downloadConversationExport(conv.id, format, conv.title);
       setExportOpen(false);
       toast(`Exported as .${format}`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      exportRef.current = false;
     }
   };
 
-  if (loading || !conv) {
+  if (loading) {
     return (
       <div className="flex h-full items-center justify-center">
         <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+      </div>
+    );
+  }
+
+  if (!conv) {
+    return (
+      <div className="flex h-full items-center justify-center px-4">
+        <div className="ios-card w-full max-w-md space-y-3 p-6 text-center">
+          <p className="text-[14.5px] font-semibold text-[var(--danger)]">
+            {loadError || "Could not load conversation."}
+          </p>
+          <div className="flex flex-wrap justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadWorkspace()}
+              className="ios-btn-primary rounded-full px-4 py-2 text-[13px]"
+            >
+              Retry
+            </button>
+            <Link href="/history" className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]">
+              Back to History
+            </Link>
+          </div>
+        </div>
       </div>
     );
   }
@@ -662,12 +745,9 @@ function ChatWorkspaceInner() {
             activeDocId={activeDocId}
             activePage={activePage}
             highlightSnippet={highlightSnippet}
-            onChangeDoc={(id) => {
-              setActiveDocId(id);
-              setHighlightSnippet(null);
-            }}
+            onChangeDoc={handleViewerDocChange}
             onChangePage={setActivePage}
-            onClearHighlight={() => setHighlightSnippet(null)}
+            onClearHighlight={handleClearHighlight}
           />
         </div>
 
@@ -990,17 +1070,24 @@ function ChatWorkspaceInner() {
       >
         <div className="space-y-2">
           <button
+            disabled={mutating}
             onClick={async () => {
+              if (mutatingRef.current) return;
+              mutatingRef.current = true;
+              setMutating(true);
               try {
                 const res = await updateConversation(conv.id, { scope_mode: "all", document_ids: [] });
-                setConv(res.conversation);
+                setConv((prev) => (prev && prev.id === conv.id ? res.conversation : prev));
                 setAddPdfOpen(false);
                 toast("Switched to All Library scope", "info");
               } catch (err) {
                 toast((err as Error).message, "error");
+              } finally {
+                mutatingRef.current = false;
+                setMutating(false);
               }
             }}
-            className="flex w-full items-center justify-between rounded-2xl bg-[var(--accent-soft)] px-4 py-3 text-[14px] font-semibold text-[var(--accent)]"
+            className="flex w-full items-center justify-between rounded-2xl bg-[var(--accent-soft)] px-4 py-3 text-[14px] font-semibold text-[var(--accent)] disabled:opacity-50"
           >
             <span>Search All Library ({allDocs.length} PDFs)</span>
             {conv.scope_mode === "all" && <Check className="h-4 w-4" />}

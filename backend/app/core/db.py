@@ -19,7 +19,11 @@ settings = get_settings()
 _is_sqlite = settings.database_url.startswith("sqlite")
 
 _engine_kwargs: dict = {
-    "connect_args": {"check_same_thread": False, "timeout": 30} if _is_sqlite else {},
+    "connect_args": (
+        {"check_same_thread": False, "timeout": 30}
+        if _is_sqlite
+        else {"connect_timeout": 10}
+    ),
     "pool_pre_ping": True,
     "future": True,
 }
@@ -192,6 +196,13 @@ def init_db() -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS idx_chunks_tsv_gin "
                     "ON document_chunks USING gin (to_tsvector('english', content))"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS idx_chunks_tsv_section_gin "
+                    "ON document_chunks USING gin "
+                    "(to_tsvector('english', coalesce(section_title, '') || ' ' || content))"
                 )
             )
 

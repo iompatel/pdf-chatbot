@@ -5,7 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, insert, or_, select
 
 from app.core.config import get_settings
 from app.core.db import session_scope
@@ -249,7 +249,6 @@ class IngestionManager:
             doc = db.get(Document, job.document_id) if job else None
             if not job or not doc or doc.status == "deleted":
                 return
-            db.refresh(job)
             if job.status == "canceled":
                 return
             if _is_stale_job(db, job):
@@ -365,7 +364,11 @@ class IngestionManager:
                 for chunk in chunks
             ]
             vectors: list[list[float]] = []
-            batch_size = 32
+            embedder_batch = int(getattr(embedder, "batch_size", 0) or 0)
+            # Align outer chunking with the embedder's configured batch size (allowing up to 2
+            # concurrent provider batches per progress update) and throttle progress commits.
+            batch_size = min(128, embedder_batch * 2) if embedder_batch > 0 else 64
+            last_embed_progress = time.monotonic()
             for start in range(0, len(texts), batch_size):
                 batch_texts = texts[start : start + batch_size]
                 batch_vectors = embedder.embed_documents(batch_texts)
@@ -375,16 +378,28 @@ class IngestionManager:
                     )
                 vectors.extend(batch_vectors)
                 done = min(len(texts), start + batch_size)
-                pct = 60 + int(done / max(1, len(texts)) * 32)
+                now_mono = time.monotonic()
+                should_write = done == len(texts) or (now_mono - last_embed_progress >= 0.4)
                 with session_scope() as p_db:
-                    cur_job = p_db.get(IngestionJob, job_id)
-                    cur_doc = p_db.get(Document, document_id)
-                    if cur_job is None or cur_job.status == "canceled" or cur_doc is None or cur_doc.status == "deleted":
-                        raise JobCanceled()
-                    cur_job.progress_pct = pct
-                    cur_doc.progress_pct = pct
-                    cur_doc.stage_message = f"Embedding passages {done}/{len(texts)}"
-                    p_db.commit()
+                    if should_write:
+                        last_embed_progress = now_mono
+                        cur_job = p_db.get(IngestionJob, job_id)
+                        cur_doc = p_db.get(Document, document_id)
+                        if cur_job is None or cur_job.status == "canceled" or cur_doc is None or cur_doc.status == "deleted":
+                            raise JobCanceled()
+                        pct = 60 + int(done / max(1, len(texts)) * 32)
+                        cur_job.progress_pct = pct
+                        cur_doc.progress_pct = pct
+                        cur_doc.stage_message = f"Embedding passages {done}/{len(texts)}"
+                        p_db.commit()
+                    else:
+                        status_row = p_db.execute(
+                            select(IngestionJob.status, Document.status)
+                            .join(Document, Document.id == IngestionJob.document_id)
+                            .where(IngestionJob.id == job_id, Document.id == document_id)
+                        ).first()
+                        if status_row is None or status_row[0] == "canceled" or status_row[1] == "deleted":
+                            raise JobCanceled()
 
             if len(vectors) != len(chunks):
                 raise EmbeddingProviderError(
@@ -406,21 +421,24 @@ class IngestionManager:
                     return
                 db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == document_id))
                 db.flush()
-                for chunk, vector in zip(chunks, vectors):
-                    db.add(
-                        DocumentChunk(
-                            document_id=document_id,
-                            user_id=user_id,
-                            chunk_index=chunk.chunk_index,
-                            page_number=chunk.page_number,
-                            section_title=chunk.section_title,
-                            content=chunk.content,
-                            token_count=chunk.token_count,
-                            bbox_json=chunk.bbox_json,
-                            embedding=vector,
-                            embedding_model=embedder.model_id,
-                        )
-                    )
+                model_id = embedder.model_id
+                chunk_rows = [
+                    {
+                        "document_id": document_id,
+                        "user_id": user_id,
+                        "chunk_index": chunk.chunk_index,
+                        "page_number": chunk.page_number,
+                        "section_title": chunk.section_title,
+                        "content": chunk.content,
+                        "token_count": chunk.token_count,
+                        "bbox_json": chunk.bbox_json,
+                        "embedding": vector,
+                        "embedding_model": model_id,
+                    }
+                    for chunk, vector in zip(chunks, vectors)
+                ]
+                if chunk_rows:
+                    db.execute(insert(DocumentChunk), chunk_rows)
                 now = utcnow()
                 doc.chunk_count = len(chunks)
                 doc.embedding_model = embedder.model_id
