@@ -1025,7 +1025,7 @@ export default function AvatarPicker({
       <div
         {...props}
         className={cn(
-          "mx-auto w-full max-w-[360px] rounded-2xl border border-zinc-200 bg-white p-5 text-zinc-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100",
+          "mx-auto w-full max-w-[360px] rounded-2xl border border-zinc-200 bg-white p-4 sm:p-5 text-zinc-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100",
           className
         )}
         ref={rootRef}

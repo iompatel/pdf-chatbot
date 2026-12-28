@@ -107,7 +107,7 @@ export default function DashboardPage() {
       />
 
       {loading ? (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           {[1, 2, 3, 4].map((i) => <SkeletonCard key={i} />)}
         </div>
       ) : error && !data ? (
@@ -122,10 +122,10 @@ export default function DashboardPage() {
           </button>
         </div>
       ) : data && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-5">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-4 sm:p-5">
             <p className="apple-eyebrow text-[10px]">PDFs in library</p>
-            <p className="mt-2.5 text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
+            <p className="mt-2.5 text-[30px] sm:text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
               {data.stats.total_docs}
             </p>
             <p className="mt-3 text-[12px] font-medium text-[var(--success)]">
@@ -133,9 +133,9 @@ export default function DashboardPage() {
             </p>
           </motion.div>
 
-          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.05, ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-5">
+          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.05, ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-4 sm:p-5">
             <p className="apple-eyebrow text-[10px]">Pages indexed</p>
-            <p className="mt-2.5 text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
+            <p className="mt-2.5 text-[30px] sm:text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
               {data.stats.total_pages.toLocaleString()}
             </p>
             <p className="mt-3 text-[12px] text-[var(--text-tertiary)] tabular-nums">
@@ -143,9 +143,9 @@ export default function DashboardPage() {
             </p>
           </motion.div>
 
-          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1, ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-5">
+          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.1, ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-4 sm:p-5">
             <p className="apple-eyebrow text-[10px]">Q&amp;A sets</p>
-            <p className="mt-2.5 text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
+            <p className="mt-2.5 text-[30px] sm:text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
               {data.stats.total_qa_sets ?? 0}
             </p>
             <p className="mt-3 text-[12px] text-[var(--text-tertiary)]">
@@ -153,9 +153,9 @@ export default function DashboardPage() {
             </p>
           </motion.div>
 
-          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15, ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-5">
+          <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15, ease: [0.23, 1, 0.32, 1], duration: 0.5 }} className="ios-card apple-card-hover p-4 sm:p-5">
             <p className="apple-eyebrow text-[10px]">Avg quiz score</p>
-            <p className="mt-2.5 text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
+            <p className="mt-2.5 text-[30px] sm:text-[38px] font-semibold tracking-[-0.05em] tabular-nums leading-none">
               {data.stats.total_quiz_attempts ? `${data.stats.avg_quiz_score ?? 0}%` : "—"}
             </p>
             <p className="mt-3 text-[12px] font-medium text-[var(--success)] tabular-nums">

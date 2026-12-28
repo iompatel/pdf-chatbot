@@ -281,7 +281,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       {notes.length > 0 && (
         <aside
           aria-label="Live notifications"
-          className="pointer-events-none fixed right-3 top-3 z-50 w-[min(22rem,calc(100vw-1.5rem))] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)]"
+          className="pointer-events-none fixed left-3 right-3 top-3 z-50 sm:left-auto sm:w-[22rem] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)]"
         >
           <div className="pointer-events-auto">
             <NotificationStack

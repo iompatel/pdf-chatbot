@@ -633,7 +633,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {showNotif && (
         <>
           <div className="fixed inset-0 z-40" onClick={() => setShowNotif(false)} />
-          <PopoverSurface className="fixed bottom-16 left-4 z-50 w-[320px] ios-glass-strong rounded-[22px] overflow-hidden">
+          <PopoverSurface className="fixed bottom-16 left-3 right-3 z-50 w-auto max-w-[320px] sm:left-4 sm:right-auto sm:w-[320px] ios-glass-strong rounded-[22px] overflow-hidden">
             <div className="flex items-center justify-between border-b border-[var(--separator)] px-4 py-3">
               <span className="text-[14px] font-semibold">Activity</span>
             </div>

@@ -347,6 +347,12 @@ body {
   contain-intrinsic-size: auto 84px;
 }
 
+/* Prevent horizontal overflow on narrow phones while keeping sticky elements working */
+html,
+body {
+  overflow-x: clip;
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
