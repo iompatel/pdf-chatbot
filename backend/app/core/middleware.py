@@ -528,3 +528,53 @@ class RuntimeConfigMiddleware:
             if should_refresh:
                 await asyncio.to_thread(self._refresh)
         await self.app(scope, receive, send)
+
+
+class BackpressureMiddleware:
+    """Bounded in-flight request guard returning 503 + Retry-After before exhausting RAM/CPU.
+
+    Skips liveness probes, SSE streams (which are bounded by EventBus), and OPTIONS preflights.
+    """
+
+    def __init__(self, app: ASGIApp, max_concurrent: int = 200) -> None:
+        self.app = app
+        self.max_concurrent = max(20, int(max_concurrent or 200))
+        self._in_flight = 0
+        self._lock = asyncio.Lock()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        method = str(scope.get("method", "GET")).upper()
+        path = (scope.get("path", "") or "/").rstrip("/") or "/"
+        if (
+            method == "OPTIONS"
+            or path in {"/livez", "/api/v1/admin/auth/ping", "/api/v1/events/stream"}
+            or path.endswith("/events")
+        ):
+            await self.app(scope, receive, send)
+            return
+        async with self._lock:
+            if self._in_flight >= self.max_concurrent:
+                body = json.dumps({"detail": "Server is busy. Please retry in a moment."}).encode("utf-8")
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 503,
+                        "headers": [
+                            (b"content-type", b"application/json"),
+                            (b"content-length", str(len(body)).encode()),
+                            (b"retry-after", b"2"),
+                            (b"cache-control", b"no-store"),
+                        ],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+            self._in_flight += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            async with self._lock:
+                self._in_flight = max(0, self._in_flight - 1)

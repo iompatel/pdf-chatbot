@@ -4,6 +4,8 @@ import React, { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/providers";
 import { AppShell } from "@/components/layout/AppShell";
+import { RealtimeProvider } from "@/components/RealtimeProvider";
+import { ScrollRestoration } from "@/components/ScrollRestoration";
 import Loader from "@/components/kokonutui/loader";
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
@@ -28,5 +30,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
     );
   }
 
-  return <AppShell>{children}</AppShell>;
+  return (
+    <RealtimeProvider>
+      <ScrollRestoration />
+      <AppShell>{children}</AppShell>
+    </RealtimeProvider>
+  );
 }

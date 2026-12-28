@@ -1092,10 +1092,10 @@ export default function AvatarPicker({
             </div>
           </div>
 
-          <div className="mt-5 flex items-center justify-between gap-3">
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5 sm:flex-nowrap sm:justify-between sm:gap-3">
             <div
               aria-label="Avatar options"
-              className="flex gap-2"
+              className="flex flex-wrap justify-center gap-1.5 sm:flex-nowrap sm:gap-2"
               role="toolbar"
             >
               {slots.map((slotVariant, i) => {

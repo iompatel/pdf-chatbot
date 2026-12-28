@@ -1,11 +1,33 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useAuth, useTheme, useToast } from "@/components/providers";
 import { ModalSheet, PromptDialog, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
 import UndoButton from "@/components/kokonutui/undo-button";
 import { apiFetch } from "@/lib/api";
+
+const AvatarPicker = dynamic(() => import("@/components/kokonutui/avatar-picker"), {
+  ssr: false,
+  loading: () => (
+    <div className="mx-auto flex h-[380px] w-full max-w-[360px] items-center justify-center rounded-2xl border border-[var(--separator)] text-[13px] text-[var(--text-secondary)]">
+      Loading avatar picker…
+    </div>
+  ),
+});
+
+function parseAvatarSeed(seed: string | null | undefined, fallbackName: string): { displayName: string; variant: number } {
+  if (!seed) return { displayName: fallbackName || "User", variant: 0 };
+  const idx = seed.lastIndexOf(":");
+  if (idx <= 0) return { displayName: fallbackName || "User", variant: 0 };
+  const parsedName = seed.slice(0, idx).trim();
+  const parsedVariant = Number.parseInt(seed.slice(idx + 1), 10);
+  return {
+    displayName: parsedName || fallbackName || "User",
+    variant: Number.isFinite(parsedVariant) ? parsedVariant : 0,
+  };
+}
 import {
   changePassword,
   deleteAccount,
@@ -62,6 +84,7 @@ export default function SettingsPage() {
   const [displayName, setDisplayName] = useState(userFullName);
   const [nameBusy, setNameBusy] = useState(false);
   const [avatarOpen, setAvatarOpen] = useState(false);
+  const [avatarTab, setAvatarTab] = useState<"generated" | "url">("generated");
   const [avatarUrlInput, setAvatarUrlInput] = useState(user?.avatar_url || "");
   const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
@@ -1067,48 +1090,95 @@ export default function SettingsPage() {
         open={avatarOpen}
         onClose={() => setAvatarOpen(false)}
         title="Profile avatar"
-        subtitle="Provide a direct https:// image URL, or clear your avatar to use initials."
-        maxWidth="max-w-md"
+        subtitle="Generate a custom interactive avatar (works on mobile, tablet & desktop) or use a direct image URL."
+        maxWidth="max-w-lg"
       >
-        <form onSubmit={handleSaveAvatarUrl} className="space-y-4">
-          <input
-            type="url"
-            value={avatarUrlInput}
-            onChange={(e) => setAvatarUrlInput(e.target.value)}
-            placeholder="https://example.com/avatar.png"
-            className="ios-input w-full px-3.5 py-2.5 text-[14px]"
+        <div className="max-h-[80dvh] space-y-4 overflow-y-auto px-0.5 pb-1">
+          <SegmentedControl
+            value={avatarTab}
+            onChange={setAvatarTab}
+            options={[
+              { value: "generated", label: "Avatar Picker" },
+              { value: "url", label: "Image URL" },
+            ]}
           />
-          <div className="flex flex-wrap justify-between gap-2">
-            {userAvatarUrl ? (
-              <button
-                type="button"
-                disabled={avatarBusy}
-                onClick={() => void handleRemoveAvatar()}
-                className="rounded-full bg-[var(--danger-soft)] px-4 py-2 text-[13px] font-semibold text-[var(--danger)] disabled:opacity-50"
-              >
-                Remove avatar
-              </button>
-            ) : (
-              <span />
-            )}
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={() => setAvatarOpen(false)}
-                className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={avatarBusy}
-                className="ios-btn-primary rounded-full px-4 py-2 text-[13px] disabled:opacity-50"
-              >
-                {avatarBusy ? "Saving…" : "Save avatar"}
-              </button>
+
+          {avatarTab === "generated" ? (
+            <div className="space-y-3">
+              <AvatarPicker
+                defaultValue={parseAvatarSeed(user?.preferences?.avatar_seed, userFullName)}
+                title="Customize your avatar"
+                description="Drag the dial, tap an option, or hit shuffle — works with touch, mouse & keyboard."
+                submitLabel={avatarBusy ? "Saving…" : "Save avatar"}
+                onComplete={async ({ displayName: pickedName, seed }) => {
+                  if (avatarBusyRef.current) return;
+                  avatarBusyRef.current = true;
+                  setAvatarBusy(true);
+                  try {
+                    const updated = await updatePreferences({ avatar_seed: seed });
+                    setUser(updated);
+                    if (pickedName && pickedName !== userFullName) {
+                      const renamed = await updateProfile(pickedName);
+                      setUser(renamed);
+                    }
+                    setAvatarOpen(false);
+                    toast("Avatar saved", "success");
+                  } catch (err) {
+                    toast((err as Error).message || "Could not save avatar.", "error");
+                  } finally {
+                    avatarBusyRef.current = false;
+                    setAvatarBusy(false);
+                  }
+                }}
+              />
+              {user?.preferences?.avatar_seed && (
+                <p className="text-center text-[11.5px] text-[var(--text-tertiary)]">
+                  Saved seed: <code className="font-mono">{user.preferences.avatar_seed}</code>
+                </p>
+              )}
             </div>
-          </div>
-        </form>
+          ) : (
+            <form onSubmit={handleSaveAvatarUrl} className="space-y-4">
+              <input
+                type="url"
+                value={avatarUrlInput}
+                onChange={(e) => setAvatarUrlInput(e.target.value)}
+                placeholder="https://example.com/avatar.png"
+                className="ios-input w-full px-3.5 py-2.5 text-[14px]"
+              />
+              <div className="flex flex-wrap justify-between gap-2">
+                {userAvatarUrl ? (
+                  <button
+                    type="button"
+                    disabled={avatarBusy}
+                    onClick={() => void handleRemoveAvatar()}
+                    className="rounded-full bg-[var(--danger-soft)] px-4 py-2 text-[13px] font-semibold text-[var(--danger)] disabled:opacity-50"
+                  >
+                    Remove avatar
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAvatarOpen(false)}
+                    className="ios-btn-secondary rounded-full px-4 py-2 text-[13px]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={avatarBusy}
+                    className="ios-btn-primary rounded-full px-4 py-2 text-[13px] disabled:opacity-50"
+                  >
+                    {avatarBusy ? "Saving…" : "Save avatar"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+        </div>
       </ModalSheet>
 
       <PromptDialog

@@ -153,6 +153,20 @@ function LibraryInner() {
     };
   }, [loadDocuments]);
 
+  useEffect(() => {
+    const onRealtime = (event: Event) => {
+      const detail = (event as CustomEvent<{ type?: string }>).detail;
+      if (detail?.type === "document.updated") {
+        void loadDocuments({ silent: true });
+      } else if (detail?.type === "collection.updated") {
+        void loadCollections();
+        void loadDocuments({ silent: true });
+      }
+    };
+    window.addEventListener("pdfchat:realtime", onRealtime);
+    return () => window.removeEventListener("pdfchat:realtime", onRealtime);
+  }, [loadDocuments, loadCollections]);
+
   const hasProcessing = useMemo(
     () => docs.some((doc) => ["queued", "parsing", "ocr", "indexing"].includes(doc.status)),
     [docs],

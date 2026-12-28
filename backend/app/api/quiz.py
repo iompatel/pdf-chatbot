@@ -346,6 +346,9 @@ def generate_quiz_endpoint(
     db.add(attempt)
     db.commit()
     db.refresh(attempt)
+    from app.services.events import publish_event
+
+    publish_event(user.id, "quiz.updated", {"action": "created", "quiz_id": attempt.id, "total": len(questions)})
     return _attempt_out(attempt, config=payload)
 
 
@@ -680,6 +683,19 @@ def submit_quiz(
             detail="This quiz has already been submitted.",
         )
     db.commit()
+    from app.services.events import publish_event
+
+    publish_event(
+        user.id,
+        "quiz.updated",
+        {
+            "action": "completed",
+            "quiz_id": attempt.id,
+            "score": int(result["score"]),
+            "total": int(result["total"]),
+            "percentage": float(result["percentage"]),
+        },
+    )
     dispatch_event_async(
         user.id,
         "quiz.completed",
@@ -705,4 +721,7 @@ def delete_quiz_attempt(
     attempt = _get_attempt(db, user.id, attempt_id)
     db.delete(attempt)
     db.commit()
+    from app.services.events import publish_event
+
+    publish_event(user.id, "quiz.updated", {"action": "deleted", "quiz_id": attempt_id})
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -47,6 +47,14 @@ export default function DashboardPage() {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    const onRealtime = () => {
+      void load();
+    };
+    window.addEventListener("pdfchat:realtime", onRealtime);
+    return () => window.removeEventListener("pdfchat:realtime", onRealtime);
+  }, [load]);
+
   const startChatWithDocs = async (docIds: string[], title?: string) => {
     if (startingRef.current) return;
     startingRef.current = true;
