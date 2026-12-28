@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -51,108 +51,103 @@ def admin_overview(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     now = utcnow()
-    total_users = int(db.scalar(select(func.count(User.id))) or 0)
-    active_users = int(
-        db.scalar(select(func.count(User.id)).where(User.status == "active")) or 0
-    )
-    suspended_users = int(
-        db.scalar(select(func.count(User.id)).where(User.status == "suspended")) or 0
-    )
-    deleted_users = int(
-        db.scalar(select(func.count(User.id)).where(User.status == "deleted")) or 0
-    )
-    new_users_7d = int(
-        db.scalar(
-            select(func.count(User.id)).where(User.created_at >= now - timedelta(days=7))
-        )
-        or 0
-    )
-    new_users_30d = int(
-        db.scalar(
-            select(func.count(User.id)).where(User.created_at >= now - timedelta(days=30))
-        )
-        or 0
-    )
+    d7 = now - timedelta(days=7)
+    d30 = now - timedelta(days=30)
 
-    status_rows = db.execute(
-        select(Document.status, func.count(Document.id)).group_by(Document.status)
+    user_row = db.execute(
+        select(
+            func.count(User.id),
+            func.coalesce(func.sum(case((User.status == "active", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.status == "suspended", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.status == "deleted", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.created_at >= d7, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.created_at >= d30, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((User.status != "deleted", User.storage_quota_b), else_=0)), 0),
+        )
+    ).one()
+    total_users = int(user_row[0] or 0)
+    active_users = int(user_row[1] or 0)
+    suspended_users = int(user_row[2] or 0)
+    deleted_users = int(user_row[3] or 0)
+    new_users_7d = int(user_row[4] or 0)
+    new_users_30d = int(user_row[5] or 0)
+    storage_quota = int(user_row[6] or 0)
+
+    doc_rows = db.execute(
+        select(
+            Document.status,
+            func.count(Document.id),
+            func.coalesce(func.sum(case((Document.is_scanned.is_(True), 1), else_=0)), 0),
+            func.coalesce(func.sum(Document.ocr_pages), 0),
+            func.coalesce(func.sum(Document.page_count), 0),
+            func.coalesce(func.sum(Document.chunk_count), 0),
+            func.coalesce(func.sum(Document.size_bytes), 0),
+        ).group_by(Document.status)
     ).all()
-    docs_by_status = {str(row[0]): int(row[1]) for row in status_rows}
+    docs_by_status: dict[str, int] = {}
+    scanned_docs = 0
+    ocr_pages = 0
+    pages_total = 0
+    chunks_total = 0
+    storage_used = 0
+    for st, cnt, scanned, ocr_p, pages, chunks, size_b in doc_rows:
+        st_key = str(st)
+        docs_by_status[st_key] = int(cnt or 0)
+        scanned_docs += int(scanned or 0)
+        ocr_pages += int(ocr_p or 0)
+        storage_used += int(size_b or 0)
+        if st_key == "ready":
+            pages_total = int(pages or 0)
+            chunks_total = int(chunks or 0)
     documents_total = sum(docs_by_status.values())
     ready_docs = docs_by_status.get("ready", 0)
-    scanned_docs = int(
-        db.scalar(select(func.count(Document.id)).where(Document.is_scanned.is_(True))) or 0
-    )
-    ocr_pages = int(db.scalar(select(func.coalesce(func.sum(Document.ocr_pages), 0))) or 0)
-    pages_total = int(
-        db.scalar(
-            select(func.coalesce(func.sum(Document.page_count), 0)).where(
-                Document.status == "ready"
-            )
-        )
-        or 0
-    )
-    chunks_total = int(
-        db.scalar(
-            select(func.coalesce(func.sum(Document.chunk_count), 0)).where(
-                Document.status == "ready"
-            )
-        )
-        or 0
-    )
-    storage_used = int(
-        db.scalar(select(func.coalesce(func.sum(Document.size_bytes), 0))) or 0
-    )
-    storage_quota = int(
-        db.scalar(
-            select(func.coalesce(func.sum(User.storage_quota_b), 0)).where(
-                User.status != "deleted"
-            )
-        )
-        or 0
-    )
 
-    conversations_total = int(db.scalar(select(func.count(Conversation.id))) or 0)
-    messages_total = int(db.scalar(select(func.count(Message.id))) or 0)
-    saved_notes_total = int(db.scalar(select(func.count(SavedNote.id))) or 0)
-    collections_total = int(db.scalar(select(func.count(Collection.id))) or 0)
+    counts_row = db.execute(
+        select(
+            select(func.count(Conversation.id)).scalar_subquery(),
+            select(func.count(SavedNote.id)).scalar_subquery(),
+            select(func.count(Collection.id)).scalar_subquery(),
+            select(func.count(UserSession.id))
+            .where(UserSession.revoked_at.is_(None), UserSession.expires_at > now)
+            .scalar_subquery(),
+        )
+    ).one()
+    conversations_total = int(counts_row[0] or 0)
+    saved_notes_total = int(counts_row[1] or 0)
+    collections_total = int(counts_row[2] or 0)
+    active_sessions = int(counts_row[3] or 0)
 
-    avg_latency = db.scalar(
-        select(func.avg(Message.latency_ms)).where(Message.latency_ms.is_not(None))
-    )
-    prompt_tokens = int(
-        db.scalar(select(func.coalesce(func.sum(Message.prompt_tokens), 0))) or 0
-    )
-    output_tokens = int(
-        db.scalar(select(func.coalesce(func.sum(Message.output_tokens), 0))) or 0
-    )
-    thumbs_up = int(
-        db.scalar(select(func.count(Message.id)).where(Message.feedback == 1)) or 0
-    )
-    thumbs_down = int(
-        db.scalar(select(func.count(Message.id)).where(Message.feedback == -1)) or 0
-    )
+    msg_row = db.execute(
+        select(
+            func.avg(Message.latency_ms),
+            func.coalesce(func.sum(Message.prompt_tokens), 0),
+            func.coalesce(func.sum(Message.output_tokens), 0),
+            func.coalesce(func.sum(case((Message.feedback == 1, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((Message.feedback == -1, 1), else_=0)), 0),
+            func.count(Message.id),
+        )
+    ).one()
+    avg_latency = msg_row[0]
+    prompt_tokens = int(msg_row[1] or 0)
+    output_tokens = int(msg_row[2] or 0)
+    thumbs_up = int(msg_row[3] or 0)
+    thumbs_down = int(msg_row[4] or 0)
+    messages_total = int(msg_row[5] or 0)
     feedback_total = thumbs_up + thumbs_down
 
-    quizzes_total = int(db.scalar(select(func.count(QuizAttempt.id))) or 0)
     quiz_row = db.execute(
         select(
             func.count(QuizAttempt.id),
-            func.coalesce(func.avg(QuizAttempt.percentage), 0.0),
-        ).where(QuizAttempt.status == "completed")
-    ).one()
-    quizzes_completed = int(quiz_row[0] or 0)
-    avg_quiz_score = round(float(quiz_row[1] or 0.0), 1)
-
-    active_sessions = int(
-        db.scalar(
-            select(func.count(UserSession.id)).where(
-                UserSession.revoked_at.is_(None),
-                UserSession.expires_at > now,
-            )
+            func.coalesce(func.sum(case((QuizAttempt.status == "completed", 1), else_=0)), 0),
+            func.coalesce(
+                func.avg(case((QuizAttempt.status == "completed", QuizAttempt.percentage), else_=None)),
+                0.0,
+            ),
         )
-        or 0
-    )
+    ).one()
+    quizzes_total = int(quiz_row[0] or 0)
+    quizzes_completed = int(quiz_row[1] or 0)
+    avg_quiz_score = round(float(quiz_row[2] or 0.0), 1)
 
     settings = get_settings()
     try:
@@ -396,19 +391,16 @@ def list_admin_sessions(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     now = utcnow()
-    stmt = (
-        select(UserSession, User)
-        .join(User, User.id == UserSession.user_id)
-        .where(UserSession.revoked_at.is_(None), UserSession.expires_at > now)
-    )
+    filters = [UserSession.revoked_at.is_(None), UserSession.expires_at > now]
     visibility = manageable_owner_clause(actor, UserSession.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if user_id:
-        stmt = stmt.where(UserSession.user_id == user_id)
-    if search and search.strip():
+        filters.append(UserSession.user_id == user_id)
+    has_search = bool(search and search.strip())
+    if has_search:
         needle = like_pattern(search.strip())
-        stmt = stmt.where(
+        filters.append(
             or_(
                 User.email.ilike(needle, escape="\\"),
                 User.full_name.ilike(needle, escape="\\"),
@@ -416,27 +408,43 @@ def list_admin_sessions(
                 UserSession.device_label.ilike(needle, escape="\\"),
             )
         )
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    count_stmt = select(func.count(UserSession.id)).join(User, User.id == UserSession.user_id).where(*filters)
+    total = int(db.scalar(count_stmt) or 0)
     rows = db.execute(
-        stmt.order_by(UserSession.last_used_at.desc(), UserSession.id.desc())
+        select(
+            UserSession.id,
+            UserSession.user_id,
+            UserSession.device_label,
+            UserSession.user_agent,
+            UserSession.ip_address,
+            UserSession.created_at,
+            UserSession.last_used_at,
+            UserSession.expires_at,
+            User.email,
+            User.full_name,
+            User.role,
+        )
+        .join(User, User.id == UserSession.user_id)
+        .where(*filters)
+        .order_by(UserSession.last_used_at.desc(), UserSession.id.desc())
         .limit(limit)
         .offset(offset)
     ).all()
     items = [
         {
-            "id": session.id,
-            "user_id": session.user_id,
-            "user_email": user.email,
-            "user_full_name": user.full_name,
-            "user_role": user.role,
-            "device_label": session.device_label or "Unknown device",
-            "user_agent": session.user_agent,
-            "ip_address": session.ip_address,
-            "created_at": iso(session.created_at),
-            "last_used_at": iso(session.last_used_at),
-            "expires_at": iso(session.expires_at),
+            "id": sid,
+            "user_id": uid,
+            "user_email": email,
+            "user_full_name": full_name,
+            "user_role": role,
+            "device_label": dlabel or "Unknown device",
+            "user_agent": ua,
+            "ip_address": ip,
+            "created_at": iso(created_at),
+            "last_used_at": iso(last_used_at),
+            "expires_at": iso(expires_at),
         }
-        for session, user in rows
+        for sid, uid, dlabel, ua, ip, created_at, last_used_at, expires_at, email, full_name, role in rows
     ]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 

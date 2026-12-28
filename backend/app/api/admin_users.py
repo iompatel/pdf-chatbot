@@ -258,25 +258,84 @@ def list_admin_users(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt, used_expr = _users_stmt(
-        search=search,
-        role=role,
-        status_value=status_filter,
-        plan_tier=plan_tier,
-        email_verified=email_verified,
-        created_from=created_from,
-        created_to=created_to,
-        storage_min_pct=storage_min_pct,
-        storage_max_pct=storage_max_pct,
+    needs_usage_join = (
+        storage_min_pct is not None or storage_max_pct is not None or sort == "storage"
     )
     visibility = manageable_owner_clause(actor, User.id)
+    if needs_usage_join:
+        stmt, used_expr = _users_stmt(
+            search=search,
+            role=role,
+            status_value=status_filter,
+            plan_tier=plan_tier,
+            email_verified=email_verified,
+            created_from=created_from,
+            created_to=created_to,
+            storage_min_pct=storage_min_pct,
+            storage_max_pct=storage_max_pct,
+        )
+        if visibility is not None:
+            stmt = stmt.where(visibility)
+        total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        rows = db.execute(
+            stmt.order_by(*_order_for_users(sort, used_expr)).limit(limit).offset(offset)
+        ).all()
+        items = [_user_row(user, used, docs) for user, used, docs in rows]
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+    filters = []
+    if search and search.strip():
+        needle = like_pattern(search.strip())
+        filters.append(
+            or_(
+                User.full_name.ilike(needle, escape="\\"),
+                User.email.ilike(needle, escape="\\"),
+                User.id.ilike(needle, escape="\\"),
+            )
+        )
+    if role and role not in {"all", ""}:
+        filters.append(User.role == role)
+    if status_filter and status_filter not in {"all", ""}:
+        filters.append(User.status == status_filter)
+    if plan_tier and plan_tier not in {"all", ""}:
+        filters.append(User.plan_tier == plan_tier)
+    if email_verified is not None:
+        filters.append(User.email_verified.is_(email_verified))
+    if created_from is not None:
+        filters.append(User.created_at >= datetime.combine(created_from, time.min))
+    if created_to is not None:
+        end = datetime.combine(created_to, time.min) + timedelta(days=1)
+        filters.append(User.created_at < end)
     if visibility is not None:
-        stmt = stmt.where(visibility)
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
-    rows = db.execute(
-        stmt.order_by(*_order_for_users(sort, used_expr)).limit(limit).offset(offset)
-    ).all()
-    items = [_user_row(user, used, docs) for user, used, docs in rows]
+        filters.append(visibility)
+
+    total = int(db.scalar(select(func.count(User.id)).where(*filters)) or 0)
+    users = list(
+        db.scalars(
+            select(User)
+            .where(*filters)
+            .order_by(*_order_for_users(sort, None))
+            .limit(limit)
+            .offset(offset)
+        ).all()
+    )
+    usage_by_user: dict[str, tuple[int, int]] = {}
+    if users:
+        page_ids = [u.id for u in users]
+        usage_rows = db.execute(
+            select(
+                Document.user_id,
+                func.coalesce(func.sum(Document.size_bytes), 0),
+                func.count(Document.id),
+            )
+            .where(Document.user_id.in_(page_ids))
+            .group_by(Document.user_id)
+        ).all()
+        usage_by_user = {uid: (int(used or 0), int(cnt or 0)) for uid, used, cnt in usage_rows}
+    items = [
+        _user_row(user, *usage_by_user.get(user.id, (0, 0)))
+        for user in users
+    ]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -464,6 +523,7 @@ def get_admin_user(
 ) -> dict[str, Any]:
     user = _get_user_or_404(db, user_id)
     ensure_can_manage_user(actor, user)
+    now = utcnow()
     doc_row = db.execute(
         select(
             func.count(Document.id),
@@ -476,40 +536,41 @@ def get_admin_user(
     pages_count = int(doc_row[1] or 0)
     chunks_count = int(doc_row[2] or 0)
     used_bytes = int(doc_row[3] or 0)
-    collections_count = int(
-        db.scalar(select(func.count(Collection.id)).where(Collection.user_id == user_id)) or 0
-    )
-    conversations_count = int(
-        db.scalar(select(func.count(Conversation.id)).where(Conversation.user_id == user_id)) or 0
-    )
-    messages_count = int(
-        db.scalar(select(func.count(Message.id)).where(Message.user_id == user_id)) or 0
-    )
-    saved_notes_count = int(
-        db.scalar(select(func.count(SavedNote.id)).where(SavedNote.user_id == user_id)) or 0
-    )
-    quizzes_total = int(
-        db.scalar(select(func.count(QuizAttempt.id)).where(QuizAttempt.user_id == user_id)) or 0
-    )
-    quiz_row = db.execute(
+
+    counts_row = db.execute(
         select(
-            func.count(QuizAttempt.id),
-            func.coalesce(func.avg(QuizAttempt.percentage), 0.0),
-        ).where(QuizAttempt.user_id == user_id, QuizAttempt.status == "completed")
-    ).one()
-    quizzes_completed = int(quiz_row[0] or 0)
-    avg_quiz_score = round(float(quiz_row[1] or 0.0), 1)
-    now = utcnow()
-    active_sessions = int(
-        db.scalar(
-            select(func.count(UserSession.id)).where(
+            select(func.count(Collection.id)).where(Collection.user_id == user_id).scalar_subquery(),
+            select(func.count(Conversation.id)).where(Conversation.user_id == user_id).scalar_subquery(),
+            select(func.count(Message.id)).where(Message.user_id == user_id).scalar_subquery(),
+            select(func.count(SavedNote.id)).where(SavedNote.user_id == user_id).scalar_subquery(),
+            select(func.count(UserSession.id))
+            .where(
                 UserSession.user_id == user_id,
                 UserSession.revoked_at.is_(None),
                 UserSession.expires_at > now,
             )
+            .scalar_subquery(),
         )
-        or 0
-    )
+    ).one()
+    collections_count = int(counts_row[0] or 0)
+    conversations_count = int(counts_row[1] or 0)
+    messages_count = int(counts_row[2] or 0)
+    saved_notes_count = int(counts_row[3] or 0)
+    active_sessions = int(counts_row[4] or 0)
+
+    quiz_row = db.execute(
+        select(
+            func.count(QuizAttempt.id),
+            func.coalesce(func.sum(case((QuizAttempt.status == "completed", 1), else_=0)), 0),
+            func.coalesce(
+                func.avg(case((QuizAttempt.status == "completed", QuizAttempt.percentage), else_=None)),
+                0.0,
+            ),
+        ).where(QuizAttempt.user_id == user_id)
+    ).one()
+    quizzes_total = int(quiz_row[0] or 0)
+    quizzes_completed = int(quiz_row[1] or 0)
+    avg_quiz_score = round(float(quiz_row[2] or 0.0), 1)
     recent_logs = db.scalars(
         select(AuditLog)
         .where(
@@ -760,14 +821,14 @@ def admin_reset_password(
         )
     now = utcnow()
     force_reset = bool(payload.force_reset) if payload is not None else False
-    previous = db.scalars(
-        select(PasswordResetToken).where(
+    db.execute(
+        update(PasswordResetToken)
+        .where(
             PasswordResetToken.user_id == target.id,
             PasswordResetToken.used_at.is_(None),
         )
-    ).all()
-    for old in previous:
-        old.used_at = now
+        .values(used_at=now)
+    )
     raw_token = generate_token(32)
     db.add(
         PasswordResetToken(

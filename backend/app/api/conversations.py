@@ -11,6 +11,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, load_only, selectinload
 
 from app.api.deps import enforce_rate_limit, get_current_user
+from app.core.config import get_settings
 from app.core.db import SessionLocal, get_db
 from app.core.sql_utils import like_pattern
 from app.core.sse import SSE_HEADERS, sse_line
@@ -93,8 +94,17 @@ def _validate_document_ids(db: Session, user_id: str, document_ids: list[str]) -
 
 
 def _conversation_detail(db: Session, user: User, conv: Conversation) -> dict[str, Any]:
-    names = _collection_map(db, user.id)
+    api_prefix = get_settings().api_prefix.rstrip("/")
     scope_docs = get_scope_documents(db, user.id, conv)
+    needed_col_ids = {d.collection_id for d in scope_docs if d.collection_id}
+    if conv.collection_id:
+        needed_col_ids.add(conv.collection_id)
+    names: dict[str, Collection] = {}
+    if needed_col_ids:
+        rows = db.scalars(
+            select(Collection).where(Collection.user_id == user.id, Collection.id.in_(needed_col_ids))
+        ).all()
+        names = {c.id: c for c in rows}
     linked_ids = list(
         db.scalars(
             select(ConversationDocument.document_id)
@@ -110,7 +120,16 @@ def _conversation_detail(db: Session, user: User, conv: Conversation) -> dict[st
             .order_by(Message.created_at.asc(), Message.id.asc())
         ).all()
     )
-    available_doc_ids = set(db.scalars(select(Document.id).where(accessible_documents_clause(user.id))).all())
+    cited_doc_ids = {c.document_id for m in msgs for c in m.citations if c.document_id}
+    available_doc_ids: set[str] = set()
+    if cited_doc_ids:
+        available_doc_ids = set(
+            db.scalars(
+                select(Document.id).where(
+                    accessible_documents_clause(user.id), Document.id.in_(cited_doc_ids)
+                )
+            ).all()
+        )
     msg_ids = [m.id for m in msgs]
     saved_map: dict[str, str] = {}
     if msg_ids:
@@ -133,7 +152,9 @@ def _conversation_detail(db: Session, user: User, conv: Conversation) -> dict[st
         "collection": collection_out(collection) if collection else None,
         "documents": [
             document_out(
-                d, collection_name=names[d.collection_id].name if d.collection_id in names else None
+                d,
+                collection_name=names[d.collection_id].name if d.collection_id in names else None,
+                api_prefix=api_prefix,
             )
             for d in scope_docs
         ],
@@ -145,13 +166,45 @@ def _conversation_detail(db: Session, user: User, conv: Conversation) -> dict[st
     }
 
 
-def _conversation_cards(db: Session, user_id: str, convs: list[Conversation]) -> list[dict[str, Any]]:
+def _conversation_cards(
+    db: Session,
+    user_id: str,
+    convs: list[Conversation],
+    *,
+    collection_map: dict[str, Collection] | None = None,
+) -> list[dict[str, Any]]:
     if not convs:
         return []
-    names = _collection_map(db, user_id)
+    needed_col_ids = {c.collection_id for c in convs if c.collection_id}
+    if collection_map is not None:
+        names = collection_map
+    elif needed_col_ids:
+        col_rows = db.scalars(
+            select(Collection).where(Collection.user_id == user_id, Collection.id.in_(needed_col_ids))
+        ).all()
+        names = {c.id: c for c in col_rows}
+    else:
+        names = {}
+
     ids = [c.id for c in convs]
-    ready_docs = list(
-        db.scalars(
+    selected_conv_ids = [c.id for c in convs if c.scope_mode not in {"all", "collection"}]
+    linked: dict[str, list[str]] = defaultdict(list)
+    all_linked_doc_ids: set[str] = set()
+    if selected_conv_ids:
+        linked_rows = db.execute(
+            select(ConversationDocument.conversation_id, ConversationDocument.document_id)
+            .where(ConversationDocument.conversation_id.in_(selected_conv_ids))
+            .order_by(ConversationDocument.added_at)
+        ).all()
+        for conv_id, doc_id in linked_rows:
+            linked[conv_id].append(doc_id)
+            all_linked_doc_ids.add(doc_id)
+
+    has_all_scope = any(c.scope_mode == "all" for c in convs)
+    collection_scope_ids = {c.collection_id for c in convs if c.scope_mode == "collection" and c.collection_id}
+    ready_docs: list[Document] = []
+    if has_all_scope or collection_scope_ids or all_linked_doc_ids:
+        doc_stmt = (
             select(Document)
             .options(
                 load_only(
@@ -165,23 +218,21 @@ def _conversation_cards(db: Session, user_id: str, convs: list[Conversation]) ->
                 )
             )
             .where(accessible_documents_clause(user_id), Document.status == "ready")
-            .order_by(Document.created_at.asc())
-        ).all()
-    )
+        )
+        if not has_all_scope:
+            scope_preds = []
+            if all_linked_doc_ids:
+                scope_preds.append(Document.id.in_(all_linked_doc_ids))
+            if collection_scope_ids:
+                scope_preds.append(Document.collection_id.in_(collection_scope_ids))
+            doc_stmt = doc_stmt.where(or_(*scope_preds))
+        ready_docs = list(db.scalars(doc_stmt.order_by(Document.created_at.asc())).all())
+
     ready_by_id = {d.id: d for d in ready_docs}
     ready_by_collection: dict[str, list[Document]] = defaultdict(list)
     for d in ready_docs:
         if d.collection_id:
             ready_by_collection[d.collection_id].append(d)
-
-    linked_rows = db.execute(
-        select(ConversationDocument.conversation_id, ConversationDocument.document_id)
-        .where(ConversationDocument.conversation_id.in_(ids))
-        .order_by(ConversationDocument.added_at)
-    ).all()
-    linked: dict[str, list[str]] = defaultdict(list)
-    for conv_id, doc_id in linked_rows:
-        linked[conv_id].append(doc_id)
 
     counts_rows = db.execute(
         select(Message.conversation_id, func.count(Message.id))
@@ -300,7 +351,7 @@ def list_conversations(
             )
         stmt = stmt.where(or_(*scope_conditions))
 
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    total = int(db.scalar(stmt.with_only_columns(func.count(Conversation.id)).order_by(None)) or 0)
     if sort == "oldest":
         order_by = (Conversation.last_msg_at.asc(), Conversation.id.asc())
     elif sort == "title":
@@ -509,8 +560,9 @@ def _export_response(
             .order_by(Message.created_at.asc(), Message.id.asc())
         ).all()
     )
-    names = _collection_map(db, user.id)
-    collection = names.get(conv.collection_id) if conv.collection_id else None
+    collection = db.get(Collection, conv.collection_id) if conv.collection_id else None
+    if collection is not None and collection.user_id != user.id:
+        collection = None
     docs = get_scope_documents(db, user.id, conv)
     payload, media_type, filename = export_conversation(
         conv,

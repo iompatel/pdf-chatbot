@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -88,9 +87,8 @@ def _impersonation_info(request: Request, db: Session) -> dict[str, Any] | None:
 
 @router.get("")
 def get_me(request: Request, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict:
-    db_user = _load_user(db, user.id)
     return {
-        "user": user_out(db_user, used_bytes=storage_used_bytes(db, db_user.id)),
+        "user": user_out(user, used_bytes=storage_used_bytes(db, user.id)),
         "impersonating": _impersonation_info(request, db),
     }
 
@@ -364,11 +362,12 @@ def export_account(
     cards_by_deck: dict[str, list[Flashcard]] = {}
     for card in cards:
         cards_by_deck.setdefault(card.deck_id, []).append(card)
+    api_prefix = get_settings().api_prefix.rstrip("/")
     payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
         "user": user_out(db_user, used_bytes=storage_used_bytes(db, db_user.id)),
         "collections": [collection_out(c) for c in collections],
-        "documents": [document_out(d) for d in documents],
+        "documents": [document_out(d, api_prefix=api_prefix) for d in documents],
         "conversations": conv_out,
         "saved_answers": [saved_out(n, available_doc_ids=docs_available) for n in notes],
         "quiz_attempts": [
@@ -411,10 +410,9 @@ def export_account(
             for deck in decks
         ],
     }
-    body = json.dumps(payload, ensure_ascii=False, indent=2)
     filename = f"pdfchat-export-{datetime.now(timezone.utc).strftime('%Y%m%d')}.json"
     return JSONResponse(
-        content=json.loads(body),
+        content=payload,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",

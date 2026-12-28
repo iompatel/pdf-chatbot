@@ -7,7 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Text, cast, func, or_, select, update
+from sqlalchemy import Text, case, cast, exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -161,9 +161,18 @@ def _assert_can_manage_owner(db: Session, actor: User, user_id: str) -> User | N
     return owner
 
 
+def _owner_tuple(user_id: str | None, email: str | None, full_name: str | None, role: str | None) -> dict[str, Any] | None:
+    if user_id is None:
+        return None
+    return {"id": user_id, "email": email, "full_name": full_name, "role": role}
+
+
 def _assert_many_manageable(db: Session, actor: User, user_ids: set[str]) -> None:
-    for user_id in user_ids:
-        _assert_can_manage_owner(db, actor, user_id)
+    if not user_ids or (actor.role or "user") == "super_admin":
+        return
+    owners = db.scalars(select(User).where(User.id.in_(user_ids))).all()
+    for owner in owners:
+        ensure_can_manage_user(actor, owner)
 
 
 # =========================================================================== Documents
@@ -187,17 +196,14 @@ def admin_list_documents(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = (
-        select(Document, User, Collection.name)
-        .outerjoin(User, User.id == Document.user_id)
-        .outerjoin(Collection, Collection.id == Document.collection_id)
-    )
+    filters = []
     visibility = manageable_owner_clause(actor, Document.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
-    if search and search.strip():
+        filters.append(visibility)
+    has_search = bool(search and search.strip())
+    if has_search:
         needle = like_pattern(search.strip())
-        stmt = stmt.where(
+        filters.append(
             or_(
                 Document.title.ilike(needle, escape="\\"),
                 Document.original_name.ilike(needle, escape="\\"),
@@ -207,33 +213,49 @@ def admin_list_documents(
         )
     if status_filter and status_filter not in {"all", ""}:
         if status_filter == "processing":
-            stmt = stmt.where(Document.status.in_(PROCESSING_STATUSES))
+            filters.append(Document.status.in_(PROCESSING_STATUSES))
         else:
-            stmt = stmt.where(Document.status == status_filter)
+            filters.append(Document.status == status_filter)
     if owner_id:
-        stmt = stmt.where(Document.user_id == owner_id)
+        filters.append(Document.user_id == owner_id)
     if collection_id:
-        stmt = stmt.where(Document.collection_id == collection_id)
+        filters.append(Document.collection_id == collection_id)
     if is_scanned is not None:
-        stmt = stmt.where(Document.is_scanned.is_(is_scanned))
+        filters.append(Document.is_scanned.is_(is_scanned))
     if requires_password is not None:
-        stmt = stmt.where(Document.requires_password.is_(requires_password))
+        filters.append(Document.requires_password.is_(requires_password))
     if embedding_model:
-        stmt = stmt.where(Document.embedding_model == embedding_model)
+        filters.append(Document.embedding_model == embedding_model)
     if min_size is not None:
-        stmt = stmt.where(Document.size_bytes >= min_size)
+        filters.append(Document.size_bytes >= min_size)
     if max_size is not None:
-        stmt = stmt.where(Document.size_bytes <= max_size)
+        filters.append(Document.size_bytes <= max_size)
     if date_from is not None:
-        stmt = stmt.where(Document.created_at >= datetime.combine(date_from, time.min))
+        filters.append(Document.created_at >= datetime.combine(date_from, time.min))
     if date_to is not None:
-        stmt = stmt.where(Document.created_at < datetime.combine(date_to, time.min) + timedelta(days=1))
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        filters.append(Document.created_at < datetime.combine(date_to, time.min) + timedelta(days=1))
+    count_stmt = select(func.count(Document.id))
+    if has_search:
+        count_stmt = count_stmt.outerjoin(User, User.id == Document.user_id)
+    total = int(db.scalar(count_stmt.where(*filters)) or 0)
     rows = db.execute(
-        stmt.order_by(Document.created_at.desc(), Document.id.desc()).limit(limit).offset(offset)
+        select(Document, User.id, User.email, User.full_name, User.role, Collection.name)
+        .outerjoin(User, User.id == Document.user_id)
+        .outerjoin(Collection, Collection.id == Document.collection_id)
+        .where(*filters)
+        .order_by(Document.created_at.desc(), Document.id.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
+    api_prefix = get_settings().api_prefix.rstrip("/")
+    items = []
+    for doc, uid, uemail, ufull_name, urole, cname in rows:
+        data = document_out(doc, collection_name=cname, api_prefix=api_prefix)
+        data["owner"] = _owner_tuple(uid, uemail, ufull_name, urole)
+        data["owner_id"] = doc.user_id
+        items.append(data)
     return {
-        "items": [_admin_doc(doc, owner, cname) for doc, owner, cname in rows],
+        "items": items,
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -435,15 +457,16 @@ def admin_reindex_bulk(
             ids.update(db.scalars(failed_stmt).all())
         if payload.stale:
             active_model = get_embedder().model_id
-            stale_chunk_docs = select(DocumentChunk.document_id).where(
-                or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
+            has_stale_chunk = exists().where(
+                DocumentChunk.document_id == Document.id,
+                or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model),
             )
             stale_stmt = select(Document.id).where(
                 Document.status == "ready",
                 or_(
                     Document.embedding_model.is_(None),
                     Document.embedding_model != active_model,
-                    Document.id.in_(stale_chunk_docs),
+                    has_stale_chunk,
                 ),
             )
             if visibility is not None:
@@ -714,45 +737,32 @@ def admin_list_collections(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = (
-        select(Collection, User, func.count(Document.id))
-        .join(User, User.id == Collection.user_id)
-        .outerjoin(Document, Document.collection_id == Collection.id)
-    )
+    filters = []
     visibility = manageable_owner_clause(actor, Collection.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
-    if search and search.strip():
+        filters.append(visibility)
+    has_search = bool(search and search.strip())
+    if has_search:
         needle = like_pattern(search.strip())
-        stmt = stmt.where(or_(Collection.name.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))
+        filters.append(or_(Collection.name.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))
     if owner_id:
-        stmt = stmt.where(Collection.user_id == owner_id)
-    count_filters = []
-    if visibility is not None:
-        count_filters.append(visibility)
-    if search and search.strip():
-        count_needle = like_pattern(search.strip())
-        count_filters.append(
-            or_(Collection.name.ilike(count_needle, escape="\\"), User.email.ilike(count_needle, escape="\\"))
-        )
-    if owner_id:
-        count_filters.append(Collection.user_id == owner_id)
-    count_stmt = select(func.count()).select_from(
-        select(Collection.id)
-        .join(User, User.id == Collection.user_id)
-        .where(*count_filters)
-        .subquery()
-    )
+        filters.append(Collection.user_id == owner_id)
+    count_stmt = select(func.count(Collection.id)).join(User, User.id == Collection.user_id).where(*filters)
     total = int(db.scalar(count_stmt) or 0)
     rows = db.execute(
-        stmt.group_by(Collection.id, User.id)
+        select(Collection, User.id, User.email, User.full_name, User.role, func.count(Document.id))
+        .join(User, User.id == Collection.user_id)
+        .outerjoin(Document, Document.collection_id == Collection.id)
+        .where(*filters)
+        .group_by(Collection.id, User.id, User.email, User.full_name, User.role)
         .order_by(Collection.created_at.desc())
         .limit(limit)
         .offset(offset)
     ).all()
     items = [
-        collection_out(col, document_count=int(doc_count or 0)) | {"owner": _owner(owner)}
-        for col, owner, doc_count in rows
+        collection_out(col, document_count=int(doc_count or 0))
+        | {"owner": _owner_tuple(uid, uemail, ufull_name, urole)}
+        for col, uid, uemail, ufull_name, urole, doc_count in rows
     ]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
@@ -907,53 +917,60 @@ def admin_list_conversations(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = select(Conversation, User).join(User, User.id == Conversation.user_id)
+    filters = []
     visibility = manageable_owner_clause(actor, Conversation.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
-        stmt = stmt.where(or_(Conversation.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\"), User.full_name.ilike(needle, escape="\\")))
+        filters.append(
+            or_(
+                Conversation.title.ilike(needle, escape="\\"),
+                User.email.ilike(needle, escape="\\"),
+                User.full_name.ilike(needle, escape="\\"),
+            )
+        )
     if owner_id:
-        stmt = stmt.where(Conversation.user_id == owner_id)
+        filters.append(Conversation.user_id == owner_id)
     if scope_mode:
-        stmt = stmt.where(Conversation.scope_mode == scope_mode)
+        filters.append(Conversation.scope_mode == scope_mode)
     if is_pinned is not None:
-        stmt = stmt.where(Conversation.is_pinned.is_(is_pinned))
+        filters.append(Conversation.is_pinned.is_(is_pinned))
     if is_archived is not None:
-        stmt = stmt.where(Conversation.is_archived.is_(is_archived))
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        filters.append(Conversation.is_archived.is_(is_archived))
+    total = int(
+        db.scalar(
+            select(func.count(Conversation.id)).join(User, User.id == Conversation.user_id).where(*filters)
+        )
+        or 0
+    )
     rows = db.execute(
-        stmt.order_by(Conversation.last_msg_at.desc(), Conversation.id.desc()).limit(limit).offset(offset)
+        select(Conversation, User.id, User.email, User.full_name, User.role)
+        .join(User, User.id == Conversation.user_id)
+        .where(*filters)
+        .order_by(Conversation.last_msg_at.desc(), Conversation.id.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
-    conv_ids = [conv.id for conv, _owner in rows]
-    msg_counts = (
-        dict(
-            db.execute(
-                select(Message.conversation_id, func.count(Message.id))
-                .where(Message.conversation_id.in_(conv_ids))
-                .group_by(Message.conversation_id)
-            ).all()
-        )
-        if conv_ids
-        else {}
-    )
-    low_counts = (
-        dict(
-            db.execute(
-                select(Message.conversation_id, func.count(Message.id))
-                .where(Message.conversation_id.in_(conv_ids), Message.low_confidence.is_(True))
-                .group_by(Message.conversation_id)
-            ).all()
-        )
-        if conv_ids
-        else {}
-    )
+    conv_ids = [conv.id for conv, *_ in rows]
+    msg_stats: dict[str, tuple[int, int]] = {}
+    if conv_ids:
+        stat_rows = db.execute(
+            select(
+                Message.conversation_id,
+                func.count(Message.id),
+                func.coalesce(func.sum(case((Message.low_confidence.is_(True), 1), else_=0)), 0),
+            )
+            .where(Message.conversation_id.in_(conv_ids))
+            .group_by(Message.conversation_id)
+        ).all()
+        msg_stats = {cid: (int(total_c or 0), int(low_c or 0)) for cid, total_c, low_c in stat_rows}
     items = []
-    for conv, owner in rows:
-        card = conversation_out(conv, message_count=int(msg_counts.get(conv.id, 0)))
-        card["low_confidence_count"] = int(low_counts.get(conv.id, 0))
-        card["owner"] = _owner(owner)
+    for conv, uid, uemail, ufull_name, urole in rows:
+        total_c, low_c = msg_stats.get(conv.id, (0, 0))
+        card = conversation_out(conv, message_count=total_c)
+        card["low_confidence_count"] = low_c
+        card["owner"] = _owner_tuple(uid, uemail, ufull_name, urole)
         items.append(card)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
@@ -1071,22 +1088,41 @@ def admin_list_saved(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = select(SavedNote, User).join(User, User.id == SavedNote.user_id)
+    filters = []
     visibility = manageable_owner_clause(actor, SavedNote.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
-        stmt = stmt.where(
-            or_(SavedNote.title.ilike(needle, escape="\\"), SavedNote.content.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\"))
+        filters.append(
+            or_(
+                SavedNote.title.ilike(needle, escape="\\"),
+                SavedNote.content.ilike(needle, escape="\\"),
+                User.email.ilike(needle, escape="\\"),
+            )
         )
     if owner_id:
-        stmt = stmt.where(SavedNote.user_id == owner_id)
+        filters.append(SavedNote.user_id == owner_id)
     if tag and tag.strip():
-        stmt = stmt.where(json_array_contains(SavedNote.tags, tag.strip(), dialect_name=db.get_bind().dialect.name))
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
-    rows = db.execute(stmt.order_by(SavedNote.updated_at.desc()).limit(limit).offset(offset)).all()
-    items = [saved_out(note) | {"owner": _owner(owner)} for note, owner in rows]
+        filters.append(json_array_contains(SavedNote.tags, tag.strip(), dialect_name=db.get_bind().dialect.name))
+    total = int(
+        db.scalar(
+            select(func.count(SavedNote.id)).join(User, User.id == SavedNote.user_id).where(*filters)
+        )
+        or 0
+    )
+    rows = db.execute(
+        select(SavedNote, User.id, User.email, User.full_name, User.role)
+        .join(User, User.id == SavedNote.user_id)
+        .where(*filters)
+        .order_by(SavedNote.updated_at.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    items = [
+        saved_out(note) | {"owner": _owner_tuple(uid, uemail, ufull_name, urole)}
+        for note, uid, uemail, ufull_name, urole in rows
+    ]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -1226,38 +1262,71 @@ def admin_list_quizzes(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = select(QuizAttempt, User).join(User, User.id == QuizAttempt.user_id)
+    filters = []
     visibility = manageable_owner_clause(actor, QuizAttempt.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if search and search.strip():
         needle = like_pattern(search.strip())
-        stmt = stmt.where(or_(QuizAttempt.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))
+        filters.append(or_(QuizAttempt.title.ilike(needle, escape="\\"), User.email.ilike(needle, escape="\\")))
     if owner_id:
-        stmt = stmt.where(QuizAttempt.user_id == owner_id)
+        filters.append(QuizAttempt.user_id == owner_id)
     if status_filter and status_filter not in {"all", ""}:
-        stmt = stmt.where(QuizAttempt.status == status_filter)
+        filters.append(QuizAttempt.status == status_filter)
     if min_score is not None:
-        stmt = stmt.where(QuizAttempt.percentage >= min_score)
+        filters.append(QuizAttempt.percentage >= min_score)
     if max_score is not None:
-        stmt = stmt.where(QuizAttempt.percentage <= max_score)
+        filters.append(QuizAttempt.percentage <= max_score)
     dialect = db.get_bind().dialect.name
     if difficulty:
         if dialect == "postgresql":
-            stmt = stmt.where(QuizAttempt.config.op("->>")("difficulty") == difficulty)
+            filters.append(QuizAttempt.config.op("->>")("difficulty") == difficulty)
         else:
-            stmt = stmt.where(func.json_extract(QuizAttempt.config, "$.difficulty") == difficulty)
+            filters.append(func.json_extract(QuizAttempt.config, "$.difficulty") == difficulty)
     if question_type:
         if dialect == "postgresql":
-            stmt = stmt.where(QuizAttempt.config.op("->>")("question_type") == question_type)
+            filters.append(QuizAttempt.config.op("->>")("question_type") == question_type)
         else:
-            stmt = stmt.where(func.json_extract(QuizAttempt.config, "$.question_type") == question_type)
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+            filters.append(func.json_extract(QuizAttempt.config, "$.question_type") == question_type)
+    total = int(
+        db.scalar(
+            select(func.count(QuizAttempt.id)).join(User, User.id == QuizAttempt.user_id).where(*filters)
+        )
+        or 0
+    )
     rows = db.execute(
-        stmt.order_by(QuizAttempt.started_at.desc()).limit(limit).offset(offset)
+        select(QuizAttempt, User.id, User.email, User.full_name, User.role)
+        .join(User, User.id == QuizAttempt.user_id)
+        .where(*filters)
+        .order_by(QuizAttempt.started_at.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
+    items = []
+    for attempt, uid, uemail, ufull_name, urole in rows:
+        cfg = attempt.config or {}
+        items.append(
+            {
+                "id": attempt.id,
+                "title": attempt.title,
+                "owner": _owner_tuple(uid, uemail, ufull_name, urole),
+                "owner_id": attempt.user_id,
+                "status": attempt.status,
+                "score": int(attempt.score or 0),
+                "total": int(attempt.total or len(attempt.questions or [])),
+                "percentage": float(attempt.percentage or 0.0),
+                "question_count": len(attempt.questions or []),
+                "difficulty": cfg.get("difficulty", "medium"),
+                "question_type": cfg.get("question_type", "mcq"),
+                "config": cfg,
+                "flagged_question_ids": cfg.get("flagged_question_ids", []),
+                "flag_note": cfg.get("flag_note"),
+                "started_at": iso(attempt.started_at),
+                "completed_at": iso(attempt.completed_at),
+            }
+        )
     return {
-        "items": [_quiz_out(attempt, owner) for attempt, owner in rows],
+        "items": items,
         "total": total,
         "limit": limit,
         "offset": offset,

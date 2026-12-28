@@ -207,7 +207,7 @@ def create_workspace(
         db.add(WorkspaceMember(workspace_id=ws.id, user_id=user.id, role="owner"))
         db.commit()
     db.refresh(ws)
-    return {"workspace": _workspace_out(db, ws, "owner")}
+    return {"workspace": _workspace_out(db, ws, "owner", member_count=1, document_count=0)}
 
 
 @router.get("/invites")
@@ -319,8 +319,9 @@ def get_workspace(
         .order_by(Document.created_at.desc())
         .limit(200)
     ).all()
+    doc_count = len(docs) if len(docs) < 200 else _doc_count(db, ws.id)
     return {
-        "workspace": _workspace_out(db, ws, role),
+        "workspace": _workspace_out(db, ws, role, member_count=len(members), document_count=doc_count),
         "members": [
             {
                 "user_id": m.user_id,
@@ -364,7 +365,7 @@ def update_workspace(
     ws.updated_at = utcnow()
     db.commit()
     db.refresh(ws)
-    return {"workspace": _workspace_out(db, ws, "owner")}
+    return {"workspace": _workspace_out(db, ws, "owner", member_count=1, document_count=0)}
 
 
 @router.delete("/{workspace_id}")
