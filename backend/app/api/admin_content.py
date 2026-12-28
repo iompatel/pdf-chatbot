@@ -57,6 +57,10 @@ from app.services.parsers import (
     inspect_file,
     validate_magic,
 )
+from app.services.retrieval import (
+    invalidate_retrieval_cache_for_users,
+    workspace_member_user_ids,
+)
 from app.services.pdf_parser import PdfError
 from app.services.quiz_generator import build_result
 from app.core.sql_utils import like_pattern
@@ -518,10 +522,13 @@ def admin_bulk_delete_documents(
     _assert_many_manageable(db, actor, {doc.user_id for doc in docs})
     keys = [doc.storage_key for doc in docs]
     ids = [doc.id for doc in docs]
+    affected = workspace_member_user_ids(db, [doc.workspace_id for doc in docs if doc.workspace_id])
+    affected.update(doc.user_id for doc in docs)
     for doc in docs:
         db.delete(doc)
     _audit(db, actor, "document.bulk_delete", "document", "bulk", request, before={"ids": ids})
     db.commit()
+    invalidate_retrieval_cache_for_users(affected)
     storage = get_storage()
     for key in keys:
         try:
@@ -707,6 +714,8 @@ def admin_delete_document(
     if owner is not None:
         ensure_can_manage_user(actor, owner)
     key = doc.storage_key
+    affected = workspace_member_user_ids(db, [doc.workspace_id] if doc.workspace_id else [])
+    affected.add(doc.user_id)
     _audit(
         db,
         actor,
@@ -718,6 +727,7 @@ def admin_delete_document(
     )
     db.delete(doc)
     db.commit()
+    invalidate_retrieval_cache_for_users(affected)
     try:
         get_storage().delete(key)
     except Exception:

@@ -24,9 +24,10 @@ concurrency:
 
 env:
   CLOUDFLARE_WORKER_NAME: pdf-chatbot-web
-  CLOUDFLARE_WORKER_URL: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+  CLOUDFLARE_WORKER_URL: https://pdfchatbot.dpdns.org
   CLOUDFLARE_ADMIN_WORKER_NAME: pdf-chatbot-admin
-  CLOUDFLARE_ADMIN_WORKER_URL: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+  CLOUDFLARE_ADMIN_WORKER_URL: https://admin.pdfchatbot.dpdns.org
+  CLOUDFLARE_API_PROXY_URL: https://api.pdfchatbot.dpdns.org
 
 jobs:
   backend-tests:
@@ -153,6 +154,35 @@ jobs:
       - name: Build Cloudflare Worker (vinext)
         run: npm run build:vinext
 
+  api-proxy-checks:
+    name: API Proxy Worker Typecheck & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api-proxy-worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: api-proxy-worker/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Cloudflare binding types
+        run: npx cf workers types
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Run proxy security tests
+        run: npm test
+
   deploy-cloudflare:
     name: Deploy Frontend to Cloudflare Workers
     needs: [backend-tests, backend-docker, frontend-checks]
@@ -160,7 +190,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: production
-      url: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+      url: https://pdfchatbot.dpdns.org
     defaults:
       run:
         working-directory: frontend
@@ -302,7 +332,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: production-admin
-      url: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+      url: https://admin.pdfchatbot.dpdns.org
     defaults:
       run:
         working-directory: admin-frontend
@@ -361,7 +391,7 @@ jobs:
           test "${status}" -ge 200 -a "${status}" -lt 400
 
   deploy-keepalive-cloudflare:
-    name: Deploy Render Keep-Alive Cron Worker
+    name: Deploy Keep-Alive Cron Worker
     needs: [backend-tests, backend-docker]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -396,4 +426,64 @@ jobs:
 
       - name: Deploy keep-alive Cron Worker
         if: steps.check_secrets.outputs.ready == 'true'
-        run: npx -y wrangler@latest deploy
+        run: npx -y wrangler@4.177.0 deploy
+
+  deploy-api-proxy-cloudflare:
+    name: Deploy API Proxy Worker (api.pdfchatbot.dpdns.org)
+    needs: [backend-tests, backend-docker, api-proxy-checks]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api-proxy-worker
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Validate Cloudflare credentials
+        id: check_secrets
+        working-directory: .
+        shell: bash
+        run: |
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Skipping API proxy deploy; missing Cloudflare credentials."
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        if: steps.check_secrets.outputs.ready == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: api-proxy-worker/package-lock.json
+
+      - name: Install dependencies
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npm ci
+
+      - name: Typecheck API proxy Worker
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npx cf workers types && npm run typecheck
+
+      - name: Test API proxy Worker
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npm test
+
+      - name: Deploy API proxy Worker
+        if: steps.check_secrets.outputs.ready == 'true'
+        run: npx cf deploy
+
+      - name: Smoke check api.pdfchatbot.dpdns.org/livez
+        if: steps.check_secrets.outputs.ready == 'true'
+        shell: bash
+        run: |
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 20 "${CLOUDFLARE_API_PROXY_URL}/livez" || echo "000")
+          echo "GET ${CLOUDFLARE_API_PROXY_URL}/livez -> HTTP ${status}"
+          test "${status}" -ge 200 -a "${status}" -lt 400

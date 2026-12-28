@@ -536,11 +536,26 @@ class BackpressureMiddleware:
     Skips liveness probes, SSE streams (which are bounded by EventBus), and OPTIONS preflights.
     """
 
-    def __init__(self, app: ASGIApp, max_concurrent: int = 200) -> None:
+    def __init__(self, app: ASGIApp, max_concurrent: int = 200, api_prefix: str = "/api/v1") -> None:
         self.app = app
         self.max_concurrent = max(20, int(max_concurrent or 200))
-        self._in_flight = 0
+        prefix = "/" + str(api_prefix or "/api/v1").strip("/")
+        self._skip_exact = {
+            "/livez",
+            f"{prefix}/admin/auth/ping",
+            f"{prefix}/events/stream",
+        }
         self._lock = asyncio.Lock()
+        self._in_flight = 0
+
+    def _bypasses(self, method: str, path: str) -> bool:
+        if method == "OPTIONS" or path in self._skip_exact or path.endswith("/events/stream"):
+            return True
+        if path.endswith("/events"):
+            return True
+        # Streaming chat responses are controlled by their own per-user/stream limits.
+        parts = path.split("/")
+        return len(parts) >= 2 and parts[-1] in {"messages", "regenerate"} and "conversations" in parts
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -548,11 +563,7 @@ class BackpressureMiddleware:
             return
         method = str(scope.get("method", "GET")).upper()
         path = (scope.get("path", "") or "/").rstrip("/") or "/"
-        if (
-            method == "OPTIONS"
-            or path in {"/livez", "/api/v1/admin/auth/ping", "/api/v1/events/stream"}
-            or path.endswith("/events")
-        ):
+        if self._bypasses(method, path):
             await self.app(scope, receive, send)
             return
         async with self._lock:

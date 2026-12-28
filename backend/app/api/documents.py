@@ -144,9 +144,11 @@ def _prepare_delete_documents(db: Session, user_id: str, docs: list[Document]) -
                     other.is_latest = False
     db.flush()
     from app.services.events import publish_event
-    from app.services.retrieval import invalidate_retrieval_cache
+    from app.services.retrieval import invalidate_retrieval_cache_for_workspace
 
-    invalidate_retrieval_cache(user_id)
+    invalidate_retrieval_cache_for_workspace(
+        db, [d.workspace_id for d in docs if d.workspace_id], extra_user_ids={user_id}
+    )
     publish_event(user_id, "document.updated", {"action": "deleted", "document_ids": list(deleting_ids)})
 
 
@@ -1189,7 +1191,14 @@ def update_document(
     db.commit()
     db.refresh(doc)
     from app.services.events import publish_event
+    from app.services.retrieval import invalidate_retrieval_cache_for_workspace
 
+    if doc.workspace_id:
+        invalidate_retrieval_cache_for_workspace(db, [doc.workspace_id], extra_user_ids={user.id})
+    else:
+        from app.services.retrieval import invalidate_retrieval_cache
+
+        invalidate_retrieval_cache(user.id)
     publish_event(user.id, "document.updated", {"action": "updated", "document_id": doc.id, "title": doc.title})
     return {"document": _serialize(db, doc)}
 

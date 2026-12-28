@@ -24,6 +24,11 @@ from app.models import (
 )
 from app.serializers import iso
 from app.services.limits import _sqlite_upload_lock
+from app.services.retrieval import (
+    invalidate_retrieval_cache_for_users,
+    invalidate_retrieval_cache_for_workspace,
+    workspace_member_user_ids,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
@@ -264,6 +269,7 @@ def _accept_invite_row(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="This invite has already been accepted.")
+    invalidate_retrieval_cache_for_workspace(db, [ws.id])
     return {"workspace": _workspace_out(db, ws, effective_role)}
 
 
@@ -377,8 +383,10 @@ def delete_workspace(
     ws, _member = _require_role(db, workspace_id, user, {"owner"})
     if ws.owner_id != user.id:
         raise HTTPException(status_code=403, detail="Only the workspace owner can delete it.")
+    affected = workspace_member_user_ids(db, [ws.id])
     db.delete(ws)
     db.commit()
+    invalidate_retrieval_cache_for_users(affected)
     return {"ok": True}
 
 
@@ -409,6 +417,7 @@ def add_member(
             raise HTTPException(status_code=409, detail="The workspace owner is already a member.")
         existing.role = payload.role
         db.commit()
+        invalidate_retrieval_cache_for_workspace(db, [ws.id])
         return {"member": {"user_id": target.id, "email": target.email, "full_name": target.full_name, "role": payload.role}}
     member = WorkspaceMember(workspace_id=ws.id, user_id=target.id, role=payload.role)
     db.add(member)
@@ -417,6 +426,7 @@ def add_member(
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="That user is already a workspace member.")
+    invalidate_retrieval_cache_for_workspace(db, [ws.id])
     return {"member": {"user_id": target.id, "email": target.email, "full_name": target.full_name, "role": member.role}}
 
 
@@ -436,6 +446,7 @@ def update_member(
         raise HTTPException(status_code=409, detail="The workspace owner role cannot be changed.")
     member.role = payload.role
     db.commit()
+    invalidate_retrieval_cache_for_workspace(db, [ws.id])
     target = db.get(User, user_id)
     return {
         "member": {
@@ -468,6 +479,7 @@ def remove_member(
     target = _membership(db, ws.id, user_id)
     if target is None:
         raise HTTPException(status_code=404, detail="Workspace member not found.")
+    affected = workspace_member_user_ids(db, [ws.id])
     now = utcnow()
     db.execute(
         update(Document)
@@ -485,6 +497,7 @@ def remove_member(
         )
     db.delete(target)
     db.commit()
+    invalidate_retrieval_cache_for_users(affected)
     return {"ok": True}
 
 
@@ -580,6 +593,7 @@ def attach_document(
         doc.workspace_id = ws.id
         doc.updated_at = utcnow()
         db.commit()
+        invalidate_retrieval_cache_for_workspace(db, [ws.id])
         return {"ok": True, "workspace_id": ws.id, "document_id": doc.id}
 
     if db.get_bind().dialect.name == "sqlite":
@@ -604,4 +618,5 @@ def detach_document(
     doc.workspace_id = None
     doc.updated_at = utcnow()
     db.commit()
+    invalidate_retrieval_cache_for_workspace(db, [ws.id])
     return {"ok": True}

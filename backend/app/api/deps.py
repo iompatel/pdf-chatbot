@@ -59,37 +59,35 @@ def client_ip(request: Request) -> str:
     peer_ip = _parse_ip(peer_raw)
     if settings.trust_proxy_headers:
         trusted_nets = _trusted_proxy_networks(settings)
-        peer_trusted = True
-        if trusted_nets:
-            if peer_ip is None:
-                peer_trusted = False
-            else:
-                peer_obj = ipaddress.ip_address(peer_ip)
-                peer_trusted = any(peer_obj in net for net in trusted_nets)
-        if peer_trusted:
-            forwarded = request.headers.get("x-forwarded-for", "")
-            if forwarded:
-                valid_hops = [
-                    parsed
-                    for part in forwarded.split(",")
-                    if (parsed := _parse_ip(part)) is not None
-                ]
-                if valid_hops:
-                    if trusted_nets:
+        # Fail closed: without configured trusted proxy networks, ignore forwarding headers.
+        if trusted_nets and peer_ip is not None:
+            peer_obj = ipaddress.ip_address(peer_ip)
+            if any(peer_obj in net for net in trusted_nets):
+                forwarded = request.headers.get("x-forwarded-for", "")
+                if forwarded:
+                    valid_hops = [
+                        parsed
+                        for part in forwarded.split(",")
+                        if (parsed := _parse_ip(part)) is not None
+                    ]
+                    if valid_hops:
+                        try:
+                            max_trusted_hops = max(1, int(getattr(settings, "trusted_proxy_hops", 1) or 1))
+                        except (TypeError, ValueError):
+                            max_trusted_hops = 1
+                        skipped_trusted = 0
                         for hop in reversed(valid_hops):
                             hop_obj = ipaddress.ip_address(hop)
-                            if not any(hop_obj in net for net in trusted_nets):
+                            if any(hop_obj in net for net in trusted_nets):
+                                if skipped_trusted < max_trusted_hops:
+                                    skipped_trusted += 1
+                                    continue
                                 return hop[:64]
+                            return hop[:64]
                         return valid_hops[0][:64]
-                    try:
-                        hops = max(1, int(getattr(settings, "trusted_proxy_hops", 1) or 1))
-                    except (TypeError, ValueError):
-                        hops = 1
-                    idx = max(0, len(valid_hops) - hops)
-                    return valid_hops[idx][:64]
-            real_ip = _parse_ip(request.headers.get("x-real-ip"))
-            if real_ip is not None:
-                return real_ip[:64]
+                real_ip = _parse_ip(request.headers.get("x-real-ip"))
+                if real_ip is not None:
+                    return real_ip[:64]
     if peer_ip is not None:
         return peer_ip[:64]
     return (peer_raw.strip()[:64] if peer_raw else "") or "unknown"
@@ -376,6 +374,13 @@ def _api_key_user(request: Request) -> User:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
         if not hmac.compare_digest(key.key_hash, hash_token(raw)):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
+        if (user.role or "user") in STAFF_ROLES:
+            # Staff accounts must use the isolated Admin Console; API keys cannot bypass it.
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=SESSION_EXPIRED_DETAIL,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         if (user.status or "active") != "active":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

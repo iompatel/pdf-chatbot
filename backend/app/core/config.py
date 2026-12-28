@@ -66,6 +66,12 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     rate_limit_enabled: bool = True
     trust_proxy_headers: bool = False
+    # Only peers in these CIDRs may supply X-Forwarded-For / X-Real-IP when proxy headers are trusted.
+    trusted_proxy_cidrs: str = (
+        "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,"
+        "::1/128,fc00::/7,fe80::/10"
+    )
+    trusted_proxy_hops: int = 1
 
     # Isolated Admin Auth (separate key, cookies, origin, mandatory MFA)
     admin_login_enabled: bool = True

@@ -98,6 +98,142 @@ def test_backpressure_middleware_returns_503_and_skips_livez():
     asyncio.run(run())
 
 
+def test_backpressure_bypasses_chat_streams_and_honors_custom_prefix():
+    async def noop_app(scope, receive, send):
+        return None
+
+    mw = BackpressureMiddleware(noop_app, max_concurrent=20, api_prefix="/custom/api")
+    assert mw._bypasses("OPTIONS", "/custom/api/documents")
+    assert mw._bypasses("GET", "/livez")
+    assert mw._bypasses("GET", "/custom/api/events/stream")
+    assert mw._bypasses("GET", "/custom/api/documents/events")
+    assert mw._bypasses("POST", "/custom/api/conversations/abc/messages")
+    assert mw._bypasses("POST", "/custom/api/conversations/abc/regenerate")
+    assert mw._bypasses("GET", "/custom/api/admin/auth/ping")
+    assert not mw._bypasses("GET", "/custom/api/documents")
+    assert not mw._bypasses("POST", "/custom/api/documents")
+
+
+def test_event_bridge_delivers_remote_events_and_ignores_own_echo():
+    import json
+
+    from app.services.events import _handle_redis_payload, event_bus
+
+    q = event_bus.subscribe("redis-user")
+    assert q is not None
+    try:
+        own = json.dumps(
+            {
+                "origin": event_bus.instance_id,
+                "id": "evt-own",
+                "event": "document.updated",
+                "user_id": "redis-user",
+                "data": {"n": 1},
+                "ts": 1.0,
+            }
+        )
+        _handle_redis_payload(own)
+        assert q.empty()
+
+        remote = json.dumps(
+            {
+                "origin": "other-replica",
+                "id": "evt-remote",
+                "event": "document.updated",
+                "user_id": "redis-user",
+                "data": {"n": 2},
+                "ts": 2.0,
+            }
+        )
+        _handle_redis_payload(remote)
+        item = q.get_nowait()
+        assert item.id == "evt-remote"
+        assert item.event == "document.updated"
+        assert item.data == {"n": 2}
+    finally:
+        event_bus.unsubscribe("redis-user", q)
+
+
+def test_retrieval_cache_rechecks_access_after_membership_removed(client, monkeypatch):
+    from sqlalchemy import delete as sa_delete
+
+    from app.core.db import SessionLocal
+    from app.models import WorkspaceMember
+    from app.services import retrieval as rmod
+    from tests.utils import headers, make_pdf, new_client, register, upload_one
+
+    invalidate_retrieval_cache()
+    settings = get_settings()
+    monkeypatch.setattr(settings, "retrieval_cache_ttl_s", 60.0)
+
+    owner = new_client()
+    owner_data = register(owner, "cache-owner")
+    member = new_client()
+    member_data = register(member, "cache-member")
+    member_id = member_data["user"]["id"]
+    pdf = make_pdf(
+        [
+            (
+                "Maintenance",
+                "Zephyr turbine maintenance requires quarterly blade inspection and gearbox oil replacement.",
+            )
+        ]
+    )
+    doc = upload_one(owner, "zephyr.pdf", pdf)
+    ws = owner.post(
+        "/api/v1/workspaces", json={"name": "Cache Workspace"}, headers=headers(owner)
+    ).json()["workspace"]
+    with SessionLocal() as db:
+        db.add(WorkspaceMember(workspace_id=ws["id"], user_id=member_id, role="viewer"))
+        db.commit()
+    attached = owner.post(
+        f"/api/v1/workspaces/{ws['id']}/documents/{doc['id']}", headers=headers(owner)
+    )
+    assert attached.status_code == 200, attached.text
+
+    with SessionLocal() as db:
+        first = retrieve(
+            db, user_id=member_id, query="Zephyr turbine maintenance", document_ids=[doc["id"]]
+        )
+    assert first.chunks
+    with SessionLocal() as db:
+        second = retrieve(
+            db, user_id=member_id, query="Zephyr turbine maintenance", document_ids=[doc["id"]]
+        )
+    assert second.chunks
+    assert any(key[0] == member_id for key in rmod._retrieval_cache)
+
+    # Even if invalidation were missed, a cache hit must re-verify ACL access.
+    with SessionLocal() as db:
+        db.execute(
+            sa_delete(WorkspaceMember).where(
+                WorkspaceMember.workspace_id == ws["id"], WorkspaceMember.user_id == member_id
+            )
+        )
+        db.commit()
+    with SessionLocal() as db:
+        revoked = retrieve(
+            db, user_id=member_id, query="Zephyr turbine maintenance", document_ids=[doc["id"]]
+        )
+    assert not revoked.chunks
+
+    # Re-add the member, warm cache again, then remove via API: route invalidates cache.
+    with SessionLocal() as db:
+        db.add(WorkspaceMember(workspace_id=ws["id"], user_id=member_id, role="viewer"))
+        db.commit()
+    with SessionLocal() as db:
+        warm = retrieve(
+            db, user_id=member_id, query="Zephyr turbine maintenance", document_ids=[doc["id"]]
+        )
+    assert warm.chunks
+    assert any(key[0] == member_id for key in rmod._retrieval_cache)
+    removed = owner.delete(
+        f"/api/v1/workspaces/{ws['id']}/members/{member_id}", headers=headers(owner)
+    )
+    assert removed.status_code == 200, removed.text
+    assert not any(key[0] == member_id for key in rmod._retrieval_cache)
+
+
 def test_llm_adapter_failover_and_deterministic_cache(monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "llm_base_url", "https://example.com/v1")

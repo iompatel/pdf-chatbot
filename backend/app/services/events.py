@@ -6,6 +6,7 @@ import logging
 import queue
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +15,7 @@ logger = logging.getLogger(__name__)
 _MAX_SUBSCRIBERS_PER_USER = 8
 _MAX_GLOBAL_SUBSCRIBERS = 256
 _QUEUE_MAXSIZE = 64
+_REDIS_EVENTS_CHANNEL = "pdfchat:events"
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,7 @@ class EventBus:
         self._max_per_user = max_per_user
         self._max_global = max_global
         self._queue_size = queue_size
+        self.instance_id = uuid.uuid4().hex
 
     @property
     def active_connections(self) -> int:
@@ -85,18 +88,28 @@ class EventBus:
             if not user_queues:
                 self._subscribers.pop(user_id, None)
 
-    def publish(self, user_id: str, event_type: str, data: dict[str, Any] | None = None) -> int:
+    def build_event(
+        self,
+        user_id: str,
+        event_type: str,
+        data: dict[str, Any] | None = None,
+        *,
+        event_id: str | None = None,
+        ts: float | None = None,
+    ) -> RealtimeEvent | None:
         if not user_id or not event_type:
-            return 0
-        event = RealtimeEvent(
-            id=f"{int(time.time() * 1000)}-{next(self._counter)}",
+            return None
+        return RealtimeEvent(
+            id=event_id or f"{int(time.time() * 1000)}-{next(self._counter)}",
             event=event_type,
             user_id=user_id,
             data=dict(data or {}),
-            ts=time.time(),
+            ts=float(ts) if ts is not None else time.time(),
         )
+
+    def deliver(self, event: RealtimeEvent) -> int:
         with self._lock:
-            targets = list(self._subscribers.get(user_id, ()))
+            targets = list(self._subscribers.get(event.user_id, ()))
         delivered = 0
         for q in targets:
             try:
@@ -115,6 +128,12 @@ class EventBus:
                     pass
         return delivered
 
+    def publish(self, user_id: str, event_type: str, data: dict[str, Any] | None = None) -> int:
+        event = self.build_event(user_id, event_type, data)
+        if event is None:
+            return 0
+        return self.deliver(event)
+
     def reset_for_tests(self) -> None:
         with self._lock:
             self._subscribers.clear()
@@ -123,11 +142,177 @@ class EventBus:
 
 event_bus = EventBus()
 
+_bridge_lock = threading.Lock()
+_bridge_stop = threading.Event()
+_bridge_thread: threading.Thread | None = None
+_bridge_url = ""
+_redis_pub_client: Any = None
+_redis_pub_url = ""
+_redis_pub_lock = threading.Lock()
+
+
+def _redis_publish(url: str, event: RealtimeEvent) -> None:
+    """Best-effort cross-replica fan-out; never blocks or breaks local delivery."""
+    global _redis_pub_client, _redis_pub_url
+    import redis  # type: ignore[import-not-found]
+
+    payload = json.dumps(
+        {
+            "origin": event_bus.instance_id,
+            "id": event.id,
+            "event": event.event,
+            "user_id": event.user_id,
+            "data": event.data,
+            "ts": event.ts,
+        },
+        separators=(",", ":"),
+        default=str,
+    )
+    with _redis_pub_lock:
+        if _redis_pub_client is None or _redis_pub_url != url:
+            if _redis_pub_client is not None:
+                try:
+                    _redis_pub_client.close()
+                except Exception:
+                    pass
+            _redis_pub_client = redis.Redis.from_url(
+                url, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=2.0
+            )
+            _redis_pub_url = url
+        client = _redis_pub_client
+    try:
+        client.publish(_REDIS_EVENTS_CHANNEL, payload)
+    except Exception:
+        with _redis_pub_lock:
+            if _redis_pub_client is client:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                _redis_pub_client = None
+                _redis_pub_url = ""
+        raise
+
+
+def _handle_redis_payload(raw: Any) -> None:
+    if not isinstance(raw, str) or not raw:
+        return
+    try:
+        obj = json.loads(raw)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(obj, dict) or obj.get("origin") == event_bus.instance_id:
+        return
+    user_id = obj.get("user_id")
+    event_type = obj.get("event")
+    if not isinstance(user_id, str) or not isinstance(event_type, str) or not user_id or not event_type:
+        return
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+    raw_ts = obj.get("ts")
+    try:
+        ts = float(raw_ts) if raw_ts is not None else time.time()
+    except (TypeError, ValueError):
+        ts = time.time()
+    event_id = obj.get("id") if isinstance(obj.get("id"), str) else None
+    event = event_bus.build_event(user_id, event_type, data, event_id=event_id, ts=ts)
+    if event is not None:
+        event_bus.deliver(event)
+
+
+def _redis_bridge_loop(url: str) -> None:
+    try:
+        import redis  # type: ignore[import-not-found]
+    except Exception:
+        return
+    while not _bridge_stop.is_set():
+        client = None
+        pubsub = None
+        try:
+            client = redis.Redis.from_url(
+                url, decode_responses=True, socket_connect_timeout=2.0, socket_timeout=5.0
+            )
+            pubsub = client.pubsub(ignore_subscribe_messages=True)
+            pubsub.subscribe(_REDIS_EVENTS_CHANNEL)
+            while not _bridge_stop.is_set():
+                message = pubsub.get_message(timeout=1.0)
+                if message and message.get("type") == "message":
+                    _handle_redis_payload(message.get("data"))
+        except Exception:
+            logger.debug("Redis realtime bridge unavailable; retrying", exc_info=True)
+            _bridge_stop.wait(2.0)
+        finally:
+            try:
+                if pubsub is not None:
+                    pubsub.close()
+            except Exception:
+                pass
+            try:
+                if client is not None:
+                    client.close()
+            except Exception:
+                pass
+
+
+def start_event_bridge() -> None:
+    """Fan out realtime events across processes when REDIS_URL is configured."""
+    global _bridge_thread, _bridge_url
+    try:
+        from app.core.config import get_settings
+
+        url = str(getattr(get_settings(), "redis_url", "") or "").strip()
+    except Exception:
+        url = ""
+    if not url:
+        return
+    with _bridge_lock:
+        if _bridge_thread is not None and _bridge_thread.is_alive():
+            if _bridge_url == url:
+                return
+            _bridge_stop.set()
+            _bridge_thread.join(timeout=2.5)
+        _bridge_stop.clear()
+        _bridge_url = url
+        _bridge_thread = threading.Thread(
+            target=_redis_bridge_loop, args=(url,), name="pdfchat-events-redis", daemon=True
+        )
+        _bridge_thread.start()
+
+
+def stop_event_bridge() -> None:
+    global _bridge_thread, _bridge_url, _redis_pub_client, _redis_pub_url
+    _bridge_stop.set()
+    thread = _bridge_thread
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout=2.0)
+    with _bridge_lock:
+        _bridge_thread = None
+        _bridge_url = ""
+    with _redis_pub_lock:
+        if _redis_pub_client is not None:
+            try:
+                _redis_pub_client.close()
+            except Exception:
+                pass
+        _redis_pub_client = None
+        _redis_pub_url = ""
+
 
 def publish_event(user_id: str, event_type: str, data: dict[str, Any] | None = None) -> int:
     """Publish a user-scoped realtime invalidation event without ever raising to callers."""
-    try:
-        return event_bus.publish(user_id, event_type, data)
-    except Exception:
-        logger.debug("Ignoring realtime publish failure for %s", event_type, exc_info=True)
+    event = event_bus.build_event(user_id, event_type, data)
+    if event is None:
         return 0
+    try:
+        delivered = event_bus.deliver(event)
+    except Exception:
+        logger.debug("Ignoring local realtime publish failure for %s", event_type, exc_info=True)
+        delivered = 0
+    try:
+        from app.core.config import get_settings
+
+        url = str(getattr(get_settings(), "redis_url", "") or "").strip()
+        if url:
+            _redis_publish(url, event)
+    except Exception:
+        logger.debug("Ignoring Redis realtime publish failure for %s", event_type, exc_info=True)
+    return delivered

@@ -7,13 +7,14 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy import Float, func, literal_column, select
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.observability import observe_operation
-from app.models import Document, DocumentChunk
+from app.models import Document, DocumentChunk, Workspace, WorkspaceMember
 from app.services.access import accessible_documents_clause
 from app.services.embeddings import cosine_similarity, get_embedder
 from app.services.text import _expand_quarters, content_terms, query_terms, split_sentences, tokenize, truncate
@@ -84,6 +85,37 @@ def invalidate_retrieval_cache(user_id: str | None = None) -> None:
         stale = [k for k in _retrieval_cache if k[0] == user_id]
         for k in stale:
             _retrieval_cache.pop(k, None)
+
+
+def invalidate_retrieval_cache_for_users(user_ids: Any) -> None:
+    for uid in {str(uid) for uid in user_ids if uid}:
+        invalidate_retrieval_cache(uid)
+
+
+def workspace_member_user_ids(db: Session, workspace_ids: Any) -> set[str]:
+    ids = [wid for wid in {str(w) for w in workspace_ids if w}]
+    if not ids:
+        return set()
+    users = set(db.scalars(select(WorkspaceMember.user_id).where(WorkspaceMember.workspace_id.in_(ids))).all())
+    users.update(db.scalars(select(Workspace.owner_id).where(Workspace.id.in_(ids))).all())
+    return {str(uid) for uid in users if uid}
+
+
+def invalidate_retrieval_cache_for_workspace(
+    db: Session, workspace_ids: Any, *, extra_user_ids: Any = ()
+) -> None:
+    invalidate_retrieval_cache_for_users(workspace_member_user_ids(db, workspace_ids) | set(extra_user_ids))
+
+
+def _cached_docs_are_accessible(db: Session, user_id: str, doc_ids: list[str]) -> bool:
+    rows = db.execute(
+        select(Document.id).where(
+            Document.id.in_(doc_ids),
+            Document.status == "ready",
+            accessible_documents_clause(user_id),
+        )
+    ).all()
+    return {row[0] for row in rows} == set(doc_ids)
 
 
 def _clone_result(result: RetrievalResult) -> RetrievalResult:
@@ -398,6 +430,7 @@ def retrieve(
     cache_ttl = max(0.0, float(getattr(settings, "retrieval_cache_ttl_s", 45.0) or 0.0))
     rerank_on = bool(getattr(settings, "reranker_enabled", False))
     cache_key: tuple | None = None
+    cached_entry: tuple[float, RetrievalResult] | None = None
     if cache_ttl > 0:
         with _retrieval_cache_lock:
             u_ver = _retrieval_user_versions.get(user_id, 0)
@@ -417,9 +450,17 @@ def retrieve(
             entry = _retrieval_cache.get(cache_key)
             if entry is not None and entry[0] > time.monotonic():
                 _retrieval_cache.move_to_end(cache_key)
-                observe_operation("retrieval.cache_hit", 0.0, "ok")
-                return _clone_result(entry[1])
-            if entry is not None:
+                cached_entry = entry
+            elif entry is not None:
+                _retrieval_cache.pop(cache_key, None)
+    if cached_entry is not None:
+        # Re-check document access before trusting a cache hit (revoked workspace membership,
+        # deleted or unready documents must not keep serving cached chunk text).
+        if _cached_docs_are_accessible(db, user_id, doc_ids):
+            observe_operation("retrieval.cache_hit", 0.0, "ok")
+            return _clone_result(cached_entry[1])
+        with _retrieval_cache_lock:
+            if _retrieval_cache.get(cache_key) is cached_entry:
                 _retrieval_cache.pop(cache_key, None)
 
     query_vector = embedder.embed_query(query) if content_q_terms else None

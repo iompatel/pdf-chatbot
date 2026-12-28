@@ -54,7 +54,3 @@ export function grantableRoles(actorRole: UserRole | undefined | null): UserRole
 export function canRevokeAdminSessions(role: UserRole | undefined | null): boolean {
   return hasRole(role, "admin");
 }
-
-export function canImpersonateUsers(_role: UserRole | undefined | null): boolean {
-  return false;
-}

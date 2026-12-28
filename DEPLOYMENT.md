@@ -63,7 +63,9 @@ Terminate TLS at nginx/Caddy/Traefik in front of `web`, and optionally expose on
 - Set `COOKIE_SECURE=true`
 - Set `CORS_ORIGINS` to the exact public origin
 - Set `FRONTEND_URL` at the public https origin
-- Set `TRUST_PROXY_HEADERS=true` only when a trusted reverse proxy sets `X-Forwarded-For`
+- Set `TRUST_PROXY_HEADERS=true` only when a trusted reverse proxy sets `X-Forwarded-For`; restrict which peers are trusted with `TRUSTED_PROXY_CIDRS` (default: loopback/private ranges) and `TRUSTED_PROXY_HOPS` (default 1). Forwarding headers are ignored unless the direct peer matches a trusted CIDR.
+- Admin impersonation (`ADMIN_IMPERSONATION_ENABLED`) is disabled by default and is not exposed in the isolated Admin Console UI; it is only usable when the main app and admin console share a cookie origin.
+- Multi-instance API deployments should set `REDIS_URL` for shared rate limits, ingestion queue, and cross-replica SSE event fan-out. Retrieval cache is per-instance and re-checks document access on every cache hit.
 - Optional Firebase Authentication scaffold: see `docs/FIREBASE_AUTH_SETUP.md`
 - If the API is exposed directly, route `/api/*` to `http://api:8000/*` or configure `API_PROXY_TARGET`
 - Next.js rewrites are baked at build time: pass `API_PROXY_TARGET` as a Docker build argument (`--build-arg API_PROXY_TARGET=https://api.example.com`), not only as a runtime env var

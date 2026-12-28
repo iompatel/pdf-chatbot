@@ -5,7 +5,7 @@ Uses only the Python standard library so GitHub Actions runs finish in seconds
 with zero package installs and zero impact on the deployed app.
 
 Optional env vars (store credentials strictly in GitHub Actions Secrets):
-  API_URL               Base URL of backend API (e.g. https://pdf-chatbot-api-2qym.onrender.com)
+  API_URL               Base URL of backend API (default https://api.pdfchatbot.dpdns.org)
   WEB_URL               Base URL of public frontend
   ADMIN_URL             Base URL of isolated admin console
   LLM_BASE_URL          OpenAI-compatible API base (e.g. https://integrate.api.nvidia.com/v1)
@@ -368,9 +368,9 @@ def send_email_report(env: dict[str, str], subject: str, body: str) -> bool:
 
 def main() -> int:
     env = dict(os.environ)
-    api_url = (env.get("API_URL") or "https://pdf-chatbot-api-2qym.onrender.com").strip()
-    web_url = (env.get("WEB_URL") or "https://pdf-chatbot-web.pdfchatbot5.workers.dev").strip()
-    admin_url = (env.get("ADMIN_URL") or "https://pdf-chatbot-admin.pdfchatbot5.workers.dev").strip()
+    api_url = (env.get("API_URL") or "https://api.pdfchatbot.dpdns.org").strip()
+    web_url = (env.get("WEB_URL") or "https://pdfchatbot.dpdns.org").strip()
+    admin_url = (env.get("ADMIN_URL") or "https://admin.pdfchatbot.dpdns.org").strip()
     report_mode = (env.get("REPORT_MODE") or "always").strip().lower()
 
     results = check_endpoints(api_url, web_url, admin_url)

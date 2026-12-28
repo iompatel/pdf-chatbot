@@ -42,9 +42,9 @@ jobs:
 
       - name: Run health & LLM monitor
         env:
-          API_URL: ${{ vars.API_PROXY_TARGET || 'https://pdf-chatbot-api-2qym.onrender.com' }}
-          WEB_URL: ${{ vars.FRONTEND_URL || 'https://pdf-chatbot-web.pdfchatbot5.workers.dev' }}
-          ADMIN_URL: ${{ vars.ADMIN_FRONTEND_URL || 'https://pdf-chatbot-admin.pdfchatbot5.workers.dev' }}
+          API_URL: ${{ vars.API_PROXY_TARGET || 'https://api.pdfchatbot.dpdns.org' }}
+          WEB_URL: ${{ vars.FRONTEND_URL || 'https://pdfchatbot.dpdns.org' }}
+          ADMIN_URL: ${{ vars.ADMIN_FRONTEND_URL || 'https://admin.pdfchatbot.dpdns.org' }}
           LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://integrate.api.nvidia.com/v1' }}
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ vars.LLM_MODEL || '' }}

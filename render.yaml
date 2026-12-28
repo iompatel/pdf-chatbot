@@ -41,17 +41,17 @@ services:
       - key: INGESTION_WORKERS
         value: "2"
       - key: FRONTEND_URL
-        value: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+        value: https://pdfchatbot.dpdns.org
       - key: CORS_ORIGINS
-        value: https://pdf-chatbot-web.pdfchatbot5.workers.dev
+        value: https://pdfchatbot.dpdns.org,https://pdf-chatbot-web.pdfchatbot5.workers.dev
       - key: ADMIN_LOGIN_ENABLED
         value: "true"
       - key: ADMIN_SECRET_KEY
         generateValue: true
       - key: ADMIN_FRONTEND_URL
-        value: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+        value: https://admin.pdfchatbot.dpdns.org
       - key: ADMIN_CORS_ORIGINS
-        value: https://pdf-chatbot-admin.pdfchatbot5.workers.dev
+        value: https://admin.pdfchatbot.dpdns.org,https://pdf-chatbot-admin.pdfchatbot5.workers.dev
       - key: ADMIN_ACCESS_TOKEN_EXPIRE_MINUTES
         value: "15"
       - key: ADMIN_SESSION_EXPIRE_HOURS

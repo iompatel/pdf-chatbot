@@ -419,6 +419,14 @@ def test_h6_client_ip_trusted_proxy_and_ip_independent_rate_limits(client, monke
     assert client_ip(_make_request("10.0.0.1", xff="not-an-ip, 203.0.113.9")) == "203.0.113.9"
     assert client_ip(_make_request("10.0.0.1", xff="bad, worse", x_real_ip="192.0.2.5")) == "192.0.2.5"
 
+    # Fail closed when no trusted proxy CIDRs are configured.
+    with monkeypatch.context() as mp:
+        mp.setattr(settings, "trusted_proxy_cidrs", "")
+        assert client_ip(_make_request("10.0.0.1", xff="1.2.3.4, 203.0.113.9")) == "10.0.0.1"
+        assert client_ip(_make_request("10.0.0.1", x_real_ip="192.0.2.5")) == "10.0.0.1"
+    # Public peers cannot spoof forwarding headers with default private CIDRs.
+    assert client_ip(_make_request("198.51.100.7", xff="203.0.113.9", x_real_ip="203.0.113.9")) == "198.51.100.7"
+
     # With trusted_proxy_cidrs configured, skip trusted hops from right and ignore untrusted peers.
     import app.api.deps as deps_mod
 
@@ -451,6 +459,53 @@ def test_h6_client_ip_trusted_proxy_and_ip_independent_rate_limits(client, monke
         )
         statuses.append(res.status_code)
     assert 429 in statuses
+
+
+def test_staff_api_key_blocked_admin_me_storage_and_admin_password_change_revokes_keys(client):
+    from tests.utils import admin_headers
+
+    super_c, super_id, _email, password = _staff("super_admin")
+    raw_key = "pfc_test_secret123"
+    with SessionLocal() as db:
+        db.add(
+            ApiKey(
+                user_id=super_id,
+                name="legacy-key",
+                prefix="pfc_test",
+                key_hash=hash_token(raw_key),
+                scopes=["read"],
+                created_at=utcnow(),
+            )
+        )
+        db.add(
+            Document(
+                user_id=super_id,
+                title="Admin doc",
+                original_name="admin.pdf",
+                storage_key="admin/doc.pdf",
+                sha256_hash="a" * 64,
+                size_bytes=1234,
+                status="ready",
+            )
+        )
+        db.commit()
+    denied = new_client().get("/api/v1/me", headers={"Authorization": f"Bearer {raw_key}"})
+    assert denied.status_code == 401
+    assert denied.json()["detail"] == "Your session has expired. Please sign in again."
+
+    me = super_c.get("/api/v1/admin/auth/me")
+    assert me.status_code == 200
+    assert me.json()["user"]["storage_used_bytes"] == 1234
+
+    changed = super_c.post(
+        "/api/v1/admin/auth/password",
+        json={"current_password": password, "new_password": "NewStaffPass123!"},
+        headers=admin_headers(super_c),
+    )
+    assert changed.status_code == 200, changed.text
+    with SessionLocal() as db:
+        key_row = db.scalar(select(ApiKey).where(ApiKey.user_id == super_id, ApiKey.prefix == "pfc_test"))
+        assert key_row is not None and key_row.revoked_at is not None
 
 
 def test_h7_impersonation_guards_gates_revoked_actor_and_atomic_stop(client, monkeypatch):
