@@ -58,10 +58,19 @@ function LoginFormInner() {
   const [mfaCode, setMfaCode] = useState("");
   const [useRecovery, setUseRecovery] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
+  const [needsVerification, setNeedsVerification] = useState(false);
+  const [resendingVerify, setResendingVerify] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [firebaseBusy, setFirebaseBusy] = useState(false);
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const inviteAcceptedRef = useRef<string | null>(null);
   const redirectCheckedRef = useRef(false);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setTimeout(() => setResendCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldown]);
 
   const finishSignedInRef = useRef<(signedIn: User, welcomeLabel: string, inviteAlreadyHandled?: boolean) => Promise<void>>(async () => {});
 
@@ -186,6 +195,7 @@ function LoginFormInner() {
 
   const submitCredentials = async (em: string, pw: string) => {
     setError(null);
+    setNeedsVerification(false);
     setSubmitting(true);
     try {
       const res = await apiFetch<{ user: User }>("/api/v1/auth/login", {
@@ -213,9 +223,30 @@ function LoginFormInner() {
         setError(null);
         return;
       }
+      if (err instanceof ApiError && err.status === 403 && err.message.toLowerCase().includes("verify your email")) {
+        setNeedsVerification(true);
+      }
       setError((err as Error).message || "Sign in failed.");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || resendingVerify || resendCooldown > 0) return;
+    setResendingVerify(true);
+    try {
+      const res = await apiFetch<{ message: string }>("/api/v1/auth/verify-email/resend", {
+        method: "POST",
+        body: JSON.stringify({ email: cleanEmail }),
+      });
+      setResendCooldown(60);
+      toast(res.message || "Verification email sent.", "success");
+    } catch (err) {
+      toast((err as Error).message || "Could not resend verification email.", "error");
+    } finally {
+      setResendingVerify(false);
     }
   };
 
@@ -414,8 +445,25 @@ function LoginFormInner() {
           )}
 
           {error && (
-            <div className="rounded-2xl bg-[var(--danger-soft)] px-4 py-3 text-[13px] font-medium text-[var(--danger)]">
-              {error}
+            <div className={needsVerification
+              ? "space-y-2.5 rounded-2xl border border-[var(--warning)]/35 bg-[var(--warning-soft)] px-4 py-3 text-[13px] text-[var(--text-primary)]"
+              : "rounded-2xl bg-[var(--danger-soft)] px-4 py-3 text-[13px] font-medium text-[var(--danger)]"
+            }>
+              <p className="font-medium">{error}</p>
+              {needsVerification && email.trim() && (
+                <button
+                  type="button"
+                  disabled={resendingVerify || resendCooldown > 0}
+                  onClick={handleResendVerification}
+                  className="text-[12.5px] font-semibold text-[var(--accent)] hover:underline disabled:opacity-60"
+                >
+                  {resendingVerify
+                    ? "Sending…"
+                    : resendCooldown > 0
+                      ? `Resend available in ${resendCooldown}s`
+                      : "Resend verification link"}
+                </button>
+              )}
             </div>
           )}
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import smtplib
 import ssl
@@ -51,19 +52,80 @@ def send_email(to: str, subject: str, body: str, *, html: str | None = None) -> 
         return False
 
 
+def _branded_link_html(
+    *,
+    heading: str,
+    intro: str,
+    button_label: str,
+    url: str,
+    expiry_note: str,
+) -> str:
+    safe_heading = html_lib.escape(heading)
+    safe_intro = html_lib.escape(intro)
+    safe_button = html_lib.escape(button_label)
+    safe_url = html_lib.escape(url, quote=True)
+    safe_expiry = html_lib.escape(expiry_note)
+    return (
+        "<!doctype html><html><body style=\"margin:0;padding:24px;background:#f8fafc;"
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;\">"
+        "<div style=\"max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;"
+        "border-radius:16px;padding:28px 24px;\">"
+        "<p style=\"margin:0 0 12px;font-size:13px;font-weight:700;letter-spacing:0.06em;"
+        "text-transform:uppercase;color:#4f46e5;\">PDF Chatbot</p>"
+        f"<h1 style=\"margin:0 0 12px;font-size:22px;line-height:1.25;color:#0f172a;\">{safe_heading}</h1>"
+        f"<p style=\"margin:0 0 22px;font-size:14px;line-height:1.55;color:#334155;\">{safe_intro}</p>"
+        f"<p style=\"margin:0 0 22px;\"><a href=\"{safe_url}\" style=\"display:inline-block;"
+        "padding:12px 22px;border-radius:999px;background:#0f172a;color:#ffffff;font-size:14px;"
+        f"font-weight:600;text-decoration:none;\">{safe_button}</a></p>"
+        f"<p style=\"margin:0 0 12px;font-size:12px;line-height:1.5;color:#64748b;\">{safe_expiry}</p>"
+        "<p style=\"margin:0;font-size:11.5px;line-height:1.5;color:#94a3b8;word-break:break-all;\">"
+        f"Or paste this link into your browser:<br />{safe_url}</p>"
+        "</div></body></html>"
+    )
+
+
 def send_password_reset_email(to: str, reset_url: str) -> bool:
+    if not (reset_url.startswith("https://") or reset_url.startswith("http://")):
+        logger.warning("Refused to send password reset email with invalid link scheme")
+        return False
     return send_email(
         to,
-        "Reset your PDFChat password",
-        f"Use this link to reset your password (expires soon):\n\n{reset_url}\n\nIf you didn't request this, ignore this email.",
+        "Reset your PDF Chatbot password",
+        (
+            "Use this link to reset your PDF Chatbot password (expires in 30 minutes):\n\n"
+            f"{reset_url}\n\n"
+            "If you didn't request this, you can safely ignore this email."
+        ),
+        html=_branded_link_html(
+            heading="Reset your password",
+            intro="We received a request to reset your PDF Chatbot password. Click below to choose a new one.",
+            button_label="Reset Password",
+            url=reset_url,
+            expiry_note="This single-use link expires in 30 minutes. If you didn't request this, ignore this email.",
+        ),
     )
 
 
 def send_verification_email(to: str, verify_url: str) -> bool:
+    if not (verify_url.startswith("https://") or verify_url.startswith("http://")):
+        logger.warning("Refused to send verification email with invalid link scheme")
+        return False
     return send_email(
         to,
-        "Verify your PDFChat email",
-        f"Confirm your email address by opening this link:\n\n{verify_url}\n",
+        "Verify your PDF Chatbot email to sign in",
+        (
+            "Confirm your email address to activate and sign in to your PDF Chatbot account "
+            "(link expires in 24 hours):\n\n"
+            f"{verify_url}\n\n"
+            "If you didn't create this account, you can safely ignore this email."
+        ),
+        html=_branded_link_html(
+            heading="Verify your email",
+            intro="Click the button below to confirm your email address and sign straight into PDF Chatbot.",
+            button_label="Verify Email & Sign In",
+            url=verify_url,
+            expiry_note="This single-use link expires in 24 hours. If you didn't create an account, ignore this email.",
+        ),
     )
 
 

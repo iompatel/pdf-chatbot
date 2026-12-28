@@ -68,6 +68,7 @@ from app.schemas import (
     OAuthRequest,
     Preferences,
     RegisterRequest,
+    ResendVerificationRequest,
     ResetPasswordRequest,
     VerifyEmailRequest,
 )
@@ -267,6 +268,7 @@ def _auth_response(
         settings=settings,
     )
     response.status_code = status_code
+    response.headers["Cache-Control"] = "no-store"
     return {
         "user": user_out(user, used_bytes=storage_used_bytes(db, user.id)),
         "csrf_token": csrf,
@@ -284,8 +286,9 @@ def register(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    enforce_rate_limit(request, "auth:register", 20, 900)
+    enforce_rate_limit(request, "auth:register", 10, 900)
     settings = get_settings()
+    response.headers["Cache-Control"] = "no-store"
     email = _normalize_email(payload.email)
     if not bool(get_setting(db, "signup_open", settings.signup_open)):
         raise HTTPException(
@@ -315,6 +318,7 @@ def register(
         preferences=Preferences().model_dump(),
         storage_quota_b=settings.default_storage_quota_bytes,
         email_verified=not smtp_configured,
+        status="pending_verification" if smtp_configured else "active",
     )
     db.add(user)
     try:
@@ -327,7 +331,6 @@ def register(
         )
     if invite is not None:
         _consume_invite_atomically(db, invite, user.id)
-    verify_token = None
     if smtp_configured:
         verify_token = generate_token(32)
         db.add(
@@ -337,16 +340,30 @@ def register(
                 expires_at=utcnow() + timedelta(hours=24),
             )
         )
-    result = _auth_response(
-        db, user, request, response, remember=payload.remember, status_code=status.HTTP_201_CREATED
-    )
-    if verify_token:
+        record_audit(
+            db,
+            actor=user,
+            action="auth.register_pending_verification",
+            target_type="user",
+            target_id=user.id,
+            after={"email": email},
+            request=request,
+        )
+        db.commit()
+        db.refresh(user)
+        clear_auth_cookies(response)
+        response.status_code = status.HTTP_201_CREATED
         verify_url = f"{settings.frontend_url}/verify-email?token={quote(verify_token)}"
         background_tasks.add_task(send_verification_email, email, verify_url)
-        if not settings.is_production:
-            result["verify_token"] = verify_token
-            result["verify_url"] = verify_url
-    return result
+        return {
+            "verification_required": True,
+            "email": email,
+            "message": "Account created! Check your inbox and click the verification link to sign in.",
+            "user": user_out(user, used_bytes=0),
+        }
+    return _auth_response(
+        db, user, request, response, remember=payload.remember, status_code=status.HTTP_201_CREATED
+    )
 
 
 @router.post("/login")
@@ -360,8 +377,10 @@ def login(
     email = _normalize_email(payload.email)
     enforce_rate_limit(request, "auth:login:account", 20, 900, suffix=f"{email}:{client_ip(request)}")
     enforce_rate_limit(request, "auth:login:acct_only", 25, 900, suffix=email)
+    response.headers["Cache-Control"] = "no-store"
     user = db.scalar(select(User).where(User.email == email))
-    if user is None or not verify_password(payload.password, user.password_hash):
+    password_ok = verify_password(payload.password, user.password_hash if user is not None else None)
+    if user is None or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password. Please check your details and try again.",
@@ -382,10 +401,34 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password. Please check your details and try again.",
         )
-    if (getattr(user, "status", "active") or "active") != "active":
+    settings = get_settings()
+    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    user_status = getattr(user, "status", "active") or "active"
+    if user_status in {"suspended", "deleted"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=account_status_detail(user.status),
+            detail=account_status_detail(user_status),
+        )
+    if smtp_configured and (not user.email_verified or user_status == "pending_verification"):
+        record_audit(
+            db,
+            actor=user,
+            action="auth.unverified_login_blocked",
+            target_type="user",
+            target_id=user.id,
+            after={"channel": "password"},
+            request=request,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email address before signing in. Check your inbox or request a new verification link.",
+            headers={"X-Email-Verification-Required": "1"},
+        )
+    if user_status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=account_status_detail(user_status),
         )
     mfa = db.get(UserMfa, user.id, with_for_update=True)
     if mfa is not None and mfa.enabled:
@@ -697,13 +740,72 @@ def request_email_verification(
     return data
 
 
+@router.post("/verify-email/resend")
+def resend_email_verification(
+    payload: ResendVerificationRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Unauthenticated resend with strict rate limiting and anti-enumeration response."""
+    enforce_rate_limit(request, "auth:verify:resend", 10, 900)
+    email = _normalize_email(payload.email)
+    enforce_rate_limit(request, "auth:verify:resend:email", 3, 900, suffix=email)
+    response.headers["Cache-Control"] = "no-store"
+    generic = "If an unverified account exists for that email, we've sent a new verification link."
+    user = db.scalar(select(User).where(User.email == email))
+    if (
+        user is None
+        or user.email_verified
+        or (user.role or "user") in STAFF_ROLES
+        or (user.status or "active") in {"suspended", "deleted"}
+    ):
+        return {"message": generic}
+    settings = get_settings()
+    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    if not smtp_configured:
+        return {"message": generic}
+    now = utcnow()
+    db.execute(
+        update(EmailVerificationToken)
+        .where(
+            EmailVerificationToken.user_id == user.id,
+            EmailVerificationToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+    token = generate_token(32)
+    db.add(
+        EmailVerificationToken(
+            user_id=user.id,
+            token_hash=hash_token(token),
+            expires_at=now + timedelta(hours=24),
+        )
+    )
+    record_audit(
+        db,
+        actor=user,
+        action="auth.verify_resend_requested",
+        target_type="user",
+        target_id=user.id,
+        request=request,
+    )
+    db.commit()
+    verify_url = f"{settings.frontend_url}/verify-email?token={quote(token)}"
+    background_tasks.add_task(send_verification_email, user.email, verify_url)
+    return {"message": generic}
+
+
 @router.post("/verify-email")
 def verify_email(
     payload: VerifyEmailRequest,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     enforce_rate_limit(request, "auth:verify", 20, 900)
+    response.headers["Cache-Control"] = "no-store"
     now = utcnow()
     row = db.scalar(
         select(EmailVerificationToken).where(
@@ -737,12 +839,50 @@ def verify_email(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="This verification link is invalid or has expired. Request a new one.",
         )
+    was_pending = (user.status or "active") == "pending_verification" or not user.email_verified
     user.email_verified = True
     if user.status == "pending_verification":
         user.status = "active"
     user.updated_at = now
+    record_audit(
+        db,
+        actor=user,
+        action="auth.email_verified",
+        target_type="user",
+        target_id=user.id,
+        after={"was_pending": was_pending},
+        request=request,
+    )
+    mfa = db.get(UserMfa, user.id)
+    can_auto_login = (
+        was_pending
+        and (user.role or "user") not in STAFF_ROLES
+        and not user.force_password_reset
+        and not (mfa is not None and mfa.enabled)
+        and not is_mfa_enforced_for(db, user)
+    )
+    if can_auto_login:
+        # Revoke any stale sessions before opening a verified session.
+        db.execute(
+            update(UserSession)
+            .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        user.last_login_at = now
+        user.last_active_at = now
+        auth_data = _auth_response(db, user, request, response, remember=True)
+        return {
+            **auth_data,
+            "message": "Your email address has been verified! Signing you in…",
+            "email_verified": True,
+            "auto_signed_in": True,
+        }
     db.commit()
-    return {"message": "Your email address has been verified.", "email_verified": True}
+    return {
+        "message": "Your email address has been verified. You can now sign in.",
+        "email_verified": True,
+        "auto_signed_in": False,
+    }
 
 
 # --------------------------------------------------------------------------- providers / OAuth
