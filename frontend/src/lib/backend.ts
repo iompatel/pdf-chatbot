@@ -1,4 +1,4 @@
-import { apiDownload, apiFetch, ApiError } from "@/lib/api";
+import { apiDownload, apiFetch, ApiError, setApiCacheUserScope } from "@/lib/api";
 import { canAccessAdminPath } from "@/lib/permissions";
 import type {
   AdminEmbeddingStatus,
@@ -36,9 +36,20 @@ const VALID_DOC_STATUSES: readonly PdfDocument["status"][] = ["queued", "parsing
 let activeUserId: string | null = null;
 let activeUserRole: UserRole | null = null;
 
-export function setActiveUserScope(userId: string | null, role: UserRole | null): void {
+export function setActiveUserScope(
+  userId: string | null,
+  role: UserRole | null,
+  impersonatorId: string | null = null,
+): void {
   activeUserId = userId;
   activeUserRole = role;
+  setApiCacheUserScope(userId, impersonatorId);
+}
+
+function notifyCollectionsChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("pdfchat:collections-changed"));
+  }
 }
 
 function normalizeUserStatus(raw: unknown): UserStatus {
@@ -448,6 +459,7 @@ export async function updateDocument(
     method: "PATCH",
     body: JSON.stringify(payload),
   });
+  if ("collection_id" in payload) notifyCollectionsChanged();
   return normalizeDocument(res.document);
 }
 
@@ -468,10 +480,12 @@ export async function downloadDocumentsZip(documentIds: string[]): Promise<void>
 
 export async function deleteCollection(id: string): Promise<void> {
   await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
+  notifyCollectionsChanged();
 }
 
 export async function renameCollection(id: string, name: string): Promise<void> {
   await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) });
+  notifyCollectionsChanged();
 }
 
 export async function listAdminDocuments(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -775,6 +789,7 @@ export async function createCollection(payload: { name: string; color?: string }
     method: "POST",
     body: JSON.stringify(payload),
   });
+  notifyCollectionsChanged();
   return { collection: normalizeCollection(data.collection) };
 }
 
@@ -811,6 +826,7 @@ export async function uploadDocuments(files: File[], collectionId?: string | nul
       error_code: string | null;
     }>;
   }>(`${API}/documents/upload`, { method: "POST", body: form, signal });
+  if (collectionId) notifyCollectionsChanged();
   return {
     results: (data.items || []).map((item) => {
       const doc = item.document ? normalizeDocument(item.document) : undefined;
@@ -841,6 +857,7 @@ export async function deleteDocuments(documentIds: string[]): Promise<void> {
     method: "POST",
     body: JSON.stringify({ action: "delete", document_ids: documentIds }),
   });
+  notifyCollectionsChanged();
 }
 
 export async function unlockDocument(documentId: string, password: string): Promise<PdfDocument> {
@@ -852,10 +869,12 @@ export async function unlockDocument(documentId: string, password: string): Prom
 }
 
 export async function importDocumentFromUrl(url: string, collectionId?: string | null) {
-  return apiFetch<{ document: Record<string, unknown>; duplicate?: boolean }>(`${API}/documents/import-url`, {
+  const res = await apiFetch<{ document: Record<string, unknown>; duplicate?: boolean }>(`${API}/documents/import-url`, {
     method: "POST",
     body: JSON.stringify({ url, collection_id: collectionId || null }),
   });
+  if (collectionId) notifyCollectionsChanged();
+  return res;
 }
 
 /* ------------------------------------------------------------------ dashboard */
@@ -1313,7 +1332,8 @@ function rememberQuizId(id: string) {
   if (!key) return;
   try {
     const ids = storedQuizIds();
-    if (!ids.includes(id)) ids.unshift(id);
+    if (ids.includes(id)) return;
+    ids.unshift(id);
     writeStoredQuizIds(ids);
   } catch {
     // ignore storage errors
@@ -1449,7 +1469,10 @@ export async function listQuizAttempts(): Promise<{ attempts: QuizAttempt[] }> {
 
 export async function listQuizSummaries(): Promise<QuizSummary[]> {
   const ids = storedQuizIds();
-  const results = await Promise.allSettled(ids.map((id) => getQuizAttempt(id)));
+  const [results, history] = await Promise.all([
+    Promise.allSettled(ids.map((id) => getQuizAttempt(id))),
+    listQuizAttempts().catch(() => ({ attempts: [] })),
+  ]);
   const out: QuizSummary[] = [];
   const seen = new Set<string>();
   const staleIds: string[] = [];
@@ -1468,7 +1491,6 @@ export async function listQuizSummaries(): Promise<QuizSummary[]> {
     const staleSet = new Set(staleIds);
     writeStoredQuizIds(ids.filter((id) => !staleSet.has(id)));
   }
-  const history = await listQuizAttempts().catch(() => ({ attempts: [] }));
   for (const attempt of history.attempts) {
     if (seen.has(attempt.quiz_id)) continue;
     seen.add(attempt.quiz_id);

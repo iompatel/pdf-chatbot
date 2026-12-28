@@ -1,9 +1,8 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
-import { ApiError, apiFetch, setForbiddenHandler, setSessionExpiredHandler } from "@/lib/api";
+import { ApiError, apiFetch, clearApiCache, setForbiddenHandler, setSessionExpiredHandler } from "@/lib/api";
 import {
   clearStoredQuizIds,
   getMeWithMeta,
@@ -55,6 +54,7 @@ interface ToastItem {
   id: string;
   title: string;
   kind: ToastKind;
+  leaving?: boolean;
 }
 
 interface ToastCtx {
@@ -65,6 +65,52 @@ const ToastContext = createContext<ToastCtx>({ toast: () => {} });
 
 export function useToast() {
   return useContext(ToastContext);
+}
+
+function ToastCard({
+  item,
+  onDismiss,
+}: {
+  item: ToastItem;
+  onDismiss: (id: string) => void;
+}) {
+  const [entered, setEntered] = useState(false);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => setEntered(true));
+    return () => window.cancelAnimationFrame(raf);
+  }, []);
+
+  const visible = entered && !item.leaving;
+
+  return (
+    <div
+      style={{
+        transition: "opacity 200ms cubic-bezier(0.23, 1, 0.32, 1), transform 220ms cubic-bezier(0.23, 1, 0.32, 1)",
+      }}
+      className={`pointer-events-auto ios-glass-strong flex w-full items-center gap-2.5 rounded-2xl px-4 py-3 text-[13.5px] font-medium will-change-transform ${
+        visible ? "translate-y-0 scale-100 opacity-100" : "-translate-y-3 scale-[0.95] opacity-0"
+      }`}
+    >
+      {item.kind === "success" && (
+        <CheckCircle2 className="h-4.5 w-4.5 shrink-0 text-[var(--success)]" />
+      )}
+      {item.kind === "error" && (
+        <AlertCircle className="h-4.5 w-4.5 shrink-0 text-[var(--danger)]" />
+      )}
+      {item.kind === "info" && (
+        <Info className="h-4.5 w-4.5 shrink-0 text-[var(--accent)]" />
+      )}
+      <span className="flex-1 leading-snug">{item.title}</span>
+      <button
+        onClick={() => onDismiss(item.id)}
+        className="rounded-full p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-secondary)]"
+        aria-label="Dismiss"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
 }
 
 // --- Auth Context ---
@@ -123,8 +169,17 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
 
   const refreshReqIdRef = useRef(0);
   const lastForbiddenRefreshRef = useRef(0);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const userRef = useRef<User | null>(null);
   userRef.current = user;
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   const applyTheme = useCallback((mode: ThemeMode) => {
     const prefersDark =
@@ -158,13 +213,31 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     [applyTheme],
   );
 
-  const toast = useCallback((title: string, kind: ToastKind = "info") => {
-    const id = `${Date.now()}-${Math.random()}`;
-    setToasts((prev) => [...prev.slice(-3), { id, title, kind }]);
-    window.setTimeout(() => {
+  const dismissToast = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.map((t) => (t.id === id ? { ...t, leaving: true } : t)));
+    const removeTimer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    }, 200);
+    toastTimersRef.current.set(id, removeTimer);
   }, []);
+
+  const toast = useCallback(
+    (title: string, kind: ToastKind = "info") => {
+      const id = `${Date.now()}-${Math.random()}`;
+      setToasts((prev) => [...prev.slice(-3), { id, title, kind }]);
+      const timer = window.setTimeout(() => {
+        dismissToast(id);
+      }, 3400);
+      toastTimersRef.current.set(id, timer);
+    },
+    [dismissToast],
+  );
 
   const refreshUser = useCallback(async () => {
     const reqId = ++refreshReqIdRef.current;
@@ -178,13 +251,17 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
         ...meRes.user,
         preferences: normalizePreferences(meRes.user.preferences as unknown as Record<string, unknown>),
       };
-      setActiveUserScope(normalized.id, normalized.role ?? "user");
+      setActiveUserScope(
+        normalized.id,
+        normalized.role ?? "user",
+        meRes.impersonating?.impersonator_id ?? null,
+      );
       setImpersonating(meRes.impersonating);
       setUser((prev) => (userSnapshotsEqual(prev, normalized) ? prev : normalized));
       if (systemInfo) setSystem(systemInfo);
       if (normalized.preferences?.theme) {
         const pref = normalized.preferences.theme;
-        setThemeState(pref);
+        setThemeState((prev) => (prev === pref ? prev : pref));
         writeStorage("pdfchat_theme", pref);
         applyTheme(pref);
       }
@@ -192,6 +269,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     } catch (err) {
       if (reqId !== refreshReqIdRef.current) return null;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearApiCache();
         setActiveUserScope(null, null);
         setImpersonating(null);
         setUser(null);
@@ -207,6 +285,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setSessionExpiredHandler(() => {
       refreshReqIdRef.current += 1;
+      clearApiCache();
       setActiveUserScope(null, null);
       setImpersonating(null);
       setUser(null);
@@ -216,6 +295,7 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
       const now = Date.now();
       if (now - lastForbiddenRefreshRef.current < 5000) return;
       lastForbiddenRefreshRef.current = now;
+      clearApiCache();
       void refreshUser();
     });
     void refreshUser();
@@ -227,12 +307,14 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
 
   const stopImpersonating = useCallback(async () => {
     await stopImpersonationApi();
+    clearApiCache();
     return refreshUser();
   }, [refreshUser]);
 
   const logout = useCallback(async () => {
     refreshReqIdRef.current += 1;
     const prevUserId = userRef.current?.id ?? null;
+    clearApiCache();
     try {
       await apiFetch("/api/v1/auth/logout", { method: "POST" });
     } catch {
@@ -244,51 +326,33 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    clearApiCache();
     clearStoredQuizIds(prevUserId);
     setActiveUserScope(null, null);
     setImpersonating(null);
     setUser(null);
   }, []);
 
+  const themeValue = useMemo(
+    () => ({ theme, resolvedTheme, setTheme }),
+    [theme, resolvedTheme, setTheme],
+  );
+  const toastValue = useMemo(() => ({ toast }), [toast]);
+  const authValue = useMemo(
+    () => ({ user, impersonating, system, loading, refreshUser, setUser, stopImpersonating, logout }),
+    [user, impersonating, system, loading, refreshUser, stopImpersonating, logout],
+  );
+
   return (
-    <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme }}>
-      <ToastContext.Provider value={{ toast }}>
-        <AuthContext.Provider
-          value={{ user, impersonating, system, loading, refreshUser, setUser, stopImpersonating, logout }}
-        >
+    <ThemeContext.Provider value={themeValue}>
+      <ToastContext.Provider value={toastValue}>
+        <AuthContext.Provider value={authValue}>
           {children}
           {/* Floating iOS-style toast stack */}
           <div className="pointer-events-none fixed top-4 left-1/2 z-[100] flex -translate-x-1/2 flex-col items-center gap-2 px-4 w-full max-w-sm">
-            <AnimatePresence>
-              {toasts.map((item) => (
-                <motion.div
-                  key={item.id}
-                  initial={{ opacity: 0, y: -18, scale: 0.94 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: -12, scale: 0.94 }}
-                  transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                  className="pointer-events-auto ios-glass-strong flex w-full items-center gap-2.5 rounded-2xl px-4 py-3 text-[13.5px] font-medium"
-                >
-                  {item.kind === "success" && (
-                    <CheckCircle2 className="h-4.5 w-4.5 shrink-0 text-[var(--success)]" />
-                  )}
-                  {item.kind === "error" && (
-                    <AlertCircle className="h-4.5 w-4.5 shrink-0 text-[var(--danger)]" />
-                  )}
-                  {item.kind === "info" && (
-                    <Info className="h-4.5 w-4.5 shrink-0 text-[var(--accent)]" />
-                  )}
-                  <span className="flex-1 leading-snug">{item.title}</span>
-                  <button
-                    onClick={() => setToasts((p) => p.filter((t) => t.id !== item.id))}
-                    className="rounded-full p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-secondary)]"
-                    aria-label="Dismiss"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </motion.div>
-              ))}
-            </AnimatePresence>
+            {toasts.map((item) => (
+              <ToastCard key={item.id} item={item} onDismiss={dismissToast} />
+            ))}
           </div>
         </AuthContext.Provider>
       </ToastContext.Provider>
