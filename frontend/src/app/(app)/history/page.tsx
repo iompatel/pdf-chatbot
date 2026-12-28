@@ -165,6 +165,17 @@ export default function HistoryPage() {
     void loadAttempts();
   }, [tab, loadChats, loadBanks, loadAttempts]);
 
+  useEffect(() => {
+    const onRealtime = (event: Event) => {
+      const type = (event as CustomEvent<{ type?: string }>).detail?.type;
+      if (tab === "chats" && type === "conversation.updated") void loadChats(true);
+      else if (tab === "qa" && type === "document.updated") void loadBanks(true);
+      else if (tab === "quizzes" && type === "quiz.updated") void loadAttempts(true);
+    };
+    window.addEventListener("pdfchat:realtime", onRealtime);
+    return () => window.removeEventListener("pdfchat:realtime", onRealtime);
+  }, [tab, loadChats, loadBanks, loadAttempts]);
+
   const filteredAttempts = useMemo(() => {
     const needle = debouncedQuery.toLowerCase();
     if (!needle) return attempts;

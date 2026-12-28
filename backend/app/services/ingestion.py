@@ -34,8 +34,12 @@ class JobCanceled(Exception):
 
 
 def _notify_document_event(user_id: str, event: str, payload: dict) -> None:
+    from app.services.events import publish_event
+    from app.services.retrieval import invalidate_retrieval_cache
     from app.services.webhooks import dispatch_event_async
 
+    invalidate_retrieval_cache(user_id)
+    publish_event(user_id, "document.updated", {"source_event": event, **payload})
     dispatch_event_async(user_id, event, payload)
 
 

@@ -353,3 +353,9 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Prevent horizontal overflow on narrow phones while keeping sticky elements working */
+html,
+body {
+  overflow-x: clip;
+}

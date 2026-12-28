@@ -141,6 +141,9 @@ def update_me(
     db_user.updated_at = utcnow()
     db.commit()
     db.refresh(db_user)
+    from app.services.events import publish_event
+
+    publish_event(db_user.id, "profile.updated", {"user_id": db_user.id})
     return {"user": user_out(db_user, used_bytes=storage_used_bytes(db, db_user.id))}
 
 

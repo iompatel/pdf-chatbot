@@ -199,6 +199,9 @@ def create_deck(
     db.add(deck)
     db.commit()
     db.refresh(deck)
+    from app.services.events import publish_event
+
+    publish_event(user.id, "flashcard.updated", {"action": "created", "deck_id": deck.id, "title": deck.title})
     return {"deck": _deck_payload(deck, total=0, due=0)}
 
 
@@ -228,6 +231,9 @@ def delete_deck(
     deck = _get_deck(db, user.id, deck_id)
     db.delete(deck)
     db.commit()
+    from app.services.events import publish_event
+
+    publish_event(user.id, "flashcard.updated", {"action": "deleted", "deck_id": deck_id})
     return {"ok": True}
 
 

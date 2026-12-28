@@ -153,6 +153,20 @@ function LibraryInner() {
     };
   }, [loadDocuments]);
 
+  useEffect(() => {
+    const onRealtime = (event: Event) => {
+      const detail = (event as CustomEvent<{ type?: string }>).detail;
+      if (detail?.type === "document.updated") {
+        void loadDocuments({ silent: true });
+      } else if (detail?.type === "collection.updated") {
+        void loadCollections();
+        void loadDocuments({ silent: true });
+      }
+    };
+    window.addEventListener("pdfchat:realtime", onRealtime);
+    return () => window.removeEventListener("pdfchat:realtime", onRealtime);
+  }, [loadDocuments, loadCollections]);
+
   const hasProcessing = useMemo(
     () => docs.some((doc) => ["queued", "parsing", "ocr", "indexing"].includes(doc.status)),
     [docs],
@@ -596,7 +610,7 @@ function LibraryInner() {
       </div>
 
       {loading ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3 sm:gap-4">
           {[1, 2, 3].map((i) => <div key={i} className="ios-card h-36 animate-pulse" />)}
         </div>
       ) : loadError && docs.length === 0 ? (
@@ -625,7 +639,7 @@ function LibraryInner() {
           }
         />
       ) : viewMode === "grid" ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-3 sm:gap-4">
           {docs.map((doc) => {
             const selected = selectedSet.has(doc.id);
             return (

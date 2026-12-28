@@ -112,6 +112,9 @@ def create_collection(
             detail=f"You already have a collection named “{payload.name}”.",
         )
     db.refresh(collection)
+    from app.services.events import publish_event
+
+    publish_event(user.id, "collection.updated", {"action": "created", "collection_id": collection.id, "name": collection.name})
     return {"collection": collection_out(collection)}
 
 
@@ -201,4 +204,7 @@ def delete_collection(
     )
     db.delete(collection)
     db.commit()
+    from app.services.events import publish_event
+
+    publish_event(user.id, "collection.updated", {"action": "deleted", "collection_id": collection_id})
     return {"ok": True}

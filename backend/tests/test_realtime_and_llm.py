@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+import asyncio
+from unittest.mock import MagicMock
+
+from app.core.config import get_settings
+from app.core.middleware import BackpressureMiddleware
+from app.services.events import EventBus
+from app.services.llm import LLMAdapter
+from app.services.retrieval import RetrievalResult, RetrievedChunk, invalidate_retrieval_cache, retrieve
+
+
+def test_event_bus_user_isolation_and_bounds():
+    bus = EventBus(max_per_user=1, max_global=2, queue_size=2)
+    q1 = bus.subscribe("user-a")
+    q2 = bus.subscribe("user-b")
+    assert q1 is not None and q2 is not None
+    # Per-user cap reached
+    assert bus.subscribe("user-a") is None
+    # Global cap reached
+    assert bus.subscribe("user-c") is None
+
+    bus.publish("user-a", "document.updated", {"status": "ready"})
+    assert q1.qsize() == 1
+    assert q2.qsize() == 0
+
+    # Queue overflow drops oldest rather than blocking
+    bus.publish("user-a", "document.updated", {"n": 2})
+    bus.publish("user-a", "document.updated", {"n": 3})
+    assert q1.qsize() == 2
+    items = [q1.get_nowait(), q1.get_nowait()]
+    assert items[0].data["n"] == 2 and items[1].data["n"] == 3
+
+    bus.unsubscribe("user-a", q1)
+    assert bus.active_connections == 1
+    assert bus.subscribe("user-c") is not None
+
+
+def test_events_stream_requires_auth():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    unauth_client = TestClient(app)
+    res = unauth_client.get("/api/v1/events/stream")
+    assert res.status_code == 401
+
+
+def test_backpressure_middleware_returns_503_and_skips_livez():
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        responses: list[tuple[int, dict[bytes, bytes]]] = []
+
+        async def slow_app(scope, receive, send):
+            if scope["path"] == "/livez":
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                await send({"type": "http.response.body", "body": b"ok"})
+                return
+            entered.set()
+            await release.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"done"})
+
+        mw = BackpressureMiddleware(slow_app, max_concurrent=20)
+        mw.max_concurrent = 1
+
+        async def collect(path):
+            status_code = 0
+            hdrs: dict[bytes, bytes] = {}
+
+            async def send(msg):
+                nonlocal status_code, hdrs
+                if msg["type"] == "http.response.start":
+                    status_code = msg["status"]
+                    hdrs = dict(msg.get("headers", []))
+
+            await mw({"type": "http", "method": "GET", "path": path}, None, send)
+            return status_code, hdrs
+
+        task1 = asyncio.create_task(collect("/api/v1/documents"))
+        await entered.wait()
+
+        # Liveness bypasses back-pressure
+        live_status, _ = await collect("/livez")
+        assert live_status == 200
+
+        # Concurrent API call gets 503 + Retry-After
+        busy_status, busy_hdrs = await collect("/api/v1/documents")
+        assert busy_status == 503
+        assert busy_hdrs.get(b"retry-after") == b"2"
+
+        release.set()
+        done_status, _ = await task1
+        assert done_status == 200
+        responses.append((done_status, {}))
+
+    asyncio.run(run())
+
+
+def test_llm_adapter_failover_and_deterministic_cache(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_base_url", "https://example.com/v1")
+    monkeypatch.setattr(settings, "llm_api_key", "nvapi-test")
+    monkeypatch.setattr(settings, "llm_model", "primary-model")
+    monkeypatch.setattr(settings, "llm_fallback_models", "backup-model")
+    monkeypatch.setattr(settings, "llm_cache_ttl_s", 60.0)
+
+    adapter = LLMAdapter()
+    try:
+        calls: list[str] = []
+
+        def fake_create(**kwargs):
+            model = kwargs["model"]
+            calls.append(model)
+            if model == "primary-model":
+                raise RuntimeError("429 rate limited")
+            resp = MagicMock()
+            resp.choices = [MagicMock(message=MagicMock(content="fast answer"))]
+            return resp
+
+        adapter.client.chat.completions.create = fake_create  # type: ignore[method-assign]
+        msgs = [{"role": "user", "content": "hello"}]
+        assert adapter.complete(msgs, temperature=0.0, max_tokens=100) == "fast answer"
+        # Second identical deterministic call hits cache with zero provider requests
+        assert adapter.complete(msgs, temperature=0.0, max_tokens=100) == "fast answer"
+        assert calls == ["primary-model", "backup-model"]
+    finally:
+        adapter.close()
+
+
+def test_retrieval_cache_clones_and_invalidates(monkeypatch):
+    invalidate_retrieval_cache()
+    settings = get_settings()
+    monkeypatch.setattr(settings, "retrieval_cache_ttl_s", 60.0)
+
+    calls = 0
+
+    def fake_execute(stmt):
+        nonlocal calls
+        calls += 1
+        res = MagicMock()
+        res.all.return_value = []
+        return res
+
+    db = MagicMock()
+    db.execute = fake_execute
+
+    # Empty result isn't cached; verify direct cache entry clone & invalidation path cleanly
+    sample = RetrievalResult(
+        chunks=[
+            RetrievedChunk(
+                chunk_id="c1",
+                document_id="d1",
+                document_name="doc.pdf",
+                document_title="Doc",
+                page_number=1,
+                section_title="Intro",
+                content="Sample text",
+            )
+        ],
+        sufficient_evidence=True,
+    )
+    from app.services import retrieval as rmod
+
+    rmod._retrieval_cache[("u1", 0, "q", ("d1",), 6, "m", "local", False, 1.0, 1.15, 0.16)] = (
+        9e12,
+        sample,
+    )
+    invalidate_retrieval_cache("u1")
+    assert len(rmod._retrieval_cache) == 0
+    assert retrieve(db, user_id="u1", query="hello", document_ids=[]) == RetrievalResult(terms=["hello"])

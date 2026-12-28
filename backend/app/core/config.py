@@ -105,6 +105,11 @@ class Settings(BaseSettings):
     llm_base_url: str = ""
     llm_api_key: str = ""
     llm_model: str = ""
+    llm_fallback_models: str = ""
+    llm_timeout_s: float = 45.0
+    llm_cache_ttl_s: float = 120.0
+    retrieval_cache_ttl_s: float = 45.0
+    max_concurrent_requests: int = 200
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_model: str = ""

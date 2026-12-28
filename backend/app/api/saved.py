@@ -202,6 +202,9 @@ def create_saved(
                 return {"note": saved_out(existing, available_doc_ids=available), "duplicate": True}
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This answer is already saved.")
     db.refresh(note)
+    from app.services.events import publish_event
+
+    publish_event(user.id, "saved.updated", {"action": "created", "note_id": note.id, "title": note.title})
     return {"note": saved_out(note, available_doc_ids=available), "duplicate": False}
 
 
@@ -231,6 +234,9 @@ def update_saved(
     note.updated_at = utcnow()
     db.commit()
     db.refresh(note)
+    from app.services.events import publish_event
+
+    publish_event(user.id, "saved.updated", {"action": "updated", "note_id": note.id, "title": note.title})
     return {"note": saved_out(note, available_doc_ids=_available_docs(db, user.id))}
 
 
@@ -241,6 +247,9 @@ def delete_saved(
     note = _get_note(db, user.id, note_id)
     db.delete(note)
     db.commit()
+    from app.services.events import publish_event
+
+    publish_event(user.id, "saved.updated", {"action": "deleted", "note_id": note_id})
     return {"ok": True}
 
 

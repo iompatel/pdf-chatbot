@@ -34,3 +34,7 @@ backend/data/
 Thumbs.db
 .idea/
 .vscode/
+.neon
+rbac-api/
+frontend/AGENTS.md
+admin-frontend/AGENTS.md

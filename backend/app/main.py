@@ -26,6 +26,7 @@ from app.api import (
     dashboard,
     developer,
     documents,
+    events,
     flashcards,
     me,
     mfa,
@@ -39,7 +40,12 @@ from app.api import (
 )
 from app.core.config import get_settings
 from app.core.db import engine, init_db
-from app.core.middleware import RuntimeConfigMiddleware, SafeGZipMiddleware, SecurityMiddleware
+from app.core.middleware import (
+    BackpressureMiddleware,
+    RuntimeConfigMiddleware,
+    SafeGZipMiddleware,
+    SecurityMiddleware,
+)
 from app.core.observability import JsonFormatter, ObservabilityMiddleware, render_prometheus
 from app.core.storage import get_storage
 from app.services.ingestion import ingestion_manager
@@ -160,6 +166,7 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(SecurityMiddleware)
     app.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
+    app.add_middleware(BackpressureMiddleware, max_concurrent=settings.max_concurrent_requests)
     app.add_middleware(ObservabilityMiddleware)
 
     @app.exception_handler(RequestValidationError)
@@ -291,6 +298,7 @@ def create_app() -> FastAPI:
     app.include_router(me.router, prefix=prefix)
     app.include_router(collections.router, prefix=prefix)
     app.include_router(documents.router, prefix=prefix)
+    app.include_router(events.router, prefix=prefix)
     app.include_router(dashboard.router, prefix=prefix)
     app.include_router(conversations.router, prefix=prefix)
     app.include_router(saved.router, prefix=prefix)

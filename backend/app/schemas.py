@@ -85,6 +85,7 @@ class Preferences(BaseModel):
     citation_count: int = Field(default=6, ge=3, le=10)
     inline_citations: bool = True
     reduce_motion: bool = False
+    avatar_seed: str | None = Field(default=None, max_length=120)
 
 
 class UserUpdateRequest(BaseModel):

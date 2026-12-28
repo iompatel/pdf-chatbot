@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import copy
 import math
 import re
+import threading
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 
 from sqlalchemy import Float, func, literal_column, select
@@ -63,6 +65,37 @@ class RetrievalResult:
     keyword_hit: bool = False
     best_coverage: float = 0.0
     terms: list[str] = field(default_factory=list)
+
+
+_RETRIEVAL_CACHE_MAX = 256
+_retrieval_cache_lock = threading.Lock()
+_retrieval_cache: OrderedDict[tuple, tuple[float, RetrievalResult]] = OrderedDict()
+_retrieval_user_versions: dict[str, int] = {}
+
+
+def invalidate_retrieval_cache(user_id: str | None = None) -> None:
+    """Invalidate cached hybrid retrieval results after document/chunk mutations."""
+    with _retrieval_cache_lock:
+        if user_id is None:
+            _retrieval_cache.clear()
+            _retrieval_user_versions.clear()
+            return
+        _retrieval_user_versions[user_id] = _retrieval_user_versions.get(user_id, 0) + 1
+        stale = [k for k in _retrieval_cache if k[0] == user_id]
+        for k in stale:
+            _retrieval_cache.pop(k, None)
+
+
+def _clone_result(result: RetrievalResult) -> RetrievalResult:
+    return RetrievalResult(
+        chunks=[copy.copy(c) for c in result.chunks],
+        sufficient_evidence=result.sufficient_evidence,
+        best_dense=result.best_dense,
+        best_keyword=result.best_keyword,
+        keyword_hit=result.keyword_hit,
+        best_coverage=result.best_coverage,
+        terms=list(result.terms),
+    )
 
 
 def _searchable_text(content: str) -> str:
@@ -362,6 +395,33 @@ def retrieve(
     embedder = get_embedder()
     active_model = embedder.model_id
     top_n = top_n or settings.rerank_top_n
+    cache_ttl = max(0.0, float(getattr(settings, "retrieval_cache_ttl_s", 45.0) or 0.0))
+    rerank_on = bool(getattr(settings, "reranker_enabled", False))
+    cache_key: tuple | None = None
+    if cache_ttl > 0:
+        with _retrieval_cache_lock:
+            u_ver = _retrieval_user_versions.get(user_id, 0)
+            cache_key = (
+                user_id,
+                u_ver,
+                " ".join(query.strip().lower().split()),
+                tuple(sorted(doc_ids)),
+                int(top_n),
+                active_model,
+                str(getattr(settings, "embedding_mode", "") or ""),
+                rerank_on,
+                float(getattr(settings, "retrieval_mmr_lambda", 1.0) or 1.0),
+                float(getattr(settings, "table_boost", 1.0) or 1.0),
+                float(getattr(settings, "min_evidence_score", 0.0) or 0.0),
+            )
+            entry = _retrieval_cache.get(cache_key)
+            if entry is not None and entry[0] > time.monotonic():
+                _retrieval_cache.move_to_end(cache_key)
+                observe_operation("retrieval.cache_hit", 0.0, "ok")
+                return _clone_result(entry[1])
+            if entry is not None:
+                _retrieval_cache.pop(cache_key, None)
+
     query_vector = embedder.embed_query(query) if content_q_terms else None
 
     pg_columns = (
@@ -578,7 +638,7 @@ def retrieve(
     keyword_support = keyword_hit and (matched_best >= required or matched_union >= required)
     sufficient = bool(fused) and (keyword_support or dense_support)
 
-    return RetrievalResult(
+    result = RetrievalResult(
         chunks=fused,
         sufficient_evidence=sufficient,
         best_dense=best_dense,
@@ -587,6 +647,15 @@ def retrieve(
         best_coverage=best_coverage,
         terms=terms,
     )
+    if cache_key is not None and cache_ttl > 0:
+        with _retrieval_cache_lock:
+            # Guard against races where documents changed while retrieve() ran.
+            if _retrieval_user_versions.get(user_id, 0) == cache_key[1]:
+                _retrieval_cache[cache_key] = (time.monotonic() + cache_ttl, _clone_result(result))
+                _retrieval_cache.move_to_end(cache_key)
+                while len(_retrieval_cache) > _RETRIEVAL_CACHE_MAX:
+                    _retrieval_cache.popitem(last=False)
+    return result
 
 
 def retrieve_diagnostics(

@@ -176,7 +176,7 @@ export default function AdminOverviewPage() {
       </div>
 
       {loading ? (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           {[1, 2, 3, 4].map((i) => <div key={i} className="ios-card h-28 animate-pulse" />)}
         </div>
       ) : error || !data ? (
@@ -193,25 +193,25 @@ export default function AdminOverviewPage() {
         </div>
       ) : (
         <>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="ios-card p-5">
+          <div className="grid grid-cols-1 min-[380px]:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="ios-card p-4 sm:p-5">
               <p className="text-[12px] font-medium text-[var(--text-secondary)]">Total Users</p>
-              <p className="mt-2 text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.total_users}</p>
+              <p className="mt-2 text-[26px] sm:text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.total_users}</p>
               <p className="mt-2.5 text-[12px] font-semibold text-[var(--success)]">Isolated</p>
             </div>
-            <div className="ios-card p-5">
+            <div className="ios-card p-4 sm:p-5">
               <p className="text-[12px] font-medium text-[var(--text-secondary)]">Indexed PDFs</p>
-              <p className="mt-2 text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.total_docs}</p>
+              <p className="mt-2 text-[26px] sm:text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.total_docs}</p>
               <p className="mt-2.5 text-[12px] text-[var(--text-tertiary)]">Indexed</p>
             </div>
-            <div className="ios-card p-5">
+            <div className="ios-card p-4 sm:p-5">
               <p className="text-[12px] font-medium text-[var(--text-secondary)]">System health</p>
-              <p className={cn("mt-2 text-[32px] font-bold tracking-tight tabular-nums leading-none", data.kpis.uptime_pct !== "Healthy" && "text-[var(--warning)]")}>{data.kpis.uptime_pct}</p>
+              <p className={cn("mt-2 text-[26px] sm:text-[32px] font-bold tracking-tight tabular-nums leading-none", data.kpis.uptime_pct !== "Healthy" && "text-[var(--warning)]")}>{data.kpis.uptime_pct}</p>
               <p className={cn("mt-2.5 text-[12px] font-semibold", data.kpis.uptime_pct === "Healthy" ? "text-[var(--success)]" : "text-[var(--warning)]")}>API, database and storage</p>
             </div>
-            <div className="ios-card p-5">
+            <div className="ios-card p-4 sm:p-5">
               <p className="text-[12px] font-medium text-[var(--text-secondary)]">Avg response latency</p>
-              <p className="mt-2 text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.avg_ttft_s}s</p>
+              <p className="mt-2 text-[26px] sm:text-[32px] font-bold tracking-tight tabular-nums leading-none">{data.kpis.avg_ttft_s}s</p>
               <p className="mt-2.5 text-[12px] text-[var(--text-tertiary)]">End-to-end chat response time</p>
             </div>
           </div>
@@ -245,7 +245,7 @@ export default function AdminOverviewPage() {
                   </span>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 min-[360px]:grid-cols-3 gap-2">
                   <div>
                     <p className="text-[26px] font-bold tabular-nums leading-none">{data.queue.active}</p>
                     <p className="mt-1 text-[11.5px] text-[var(--text-tertiary)]">Active</p>

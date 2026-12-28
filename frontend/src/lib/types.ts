@@ -7,6 +7,7 @@ export interface UserPreferences {
   top_k: number;
   embedding_backend: string;
   density: "comfortable" | "compact";
+  avatar_seed?: string | null;
 }
 
 export type UserRole = "user" | "moderator" | "admin" | "super_admin";

@@ -1025,7 +1025,7 @@ export default function AvatarPicker({
       <div
         {...props}
         className={cn(
-          "mx-auto w-full max-w-[360px] rounded-2xl border border-zinc-200 bg-white p-5 text-zinc-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100",
+          "mx-auto w-full max-w-[360px] rounded-2xl border border-zinc-200 bg-white p-4 sm:p-5 text-zinc-900 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100",
           className
         )}
         ref={rootRef}
@@ -1092,10 +1092,10 @@ export default function AvatarPicker({
             </div>
           </div>
 
-          <div className="mt-5 flex items-center justify-between gap-3">
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5 sm:flex-nowrap sm:justify-between sm:gap-3">
             <div
               aria-label="Avatar options"
-              className="flex gap-2"
+              className="flex flex-wrap justify-center gap-1.5 sm:flex-nowrap sm:gap-2"
               role="toolbar"
             >
               {slots.map((slotVariant, i) => {

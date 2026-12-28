@@ -143,6 +143,11 @@ def _prepare_delete_documents(db: Session, user_id: str, docs: list[Document]) -
                 if other.id != winner.id and other.is_latest:
                     other.is_latest = False
     db.flush()
+    from app.services.events import publish_event
+    from app.services.retrieval import invalidate_retrieval_cache
+
+    invalidate_retrieval_cache(user_id)
+    publish_event(user_id, "document.updated", {"action": "deleted", "document_ids": list(deleting_ids)})
 
 
 def _safe_filename(raw: str | None) -> str:
@@ -1183,6 +1188,9 @@ def update_document(
     doc.updated_at = utcnow()
     db.commit()
     db.refresh(doc)
+    from app.services.events import publish_event
+
+    publish_event(user.id, "document.updated", {"action": "updated", "document_id": doc.id, "title": doc.title})
     return {"document": _serialize(db, doc)}
 
 

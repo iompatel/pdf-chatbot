@@ -54,6 +54,16 @@ export function clearApiCache(): void {
   inflightGets.clear();
 }
 
+export function invalidateApiCacheByPrefix(prefix: string): void {
+  cacheGeneration += 1;
+  for (const key of Array.from(responseCache.keys())) {
+    if (key.startsWith(prefix)) responseCache.delete(key);
+  }
+  for (const key of Array.from(inflightGets.keys())) {
+    if (key.startsWith(prefix)) inflightGets.delete(key);
+  }
+}
+
 export function setApiCacheUserScope(userId: string | null, impersonatorId: string | null = null): void {
   if (userId === cacheUserId && impersonatorId === cacheImpersonatorId) return;
   const switchingAwayOrBetweenUsers =
