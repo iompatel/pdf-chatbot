@@ -34,3 +34,4 @@ backend/data/
 Thumbs.db
 .idea/
 .vscode/
+.neon
