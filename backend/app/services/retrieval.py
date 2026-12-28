@@ -408,11 +408,11 @@ def retrieve(
                 tuple(sorted(doc_ids)),
                 int(top_n),
                 active_model,
-                settings.embedding_mode,
+                str(getattr(settings, "embedding_mode", "") or ""),
                 rerank_on,
                 float(getattr(settings, "retrieval_mmr_lambda", 1.0) or 1.0),
                 float(getattr(settings, "table_boost", 1.0) or 1.0),
-                float(settings.min_evidence_score),
+                float(getattr(settings, "min_evidence_score", 0.0) or 0.0),
             )
             entry = _retrieval_cache.get(cache_key)
             if entry is not None and entry[0] > time.monotonic():

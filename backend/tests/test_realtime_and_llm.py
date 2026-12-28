@@ -36,8 +36,13 @@ def test_event_bus_user_isolation_and_bounds():
     assert bus.subscribe("user-c") is not None
 
 
-def test_events_stream_requires_auth(client):
-    res = client.get("/api/v1/events/stream")
+def test_events_stream_requires_auth():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    unauth_client = TestClient(app)
+    res = unauth_client.get("/api/v1/events/stream")
     assert res.status_code == 401
 
 
