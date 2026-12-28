@@ -6,6 +6,7 @@ import { motion } from "motion/react";
 import { ArrowLeft, CheckCircle2, Loader2 } from "lucide-react";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
 import { apiFetch } from "@/lib/api";
+import { firebaseSendPasswordReset, isFirebaseConfigured } from "@/lib/firebase";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
@@ -30,6 +31,15 @@ export default function ForgotPasswordPage() {
     setLoading(true);
     setError(null);
     try {
+      if (isFirebaseConfigured()) {
+        const continueUrl =
+          typeof window !== "undefined" ? `${window.location.origin}/login` : undefined;
+        await firebaseSendPasswordReset(email.trim(), continueUrl);
+        setMessage("If an account exists for that email, we've sent a password reset link.");
+        setResendCooldown(60);
+        setStep("sent");
+        return;
+      }
       const res = await apiFetch<{ message: string; reset_token?: string }>(
         "/api/v1/auth/forgot-password",
         { method: "POST", body: JSON.stringify({ email: email.trim() }) },

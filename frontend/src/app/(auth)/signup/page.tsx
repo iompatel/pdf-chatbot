@@ -11,6 +11,8 @@ import { apiFetch } from "@/lib/api";
 import { firebaseLogin, normalizeUser } from "@/lib/backend";
 import {
   consumeFirebaseRedirectResult,
+  firebaseEmailSignUp,
+  firebaseResendVerificationEmail,
   isFirebaseConfigured,
   preloadFirebaseAuth,
   startFirebaseGoogleSignIn,
@@ -46,6 +48,8 @@ export default function SignupPage() {
   const [firebaseConfigured, setFirebaseConfigured] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
   const [pendingEmail, setPendingEmail] = useState<string | null>(null);
+  const [pendingPassword, setPendingPassword] = useState("");
+  const [pendingViaFirebase, setPendingViaFirebase] = useState(false);
   const [resending, setResending] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
   const redirectCheckedRef = useRef(false);
@@ -178,6 +182,20 @@ export default function SignupPage() {
         inviteToken ||
         (typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("invite") : null) ||
         "";
+      if (isFirebaseConfigured()) {
+        const cleanEmail = email.trim().toLowerCase();
+        const continueUrl =
+          typeof window !== "undefined"
+            ? `${window.location.origin}/login${token ? `?invite=${encodeURIComponent(token)}` : ""}`
+            : undefined;
+        await firebaseEmailSignUp(cleanEmail, password, fullName, continueUrl);
+        setPendingEmail(cleanEmail);
+        setPendingPassword(password);
+        setPendingViaFirebase(true);
+        setResendCooldown(60);
+        toast("Verification link sent via Firebase! Check your email.", "success");
+        return;
+      }
       const res = await apiFetch<{
         user?: User;
         verification_required?: boolean;
@@ -195,6 +213,8 @@ export default function SignupPage() {
       });
       if (res.verification_required) {
         setPendingEmail(res.email || email.trim().toLowerCase());
+        setPendingPassword("");
+        setPendingViaFirebase(false);
         setResendCooldown(60);
         toast("Verification link sent! Check your email.", "success");
         return;
@@ -216,6 +236,24 @@ export default function SignupPage() {
     setResending(true);
     setError(null);
     try {
+      if (pendingViaFirebase && pendingPassword) {
+        const continueUrl =
+          typeof window !== "undefined"
+            ? `${window.location.origin}/login${inviteToken ? `?invite=${encodeURIComponent(inviteToken)}` : ""}`
+            : undefined;
+        const alreadyVerified = await firebaseResendVerificationEmail(
+          pendingEmail,
+          pendingPassword,
+          continueUrl,
+        );
+        setResendCooldown(60);
+        if (alreadyVerified) {
+          toast("Your email is already verified! You can sign in now.", "success");
+        } else {
+          toast("New verification link sent via Firebase! Check your inbox.", "success");
+        }
+        return;
+      }
       const res = await apiFetch<{ message: string }>("/api/v1/auth/verify-email/resend", {
         method: "POST",
         body: JSON.stringify({ email: pendingEmail }),

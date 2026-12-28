@@ -13,7 +13,10 @@ import { ApiError, apiFetch } from "@/lib/api";
 import { acceptWorkspaceInvite, firebaseLogin, getGoogleAuthInfo, normalizeUser, startGoogleOAuth } from "@/lib/backend";
 import {
   consumeFirebaseRedirectResult,
+  firebaseEmailSignIn,
+  firebaseResendVerificationEmail,
   isFirebaseConfigured,
+  isFirebaseCredentialFallbackError,
   preloadFirebaseAuth,
   startFirebaseGoogleSignIn,
 } from "@/lib/firebase";
@@ -59,6 +62,7 @@ function LoginFormInner() {
   const [useRecovery, setUseRecovery] = useState(false);
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
   const [needsVerification, setNeedsVerification] = useState(false);
+  const [verifyViaFirebase, setVerifyViaFirebase] = useState(false);
   const [resendingVerify, setResendingVerify] = useState(false);
   const [resendCooldown, setResendCooldown] = useState(0);
   const [firebaseBusy, setFirebaseBusy] = useState(false);
@@ -196,8 +200,37 @@ function LoginFormInner() {
   const submitCredentials = async (em: string, pw: string) => {
     setError(null);
     setNeedsVerification(false);
+    setVerifyViaFirebase(false);
     setSubmitting(true);
     try {
+      if (isFirebaseConfigured() && !mfaRequired) {
+        let fbOutcome: { verified: true; idToken: string } | { verified: false } | null = null;
+        try {
+          fbOutcome = await firebaseEmailSignIn(em, pw);
+        } catch (fbErr) {
+          if (!isFirebaseCredentialFallbackError(fbErr)) {
+            throw fbErr;
+          }
+          // Fall through to backend password auth for legacy/non-Firebase accounts.
+        }
+        if (fbOutcome) {
+          if (!fbOutcome.verified) {
+            setNeedsVerification(true);
+            setVerifyViaFirebase(true);
+            setError("Please verify your email address before signing in. Open the link we sent to your inbox, or resend it below.");
+            return;
+          }
+          const inviteToken = params.get("invite");
+          const result = await firebaseLogin(fbOutcome.idToken, inviteToken, remember);
+          if (result.mfa_required) {
+            setMfaChallengeToken(result.mfa_token);
+            return;
+          }
+          const firstName = (result.user.full_name || "there").split(" ")[0];
+          await finishSignedIn(result.user, `Welcome back, ${firstName}!`, Boolean(inviteToken));
+          return;
+        }
+      }
       const res = await apiFetch<{ user: User }>("/api/v1/auth/login", {
         method: "POST",
         body: JSON.stringify({
@@ -237,6 +270,21 @@ function LoginFormInner() {
     if (!cleanEmail || resendingVerify || resendCooldown > 0) return;
     setResendingVerify(true);
     try {
+      if (verifyViaFirebase && password) {
+        const inviteToken = params.get("invite");
+        const continueUrl =
+          typeof window !== "undefined"
+            ? `${window.location.origin}/login${inviteToken ? `?invite=${encodeURIComponent(inviteToken)}` : ""}`
+            : undefined;
+        const alreadyVerified = await firebaseResendVerificationEmail(cleanEmail, password, continueUrl);
+        setResendCooldown(60);
+        if (alreadyVerified) {
+          toast("Your email is verified! Click Sign In again.", "success");
+        } else {
+          toast("Verification link sent via Firebase! Check your inbox.", "success");
+        }
+        return;
+      }
       const res = await apiFetch<{ message: string }>("/api/v1/auth/verify-email/resend", {
         method: "POST",
         body: JSON.stringify({ email: cleanEmail }),

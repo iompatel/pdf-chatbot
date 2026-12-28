@@ -7,6 +7,7 @@ import { useAuth, useTheme, useToast } from "@/components/providers";
 import { ModalSheet, PromptDialog, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
 import UndoButton from "@/components/kokonutui/undo-button";
 import { apiFetch } from "@/lib/api";
+import { firebaseSendPasswordReset, isFirebaseConfigured } from "@/lib/firebase";
 
 const AvatarPicker = dynamic(() => import("@/components/kokonutui/avatar-picker"), {
   ssr: false,
@@ -368,6 +369,17 @@ export default function SettingsPage() {
     setPwLinkNote(null);
     setPwLinkUrl(null);
     try {
+      if (isFirebaseConfigured() && user?.email) {
+        const continueUrl =
+          typeof window !== "undefined" ? `${window.location.origin}/login` : undefined;
+        await firebaseSendPasswordReset(user.email, continueUrl);
+        setPwLinkCooldown(60);
+        setPwLinkNote(
+          `We sent a password change link to ${user.email} via Firebase. Check your inbox (and Spam/Promotions).`,
+        );
+        toast("Password change link sent! Check your email.", "success");
+        return;
+      }
       const res = await requestPasswordChangeLink();
       setPwLinkCooldown(60);
       setPwLinkNote(res.message);
