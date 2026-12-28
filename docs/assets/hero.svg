@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="100%" role="img" aria-label="PDF Chatbot — Grounded RAG Workspace">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070b14"/>
+      <stop offset="50%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#091526"/>
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc">
+        <animate attributeName="stop-color" values="#f8fafc;#a5b4fc;#67e8f9;#f8fafc" dur="8s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="55%" stop-color="#93c5fd">
+        <animate attributeName="stop-color" values="#93c5fd;#67e8f9;#6ee7b7;#93c5fd" dur="8s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#6ee7b7">
+        <animate attributeName="stop-color" values="#6ee7b7;#f8fafc;#a5b4fc;#6ee7b7" dur="8s" repeatCount="indefinite"/>
+      </stop>
+    </linearGradient>
+    <linearGradient id="borderGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#06b6d4" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="scanLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#22d3ee" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="orb1" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb2" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orb3" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M 36 0 L 0 0 0 36" fill="none" stroke="#94a3b8" stroke-opacity="0.06" stroke-width="1"/>
+    </pattern>
+    <clipPath id="frameClip">
+      <rect x="0" y="0" width="1200" height="360" rx="22"/>
+    </clipPath>
+    <clipPath id="docClip">
+      <rect x="820" y="64" width="220" height="232" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#frameClip)">
+    <rect width="1200" height="360" fill="url(#bg)"/>
+    <rect width="1200" height="360" fill="url(#grid)"/>
+
+    <!-- Ambient drifting orbs -->
+    <circle cx="240" cy="70" r="240" fill="url(#orb1)">
+      <animate attributeName="cx" values="240;320;240" dur="14s" repeatCount="indefinite"/>
+      <animate attributeName="cy" values="70;115;70" dur="14s" repeatCount="indefinite"/>
+    </circle>
+    <circle cx="980" cy="250" r="260" fill="url(#orb2)">
+      <animate attributeName="cx" values="980;910;980" dur="16s" repeatCount="indefinite"/>
+      <animate attributeName="cy" values="250;190;250" dur="16s" repeatCount="indefinite"/>
+    </circle>
+    <circle cx="640" cy="340" r="190" fill="url(#orb3)">
+      <animate attributeName="cx" values="640;710;640" dur="12s" repeatCount="indefinite"/>
+    </circle>
+
+    <!-- Left Content -->
+    <g transform="translate(68, 56)">
+      <!-- Live status pill -->
+      <rect x="0" y="0" width="252" height="30" rx="15" fill="#0f172a" fill-opacity="0.85" stroke="#10b981" stroke-opacity="0.45" stroke-width="1"/>
+      <circle cx="18" cy="15" r="4.5" fill="#10b981">
+        <animate attributeName="opacity" values="1;0.35;1" dur="1.8s" repeatCount="indefinite"/>
+      </circle>
+      <circle cx="18" cy="15" r="4.5" fill="none" stroke="#10b981" stroke-width="1.5">
+        <animate attributeName="r" values="4.5;10;10" dur="1.8s" repeatCount="indefinite"/>
+        <animate attributeName="opacity" values="0.7;0;0" dur="1.8s" repeatCount="indefinite"/>
+      </circle>
+      <text x="32" y="19.5" fill="#a7f3d0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="11.5" font-weight="600" letter-spacing="0.9">PRODUCTION LIVE · FREE TIER</text>
+
+      <!-- Main Title -->
+      <text x="0" y="102" fill="url(#titleGrad)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="60" font-weight="800" letter-spacing="-1.6">PDF Chatbot</text>
+
+      <!-- Subtitle -->
+      <text x="2" y="138" fill="#cbd5e1" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="19" font-weight="400">
+        Grounded RAG Workspace for PDFs &amp; Documents
+      </text>
+      <text x="2" y="166" fill="#94a3b8" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="14.5">
+        Page Citations · Live SSE Updates · Exam Quizzes · SM-2 Flashcards · Isolated 2FA Admin
+      </text>
+
+      <!-- Feature Pills -->
+      <g transform="translate(0, 198)" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="12" font-weight="600">
+        <rect x="0" y="0" width="166" height="32" rx="10" fill="#1e293b" fill-opacity="0.82" stroke="#6366f1" stroke-opacity="0.45"/>
+        <text x="83" y="20" text-anchor="middle" fill="#c7d2fe">BM25 + pgvector RAG</text>
+
+        <rect x="178" y="0" width="128" height="32" rx="10" fill="#1e293b" fill-opacity="0.82" stroke="#06b6d4" stroke-opacity="0.45"/>
+        <text x="242" y="20" text-anchor="middle" fill="#a5f3fc">Real-Time SSE</text>
+
+        <rect x="318" y="0" width="150" height="32" rx="10" fill="#1e293b" fill-opacity="0.82" stroke="#10b981" stroke-opacity="0.45"/>
+        <text x="393" y="20" text-anchor="middle" fill="#a7f3d0">Isolated 2FA Admin</text>
+
+        <rect x="480" y="0" width="158" height="32" rx="10" fill="#1e293b" fill-opacity="0.82" stroke="#f59e0b" stroke-opacity="0.45"/>
+        <text x="559" y="20" text-anchor="middle" fill="#fde68a">Health &amp; LLM Agent</text>
+      </g>
+    </g>
+
+    <!-- Right Floating Document Illustration -->
+    <g>
+      <animateTransform attributeName="transform" type="translate" values="0,0;0,-8;0,0" dur="6s" repeatCount="indefinite"/>
+
+      <!-- Back tilted sheet -->
+      <rect x="845" y="54" width="210" height="232" rx="16" fill="#1e293b" fill-opacity="0.55" stroke="#475569" stroke-opacity="0.45" transform="rotate(6 950 170)"/>
+
+      <!-- Main PDF card -->
+      <rect x="820" y="64" width="220" height="232" rx="16" fill="#0f172a" fill-opacity="0.92" stroke="url(#borderGlow)" stroke-width="1.5"/>
+
+      <!-- Card header -->
+      <rect x="838" y="84" width="44" height="20" rx="6" fill="#ef4444" fill-opacity="0.18" stroke="#ef4444" stroke-opacity="0.5"/>
+      <text x="860" y="98" text-anchor="middle" fill="#fca5a5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="10" font-weight="700">PDF</text>
+      <text x="892" y="98" fill="#e2e8f0" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12" font-weight="600">research-paper.pdf</text>
+
+      <!-- Document text bars -->
+      <rect x="838" y="124" width="184" height="8" rx="4" fill="#334155"/>
+      <rect x="838" y="142" width="160" height="8" rx="4" fill="#334155"/>
+      <rect x="838" y="160" width="176" height="10" rx="4" fill="#06b6d4" fill-opacity="0.32" stroke="#22d3ee" stroke-opacity="0.55" stroke-width="0.8">
+        <animate attributeName="fill-opacity" values="0.22;0.52;0.22" dur="3.4s" repeatCount="indefinite"/>
+      </rect>
+      <rect x="838" y="180" width="142" height="8" rx="4" fill="#334155"/>
+      <rect x="838" y="198" width="172" height="8" rx="4" fill="#334155"/>
+      <rect x="838" y="216" width="128" height="8" rx="4" fill="#334155"/>
+
+      <!-- Scanning light bar -->
+      <g clip-path="url(#docClip)">
+        <rect x="820" y="110" width="220" height="3" fill="url(#scanLine)">
+          <animate attributeName="y" values="112;278;112" dur="4.2s" repeatCount="indefinite"/>
+        </rect>
+      </g>
+
+      <!-- Citation chip inside card -->
+      <rect x="838" y="248" width="108" height="28" rx="9" fill="#052e16" fill-opacity="0.85" stroke="#10b981" stroke-opacity="0.6"/>
+      <text x="892" y="266" text-anchor="middle" fill="#6ee7b7" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11" font-weight="600">Cited · p. 14</text>
+
+      <!-- Floating AI response bubble -->
+      <g>
+        <animateTransform attributeName="transform" type="translate" values="0,4;0,-4;0,4" dur="5s" repeatCount="indefinite"/>
+        <rect x="920" y="220" width="212" height="72" rx="14" fill="#172554" fill-opacity="0.94" stroke="#60a5fa" stroke-opacity="0.55" stroke-width="1.2"/>
+        <circle cx="940" cy="242" r="7" fill="#6366f1"/>
+        <text x="954" y="246" fill="#dbeafe" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="11.5" font-weight="700">Answer verified</text>
+        <rect x="936" y="258" width="166" height="6" rx="3" fill="#93c5fd" fill-opacity="0.6"/>
+        <rect x="936" y="271" width="124" height="6" rx="3" fill="#67e8f9" fill-opacity="0.55"/>
+        <circle cx="1112" cy="242" r="3" fill="#34d399">
+          <animate attributeName="opacity" values="1;0.25;1" dur="1.4s" repeatCount="indefinite"/>
+        </circle>
+      </g>
+    </g>
+
+    <!-- Outer crisp border -->
+    <rect x="0.75" y="0.75" width="1198.5" height="358.5" rx="21.25" fill="none" stroke="url(#borderGlow)" stroke-width="1.5"/>
+  </g>
+</svg>
