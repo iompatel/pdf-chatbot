@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { CompactCreditsFooter } from "@/components/ui/SiteCredits";
 
 const EASE: [number, number, number, number] = [0.23, 1, 0.32, 1];
 
@@ -35,9 +36,12 @@ export function AuthShell({
           <div className="mt-8">{children}</div>
         </motion.div>
       </main>
-      <footer className="pb-6 text-center text-[11.5px] text-[var(--text-tertiary)]">
-        <Link href="/privacy" className="mx-2 hover:text-[var(--text-primary)]">Privacy</Link>
-        <Link href="/terms" className="mx-2 hover:text-[var(--text-primary)]">Terms</Link>
+      <footer className="px-5 pb-6 text-center text-[11.5px] text-[var(--text-tertiary)]">
+        <div className="mb-2">
+          <Link href="/privacy" className="mx-2 hover:text-[var(--text-primary)]">Privacy</Link>
+          <Link href="/terms" className="mx-2 hover:text-[var(--text-primary)]">Terms</Link>
+        </div>
+        <CompactCreditsFooter />
       </footer>
     </div>
   );

@@ -1,14 +1,12 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
-import { Check, Copy, Plus, RefreshCw, Search, UserCog, X } from "lucide-react";
+import { Check, Copy, Plus, RefreshCw, Search, X } from "lucide-react";
 import { useAuth, useToast } from "@/components/AdminProviders";
 import { ModalSheet, PromptDialog } from "@/components/ui/primitives";
 import {
   createAdminUser,
   deleteAdminUser,
-  impersonateAdminUser,
   listAdminUsers,
   resetAdminUserPassword,
   revokeAdminUserSessions,
@@ -16,7 +14,6 @@ import {
 } from "@/lib/admin-backend";
 import type { AdminUserRow, UserRole } from "@/lib/types";
 import {
-  canImpersonateUsers,
   canManageTargetUser,
   canManageUsers,
   grantableRoles,
@@ -31,13 +28,11 @@ const STATUS_BADGE_MAP: Record<string, { label: string; className: string }> = {
 };
 
 export default function AdminUsersPage() {
-  const router = useRouter();
   const { toast } = useToast();
-  const { user, refreshUser } = useAuth();
+  const { user } = useAuth();
   const actorRole = user?.role || "user";
   const canManage = canManageUsers(actorRole);
   const roles = useMemo(() => grantableRoles(actorRole), [actorRole]);
-  const canImpersonate = canImpersonateUsers(actorRole);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -211,22 +206,6 @@ export default function AdminUsersPage() {
         setResetLink("");
         toast(res.message || "Password reset email sent", "success");
       }
-    } catch (err) {
-      toast((err as Error).message, "error");
-    } finally {
-      setBusyUserId(null);
-    }
-  };
-
-  const handleImpersonate = async (u: AdminUserRow) => {
-    if (busyUserId) return;
-    if (!window.confirm(`Impersonate ${u.email} for 15 minutes?`)) return;
-    setBusyUserId(u.id);
-    try {
-      await impersonateAdminUser(u.id);
-      await refreshUser();
-      toast(`Impersonating ${u.email}`, "info");
-      router.push("/");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -495,11 +474,6 @@ export default function AdminUsersPage() {
                         <button disabled={isBusy} onClick={() => void handleResetPassword(u)} className="text-[var(--accent)] hover:underline disabled:opacity-40">
                           Reset Password
                         </button>
-                        {canImpersonate && !isSelf && statusKey === "active" ? (
-                          <button disabled={isBusy} onClick={() => void handleImpersonate(u)} className="text-[var(--accent)] hover:underline disabled:opacity-40" title="Super admins only">
-                            <UserCog className="mr-0.5 inline h-3.5 w-3.5" />Impersonate
-                          </button>
-                        ) : null}
                         {!isSelf ? (
                           <button disabled={isBusy} onClick={() => void handleDelete(u)} className="text-[var(--danger)] hover:underline disabled:opacity-40">
                             Delete

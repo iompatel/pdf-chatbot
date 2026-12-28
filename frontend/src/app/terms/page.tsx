@@ -1,5 +1,6 @@
 import React from "react";
 import Link from "next/link";
+import { CompactCreditsFooter } from "@/components/ui/SiteCredits";
 
 export const metadata = {
   title: "Terms — PDF Chatbot",
@@ -41,6 +42,9 @@ export default function TermsPage() {
         The service is provided as-is without warranties. The operator may change, suspend, or discontinue features
         and should publish a contact and governing-law section before production use.
       </p>
+      <div className="mt-8 border-t border-[var(--separator)] pt-6">
+        <CompactCreditsFooter />
+      </div>
     </div>
   );
 }

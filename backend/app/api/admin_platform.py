@@ -22,6 +22,10 @@ from app.models import (
 )
 from app.serializers import iso
 from app.services.audit import record_audit
+from app.services.retrieval import (
+    invalidate_retrieval_cache_for_users,
+    workspace_member_user_ids,
+)
 from app.core.sql_utils import like_pattern
 
 router = APIRouter(prefix="/admin", tags=["admin-platform"])
@@ -290,6 +294,11 @@ def admin_update_workspace(
         ensure_can_manage_user(actor, ws_owner)
     before = {"name": ws.name, "is_suspended": ws.is_suspended}
     fields = payload.model_fields_set
+    suspension_changed = (
+        "is_suspended" in fields
+        and payload.is_suspended is not None
+        and bool(payload.is_suspended) != bool(ws.is_suspended)
+    )
     if "name" in fields and payload.name is not None:
         cleaned_name = " ".join(payload.name.split())[:160]
         if not cleaned_name:
@@ -298,6 +307,7 @@ def admin_update_workspace(
     if "is_suspended" in fields and payload.is_suspended is not None:
         ws.is_suspended = payload.is_suspended
     ws.updated_at = utcnow()
+    affected = workspace_member_user_ids(db, [ws.id]) if suspension_changed else set()
     record_audit(
         db,
         actor=actor,
@@ -309,6 +319,8 @@ def admin_update_workspace(
         request=request,
     )
     db.commit()
+    if suspension_changed:
+        invalidate_retrieval_cache_for_users(affected)
     db.refresh(ws)
     return {
         "workspace": {
@@ -337,6 +349,7 @@ def admin_delete_workspace(
     if ws_owner is not None:
         ensure_can_manage_user(actor, ws_owner)
     before = {"name": ws.name, "slug": ws.slug, "owner_id": ws.owner_id}
+    affected = workspace_member_user_ids(db, [ws.id])
     db.delete(ws)
     record_audit(
         db,
@@ -348,4 +361,5 @@ def admin_delete_workspace(
         request=request,
     )
     db.commit()
+    invalidate_retrieval_cache_for_users(affected)
     return {"ok": True}

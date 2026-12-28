@@ -1,0 +1,20 @@
+{
+  "name": "pdf-chatbot-api-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "cf deploy",
+    "test": "node --test test/*.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "@types/node": "^22.14.0",
+    "cf": "^1.4.0",
+    "typescript": "^5.8.2",
+    "vite": "^8.4.6"
+  }
+}

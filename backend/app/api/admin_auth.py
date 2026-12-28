@@ -36,7 +36,7 @@ from app.core.security import (
     set_admin_auth_cookies,
     verify_password,
 )
-from app.models import STAFF_ROLES, User, UserMfa, UserSession, utcnow
+from app.models import STAFF_ROLES, ApiKey, User, UserMfa, UserSession, utcnow
 from app.schemas import _validate_password
 from app.serializers import storage_used_bytes, user_out
 from app.services.audit import record_audit
@@ -514,7 +514,7 @@ def admin_me(
     mfa = db.get(UserMfa, user.id)
     csrf = request.cookies.get(ADMIN_CSRF_COOKIE, "")
     return {
-        "user": user_out(user, used_bytes=0),
+        "user": user_out(user, used_bytes=storage_used_bytes(db, user.id)),
         "mfa_enabled": bool(mfa and mfa.enabled),
         "remaining_recovery_codes": len(mfa.recovery_codes_hashed or []) if mfa else 0,
         "csrf_token": csrf,
@@ -597,6 +597,11 @@ def admin_change_password(
     if current_sid:
         stmt = stmt.where(UserSession.id != current_sid)
     db.execute(stmt.values(revoked_at=now))
+    db.execute(
+        update(ApiKey)
+        .where(ApiKey.user_id == db_user.id, ApiKey.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
     record_audit(
         db,
         actor=db_user,

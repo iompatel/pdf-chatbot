@@ -48,6 +48,7 @@ from app.core.middleware import (
 )
 from app.core.observability import JsonFormatter, ObservabilityMiddleware, render_prometheus
 from app.core.storage import get_storage
+from app.services.events import start_event_bridge, stop_event_bridge
 from app.services.ingestion import ingestion_manager
 from app.services.pdf_parser import ocr_available
 
@@ -114,6 +115,7 @@ async def lifespan(app: FastAPI):
         ).start()
     else:
         _background_startup_checks()
+    start_event_bridge()
     logger.info(
         "API ready · ai_mode=%s · embedding_mode=%s · db=%s",
         settings.ai_mode,
@@ -121,6 +123,7 @@ async def lifespan(app: FastAPI):
         "postgresql" if settings.is_postgres else "sqlite",
     )
     yield
+    stop_event_bridge()
     ingestion_manager.shutdown()
 
 
@@ -166,7 +169,11 @@ def create_app() -> FastAPI:
     )
     app.add_middleware(SecurityMiddleware)
     app.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
-    app.add_middleware(BackpressureMiddleware, max_concurrent=settings.max_concurrent_requests)
+    app.add_middleware(
+        BackpressureMiddleware,
+        max_concurrent=settings.max_concurrent_requests,
+        api_prefix=settings.api_prefix,
+    )
     app.add_middleware(ObservabilityMiddleware)
 
     @app.exception_handler(RequestValidationError)

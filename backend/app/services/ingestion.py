@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from sqlalchemy import and_, delete, insert, or_, select
 
 from app.core.config import get_settings
-from app.core.db import session_scope
+from app.core.db import SessionLocal, session_scope
 from app.core.storage import get_storage
 from app.models import Document, DocumentChunk, IngestionJob, User, utcnow
 from app.services.document_insights import build_insights
@@ -35,10 +35,23 @@ class JobCanceled(Exception):
 
 def _notify_document_event(user_id: str, event: str, payload: dict) -> None:
     from app.services.events import publish_event
-    from app.services.retrieval import invalidate_retrieval_cache
+    from app.services.retrieval import (
+        invalidate_retrieval_cache_for_users,
+        workspace_member_user_ids,
+    )
     from app.services.webhooks import dispatch_event_async
 
-    invalidate_retrieval_cache(user_id)
+    affected = {user_id}
+    doc_id = payload.get("document_id")
+    if doc_id:
+        try:
+            with SessionLocal() as lookup_db:
+                ws_id = lookup_db.scalar(select(Document.workspace_id).where(Document.id == doc_id))
+                if ws_id:
+                    affected.update(workspace_member_user_ids(lookup_db, [ws_id]))
+        except Exception:
+            logger.debug("Workspace members lookup for cache invalidation failed", exc_info=True)
+    invalidate_retrieval_cache_for_users(affected)
     publish_event(user_id, "document.updated", {"source_event": event, **payload})
     dispatch_event_async(user_id, event, payload)
 

@@ -7,7 +7,7 @@ workers_dev = false
 crons = ["*/5 * * * *"]
 
 [vars]
-KEEPALIVE_URL = "https://pdf-chatbot-api-2qym.onrender.com/livez"
+KEEPALIVE_URL = "https://api.pdfchatbot.dpdns.org/livez"
 
 [observability]
 enabled = true

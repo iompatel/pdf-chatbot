@@ -47,5 +47,8 @@
     "typescript": "^5.8.2",
     "vite": "^8.4.6"
   },
+  "overrides": {
+    "fflate": "0.8.4"
+  },
   "type": "module"
 }

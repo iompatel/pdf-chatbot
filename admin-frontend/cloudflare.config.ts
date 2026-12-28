@@ -5,6 +5,8 @@ export default defineConfig({
     name: "pdf-chatbot-admin",
     entrypoint: "vinext/server/fetch-handler",
     compatibilityDate: "2026-12-26",
+    domains: ["admin.pdfchatbot.dpdns.org"],
+    workersDev: true,
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",

@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 410" width="100%" role="img" aria-label="PDF Chatbot Production Architecture">
+  <defs>
+    <linearGradient id="abg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070b14"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="apiBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+    <path id="pWebApi" d="M 320 96 L 455 158"/>
+    <path id="pAdminApi" d="M 320 232 L 455 182"/>
+    <path id="pApiDb" d="M 745 148 L 875 82"/>
+    <path id="pApiS3" d="M 745 170 L 875 170"/>
+    <path id="pApiLlm" d="M 745 194 L 875 262"/>
+    <path id="pKeepApi" d="M 465 335 L 548 232"/>
+    <path id="pMonApi" d="M 735 335 L 652 232"/>
+  </defs>
+
+  <rect width="1200" height="410" rx="20" fill="url(#abg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <text x="600" y="34" text-anchor="middle" fill="#f8fafc" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif" font-size="15" font-weight="700" letter-spacing="0.8">PRODUCTION ARCHITECTURE · ISOLATED ADMIN · LIVE SSE</text>
+
+  <!-- Connectors -->
+  <g fill="none" stroke="#334155" stroke-width="2" stroke-dasharray="5 5" marker-end="url(#arrow)">
+    <use href="#pWebApi"/>
+    <use href="#pAdminApi"/>
+    <use href="#pApiDb"/>
+    <use href="#pApiS3"/>
+    <use href="#pApiLlm"/>
+    <use href="#pKeepApi"/>
+    <use href="#pMonApi"/>
+  </g>
+
+  <!-- Animated flow packets -->
+  <circle r="4.5" fill="#22d3ee">
+    <animateMotion dur="2.4s" repeatCount="indefinite"><mpath href="#pWebApi"/></animateMotion>
+  </circle>
+  <circle r="4.5" fill="#a78bfa">
+    <animateMotion dur="2.8s" repeatCount="indefinite"><mpath href="#pAdminApi"/></animateMotion>
+  </circle>
+  <circle r="4" fill="#34d399">
+    <animateMotion dur="2.2s" repeatCount="indefinite"><mpath href="#pApiDb"/></animateMotion>
+  </circle>
+  <circle r="4" fill="#60a5fa">
+    <animateMotion dur="2.5s" repeatCount="indefinite"><mpath href="#pApiS3"/></animateMotion>
+  </circle>
+  <circle r="4" fill="#fbbf24">
+    <animateMotion dur="2.6s" repeatCount="indefinite"><mpath href="#pApiLlm"/></animateMotion>
+  </circle>
+  <circle r="4" fill="#10b981">
+    <animateMotion dur="3.4s" repeatCount="indefinite"><mpath href="#pKeepApi"/></animateMotion>
+  </circle>
+  <circle r="4" fill="#f472b6">
+    <animateMotion dur="3.8s" repeatCount="indefinite"><mpath href="#pMonApi"/></animateMotion>
+  </circle>
+
+  <!-- Left column: Workers -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif">
+    <rect x="64" y="58" width="256" height="86" rx="14" fill="#0f172a" stroke="#06b6d4" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="84" y="84" fill="#67e8f9" font-size="11" font-weight="700" letter-spacing="0.6">PUBLIC WEB WORKER</text>
+    <text x="84" y="106" fill="#f8fafc" font-size="16" font-weight="700">pdf-chatbot-web</text>
+    <text x="84" y="126" fill="#94a3b8" font-size="11.5">Next.js 16 · vinext · SSE · Google Auth</text>
+
+    <rect x="64" y="190" width="256" height="86" rx="14" fill="#0f172a" stroke="#a78bfa" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="84" y="216" fill="#c4b5fd" font-size="11" font-weight="700" letter-spacing="0.6">ISOLATED ADMIN WORKER</text>
+    <text x="84" y="238" fill="#f8fafc" font-size="16" font-weight="700">pdf-chatbot-admin</text>
+    <text x="84" y="258" fill="#94a3b8" font-size="11.5">Separate origin · 2FA TOTP · noindex</text>
+  </g>
+
+  <!-- Center: FastAPI Backend -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif">
+    <rect x="456" y="108" width="288" height="124" rx="16" fill="#111c34" stroke="url(#apiBorder)" stroke-width="2"/>
+    <text x="600" y="136" text-anchor="middle" fill="#a5b4fc" font-size="11" font-weight="700" letter-spacing="0.8">RENDER · DOCKER CONTAINER</text>
+    <text x="600" y="162" text-anchor="middle" fill="#f8fafc" font-size="19" font-weight="800">FastAPI RAG Backend</text>
+    <text x="600" y="186" text-anchor="middle" fill="#cbd5e1" font-size="12">CSRF · Strict CORS · Backpressure · SafeGZip</text>
+    <text x="600" y="208" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="600">/livez · /health · /api/v1/events/stream</text>
+  </g>
+
+  <!-- Right column: Data & AI -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif">
+    <rect x="878" y="48" width="258" height="72" rx="14" fill="#0f172a" stroke="#10b981" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="898" y="74" fill="#6ee7b7" font-size="11" font-weight="700" letter-spacing="0.6">DATABASE · PGVECTOR</text>
+    <text x="898" y="95" fill="#f8fafc" font-size="15.5" font-weight="700">Neon PostgreSQL 18</text>
+    <text x="898" y="111" fill="#94a3b8" font-size="11">35 tables · GIN + cosine HNSW</text>
+
+    <rect x="878" y="134" width="258" height="72" rx="14" fill="#0f172a" stroke="#3b82f6" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="898" y="160" fill="#93c5fd" font-size="11" font-weight="700" letter-spacing="0.6">OBJECT STORAGE (S3)</text>
+    <text x="898" y="181" fill="#f8fafc" font-size="15.5" font-weight="700">Backblaze B2 Private</text>
+    <text x="898" y="197" fill="#94a3b8" font-size="11">PDF uploads · 60s health cache</text>
+
+    <rect x="878" y="220" width="258" height="72" rx="14" fill="#0f172a" stroke="#f59e0b" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="898" y="246" fill="#fde68a" font-size="11" font-weight="700" letter-spacing="0.6">LLM &amp; EMBEDDINGS</text>
+    <text x="898" y="267" fill="#f8fafc" font-size="15.5" font-weight="700">NVIDIA NIM + Local RAG</text>
+    <text x="898" y="283" fill="#94a3b8" font-size="11">Fallback pool · 120s LRU cache</text>
+  </g>
+
+  <!-- Bottom row: Operations -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,sans-serif">
+    <rect x="278" y="328" width="286" height="60" rx="12" fill="#0f172a" stroke="#10b981" stroke-opacity="0.5" stroke-width="1.2"/>
+    <text x="421" y="352" text-anchor="middle" fill="#6ee7b7" font-size="11" font-weight="700" letter-spacing="0.6">CLOUDFLARE CRON WORKER</text>
+    <text x="421" y="372" text-anchor="middle" fill="#e2e8f0" font-size="12.5">pdf-chatbot-keepalive · every 5m → /livez</text>
+
+    <rect x="636" y="328" width="286" height="60" rx="12" fill="#0f172a" stroke="#ec4899" stroke-opacity="0.5" stroke-width="1.2"/>
+    <text x="779" y="352" text-anchor="middle" fill="#f9a8d4" font-size="11" font-weight="700" letter-spacing="0.6">GITHUB ACTIONS MONITOR</text>
+    <text x="779" y="372" text-anchor="middle" fill="#e2e8f0" font-size="12.5">Health &amp; LLM Agent · daily Gmail digest</text>
+  </g>
+</svg>

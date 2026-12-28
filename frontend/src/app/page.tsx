@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/components/providers";
 import { ThemeToggle } from "@/components/ui/theme-toggle";
+import { COPYRIGHT_YEAR, CreditLinks } from "@/components/ui/SiteCredits";
 import Loader from "@/components/kokonutui/loader";
 
 const EASE: [number, number, number, number] = [0.23, 1, 0.32, 1];
@@ -329,14 +330,20 @@ export default function HomePage() {
 
       <footer className="border-t border-[var(--separator)] px-5 py-7 sm:px-8">
         <div className="mx-auto flex max-w-5xl flex-col items-center justify-between gap-4 text-[12px] text-[var(--text-tertiary)] sm:flex-row">
-          <span>PDF Chatbot</span>
-          <div className="flex gap-6">
+          <span className="font-medium text-[var(--text-secondary)]">
+            © {COPYRIGHT_YEAR} PDF Chatbot · MIT License
+          </span>
+          <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
             <Link href="/login" className="hover:text-[var(--text-primary)]">Sign in</Link>
             <Link href="/signup" className="hover:text-[var(--text-primary)]">Create account</Link>
             <Link href="/forgot-password" className="hover:text-[var(--text-primary)]">Reset password</Link>
             <Link href="/privacy" className="hover:text-[var(--text-primary)]">Privacy</Link>
             <Link href="/terms" className="hover:text-[var(--text-primary)]">Terms</Link>
           </div>
+        </div>
+        <div className="mx-auto mt-4 flex max-w-5xl flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-[var(--separator)]/60 pt-4 text-[11.5px] text-[var(--text-tertiary)]">
+          <span>Special thanks:</span>
+          <CreditLinks showRole />
         </div>
       </footer>
     </div>

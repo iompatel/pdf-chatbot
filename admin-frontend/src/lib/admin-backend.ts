@@ -282,10 +282,6 @@ export async function resetAdminUserPassword(
   });
 }
 
-export async function impersonateAdminUser(id: string): Promise<Record<string, unknown>> {
-  return apiFetch<Record<string, unknown>>(`${API}/users/${encodeURIComponent(id)}/impersonate`, { method: "POST" });
-}
-
 export async function listAdminSettings(
   options?: AdminReadOptions,
 ): Promise<{ items: Array<Record<string, unknown>> }> {
