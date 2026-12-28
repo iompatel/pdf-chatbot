@@ -65,7 +65,7 @@ services:
       - key: STORAGE_BACKEND
         value: s3
       - key: S3_ENDPOINT_URL
-        value: https://3aec49d60618642ca051ae6b64d7731d.r2.cloudflarestorage.com
+        sync: false
       - key: S3_REGION
         value: auto
       - key: S3_BUCKET
@@ -93,6 +93,6 @@ services:
       - key: SMTP_PASSWORD
         sync: false
       - key: SMTP_FROM
-        value: pdfchatbot5@gmail.com
+        sync: false
       - key: SMTP_TLS
         value: "true"

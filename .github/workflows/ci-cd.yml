@@ -52,10 +52,10 @@ jobs:
         working-directory: backend
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -96,13 +96,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build backend Docker image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./backend
           file: ./backend/Dockerfile
@@ -127,10 +127,10 @@ jobs:
       NEXT_PUBLIC_FIREBASE_APP_ID: ${{ secrets.NEXT_PUBLIC_FIREBASE_APP_ID || vars.NEXT_PUBLIC_FIREBASE_APP_ID || '' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -162,10 +162,10 @@ jobs:
         working-directory: api-proxy-worker
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -186,7 +186,7 @@ jobs:
   deploy-cloudflare:
     name: Deploy Frontend to Cloudflare Workers
     needs: [backend-tests, backend-docker, frontend-checks]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'iompatel/pdf-chatbot'
     runs-on: ubuntu-latest
     environment:
       name: production
@@ -254,11 +254,11 @@ jobs:
 
       - name: Checkout repository
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -301,10 +301,10 @@ jobs:
       API_PROXY_TARGET: ${{ secrets.API_PROXY_TARGET || vars.API_PROXY_TARGET || 'http://127.0.0.1:8000' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -328,7 +328,7 @@ jobs:
   deploy-admin-cloudflare:
     name: Deploy Admin Console to Cloudflare Workers
     needs: [backend-tests, backend-docker, admin-frontend-checks]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'iompatel/pdf-chatbot'
     runs-on: ubuntu-latest
     environment:
       name: production-admin
@@ -364,11 +364,11 @@ jobs:
 
       - name: Checkout repository
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -393,7 +393,7 @@ jobs:
   deploy-keepalive-cloudflare:
     name: Deploy Keep-Alive Cron Worker
     needs: [backend-tests, backend-docker]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'iompatel/pdf-chatbot'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -416,11 +416,11 @@ jobs:
 
       - name: Checkout repository
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
 
@@ -431,7 +431,7 @@ jobs:
   deploy-api-proxy-cloudflare:
     name: Deploy API Proxy Worker (api.pdfchatbot.dpdns.org)
     needs: [backend-tests, backend-docker, api-proxy-checks]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'iompatel/pdf-chatbot'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -454,11 +454,11 @@ jobs:
 
       - name: Checkout repository
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js 24
         if: steps.check_secrets.outputs.ready == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm

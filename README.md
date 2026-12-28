@@ -19,11 +19,10 @@
     <img src="https://img.shields.io/badge/PostgreSQL_18-pgvector-4169e1?style=flat-square&logo=postgresql&logoColor=white" alt="Neon PostgreSQL + pgvector" />
     <img src="https://img.shields.io/badge/Cloudflare_Workers-vinext-f38020?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="Cloudflare Workers" />
     <img src="https://img.shields.io/badge/Storage-Backblaze_B2-e21e29?style=flat-square" alt="Backblaze B2" />
-    <img src="https://img.shields.io/badge/Tests-236%2F236_Passing-10b981?style=flat-square&logo=pytest&logoColor=white" alt="Pytest Suite" />
+    <img src="https://img.shields.io/badge/Tests-242%2F242_Passing-10b981?style=flat-square&logo=pytest&logoColor=white" alt="Pytest Suite" />
   </p>
 
   <p>
-    <a href="#-live-deployments">Live Links</a> ·
     <a href="#-features">Features</a> ·
     <a href="#-architecture">Architecture</a> ·
     <a href="#-quick-start">Quick Start</a> ·
@@ -41,9 +40,6 @@
 **PDF Chatbot** is a production-grade, **grounded Retrieval-Augmented Generation (RAG)** workspace for PDFs and office documents. Upload documents, ask questions, and receive streamed answers with **inline page citations** and refusal guardrails when evidence is missing — plus automated Q&A extraction, exam-style quizzes, SM-2 spaced-repetition flashcards, multi-document comparison matrices, and a **physically isolated 2FA Admin Console**.
 
 It works **offline / local-first** with zero API keys (local hash embeddings + BM25 + extractive answers), and scales seamlessly to **Neon PostgreSQL 18 + pgvector**, **Backblaze B2**, **NVIDIA NIM / OpenAI-compatible LLMs**, **Firebase Google Sign-In**, and **Cloudflare Workers**.
-
-<img src="docs/assets/divider.svg" alt="" width="100%" />
-
 
 <img src="docs/assets/divider.svg" alt="" width="100%" />
 
@@ -151,7 +147,7 @@ It works **offline / local-first** with zero API keys (local hash embeddings + B
 │   │   ├── core/              # Config, DB, security, middleware (CSRF, SafeGZip, Backpressure), storage
 │   │   └── services/          # Ingestion, retrieval cache, LLM failover, EventBus SSE, RAG, exports
 │   ├── alembic/               # Schema migrations (through 0008_fk_indexes)
-│   ├── tests/                 # 236-test pytest suite (SQLite + PG/pgvector smoke tests in CI)
+│   ├── tests/                 # 242-test pytest suite (SQLite + PG/pgvector smoke tests in CI)
 │   └── Dockerfile             # Production container for Render / Cloudflare Containers
 ├── frontend/                  # Public Next.js 16 + vinext Worker (pdf-chatbot-web)
 │   ├── cloudflare.config.ts   # Typed cf config with observability & logs/traces
@@ -246,7 +242,7 @@ Settings load from environment variables or `.env` files at the repository root 
 ## 🧪 Verification
 
 ```bash
-# Backend full suite (236 tests)
+# Backend full suite (242 tests)
 cd backend && .venv/bin/python -m pytest -q -p no:cacheprovider --disable-warnings
 
 # Public frontend typecheck, audit & Cloudflare build

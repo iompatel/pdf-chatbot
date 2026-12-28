@@ -306,3 +306,74 @@ def test_retrieval_cache_clones_and_invalidates(monkeypatch):
     invalidate_retrieval_cache("u1")
     assert len(rmod._retrieval_cache) == 0
     assert retrieve(db, user_id="u1", query="hello", document_ids=[]) == RetrievalResult(terms=["hello"])
+
+
+def test_publish_event_is_non_blocking_when_redis_is_slow(monkeypatch):
+    import threading
+    import time
+
+    from app.services import events as emod
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:6399/0")
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_publish(url, event):
+        started.set()
+        release.wait(timeout=2.0)
+
+    monkeypatch.setattr(emod, "_redis_publish", slow_publish)
+    q = emod.event_bus.subscribe("nonblock-user")
+    assert q is not None
+    try:
+        t0 = time.monotonic()
+        delivered = emod.publish_event("nonblock-user", "document.updated", {"status": "ready"})
+        elapsed = time.monotonic() - t0
+        assert delivered == 1
+        assert elapsed < 0.25
+        assert q.get_nowait().data == {"status": "ready"}
+        assert started.wait(timeout=1.0)
+    finally:
+        release.set()
+        emod.stop_event_bridge()
+        emod.event_bus.unsubscribe("nonblock-user", q)
+
+
+def test_redis_publish_circuit_breaker_skips_during_cooldown(monkeypatch):
+    import sys
+    import types
+
+    from app.services import events as emod
+
+    emod.stop_event_bridge()
+    calls = 0
+
+    class _FakeClient:
+        def publish(self, channel, payload):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("redis down")
+
+        def close(self):
+            pass
+
+    fake_redis_mod = types.SimpleNamespace(
+        Redis=types.SimpleNamespace(from_url=lambda *a, **kw: _FakeClient())
+    )
+    monkeypatch.setitem(sys.modules, "redis", fake_redis_mod)
+
+    evt = emod.event_bus.build_event("cb-user", "document.updated", {"ok": False})
+    assert evt is not None
+    try:
+        try:
+            emod._redis_publish("redis://127.0.0.1:6399/0", evt)
+            raise AssertionError("Expected RuntimeError")
+        except RuntimeError:
+            pass
+        assert calls == 1
+        # Cooldown active: subsequent publish returns immediately without hitting Redis.
+        emod._redis_publish("redis://127.0.0.1:6399/0", evt)
+        assert calls == 1
+    finally:
+        emod.stop_event_bridge()
