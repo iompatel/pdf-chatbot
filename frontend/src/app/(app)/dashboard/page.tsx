@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { motion } from "motion/react";
@@ -18,16 +18,28 @@ export default function DashboardPage() {
   const router = useRouter();
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [startingDocId, setStartingDocId] = useState<string | null>(null);
+  const loadReqIdRef = useRef(0);
+  const hasDataRef = useRef(false);
+  const startingRef = useRef(false);
 
   const load = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
+    setError(null);
+    if (!hasDataRef.current) setLoading(true);
     try {
       const res = await getDashboard();
+      if (reqId !== loadReqIdRef.current) return;
+      hasDataRef.current = true;
       setData(res);
     } catch (err) {
-      toast((err as Error).message || "Failed to load dashboard", "error");
+      if (reqId !== loadReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load dashboard";
+      setError(msg);
+      toast(msg, "error");
     } finally {
-      setLoading(false);
+      if (reqId === loadReqIdRef.current) setLoading(false);
     }
   }, [toast]);
 
@@ -36,7 +48,8 @@ export default function DashboardPage() {
   }, [load]);
 
   const startChatWithDocs = async (docIds: string[], title?: string) => {
-    if (startingDocId) return;
+    if (startingRef.current) return;
+    startingRef.current = true;
     setStartingDocId(docIds[0] || "all");
     try {
       const res = await createConversation({
@@ -48,6 +61,7 @@ export default function DashboardPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      startingRef.current = false;
       setStartingDocId(null);
     }
   };
@@ -87,6 +101,17 @@ export default function DashboardPage() {
       {loading ? (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           {[1, 2, 3, 4].map((i) => <SkeletonCard key={i} />)}
+        </div>
+      ) : error && !data ? (
+        <div className="ios-card p-6 text-center space-y-3">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{error}</p>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
         </div>
       ) : data && (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

@@ -37,49 +37,83 @@ function QAPageInner() {
   const [revealMode, setRevealMode] = useState<"reveal" | "hide">("reveal");
   const [openIds, setOpenIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const bankReqIdRef = useRef(0);
+  const actionRef = useRef(false);
+  const bookmarkRef = useRef(false);
+
+  const reqBank = params.get("bank");
+
+  const applyBankDetail = useCallback((bank: QABank) => {
+    setActiveBank(bank);
+    const firstId = bank.items?.[0]?.id;
+    setOpenIds(firstId ? { [firstId]: true } : {});
+    setRevealMode("hide");
+  }, []);
 
   const loadBankDetail = useCallback(async (bankId: string) => {
     const reqId = ++bankReqIdRef.current;
     try {
       const res = await getQABank(bankId);
       if (reqId !== bankReqIdRef.current) return;
-      setActiveBank(res.bank);
-      const firstId = res.bank.items?.[0]?.id;
-      setOpenIds(firstId ? { [firstId]: true } : {});
-      setRevealMode("hide");
+      applyBankDetail(res.bank);
     } catch (err) {
       if (reqId !== bankReqIdRef.current) return;
       toast((err as Error).message, "error");
     }
-  }, [toast]);
+  }, [applyBankDetail, toast]);
 
   const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
     try {
-      const [dRes, bRes] = await Promise.all([listDocuments({ status: "ready" }), listQABanks()]);
-      setDocs(dRes.documents);
-      setBanks(bRes.banks);
-      const reqBank = params.get("bank");
-      const targetId = reqBank || bRes.banks[0]?.id;
-      if (targetId) await loadBankDetail(targetId);
+      if (reqBank) {
+        const [dRes, bRes, detailRes] = await Promise.all([
+          listDocuments({ status: "ready" }),
+          listQABanks(),
+          getQABank(reqBank).catch(() => null),
+        ]);
+        setDocs(dRes.documents);
+        setBanks(bRes.banks);
+        if (detailRes) {
+          applyBankDetail(detailRes.bank);
+        } else if (bRes.banks[0]?.id) {
+          await loadBankDetail(bRes.banks[0].id);
+        }
+      } else {
+        const [dRes, bRes] = await Promise.all([
+          listDocuments({ status: "ready" }),
+          listQABanks().then(async (res) => {
+            const firstId = res.banks[0]?.id;
+            const detail = firstId ? await getQABank(firstId).catch(() => null) : null;
+            return { res, detail };
+          }),
+        ]);
+        setDocs(dRes.documents);
+        setBanks(bRes.res.banks);
+        if (bRes.detail) applyBankDetail(bRes.detail.bank);
+      }
     } catch (err) {
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Failed to load Q&A workspace";
+      setLoadError(msg);
+      toast(msg, "error");
     } finally {
       setLoading(false);
     }
-  }, [params, loadBankDetail, toast]);
+  }, [reqBank, applyBankDetail, loadBankDetail, toast]);
 
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
 
   const handleGenerate = async () => {
-    if (generating) return;
+    if (actionRef.current) return;
     const docIds = selectedDocId === "all" ? docs.map((d) => d.id) : [selectedDocId];
     if (docIds.length === 0) {
       toast("Upload and index a PDF before extracting Q&As.", "info");
       return;
     }
+    actionRef.current = true;
     setGenerating(true);
     try {
       const res = await generateQABank(docIds, style, 40);
@@ -93,6 +127,7 @@ function QAPageInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setGenerating(false);
     }
   };
@@ -112,7 +147,8 @@ function QAPageInner() {
   };
 
   const handleBookmark = async (item: QAItem) => {
-    if (bookmarkingId) return;
+    if (bookmarkRef.current) return;
+    bookmarkRef.current = true;
     const next = !item.bookmarked;
     setBookmarkingId(item.id);
     try {
@@ -126,12 +162,14 @@ function QAPageInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      bookmarkRef.current = false;
       setBookmarkingId(null);
     }
   };
 
   const handleExport = async (fmt: "pdf" | "md") => {
-    if (!activeBank || exporting) return;
+    if (!activeBank || actionRef.current) return;
+    actionRef.current = true;
     setExporting(true);
     try {
       await downloadQABankExport(activeBank.id, fmt, activeBank.title);
@@ -139,12 +177,14 @@ function QAPageInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setExporting(false);
     }
   };
 
   const handleCreateQuiz = async () => {
-    if (!activeBank || creatingQuiz) return;
+    if (!activeBank || actionRef.current) return;
+    actionRef.current = true;
     setCreatingQuiz(true);
     try {
       const res = await generateQuizFromQABank(activeBank.id);
@@ -153,13 +193,15 @@ function QAPageInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setCreatingQuiz(false);
     }
   };
 
   const handleDeleteBank = async () => {
-    if (!activeBank || deleting) return;
+    if (!activeBank || actionRef.current) return;
     if (!window.confirm(`Delete Q&A bank “${activeBank.title}”?`)) return;
+    actionRef.current = true;
     setDeleting(true);
     const deleteId = activeBank.id;
     try {
@@ -172,6 +214,7 @@ function QAPageInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      actionRef.current = false;
       setDeleting(false);
     }
   };
@@ -286,6 +329,17 @@ function QAPageInner() {
       {loading ? (
         <div className="space-y-3">
           {[1, 2, 3].map((i) => <div key={i} className="ios-card h-20 animate-pulse" />)}
+        </div>
+      ) : loadError && !activeBank ? (
+        <div className="ios-card p-6 text-center space-y-3">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void loadInitial()}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
         </div>
       ) : !activeBank || !activeBank.items?.length ? (
         <EmptyState

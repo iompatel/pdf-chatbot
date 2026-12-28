@@ -51,7 +51,11 @@ export default function SearchPage() {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(() => void run(query), 150);
+    if (!query.trim()) {
+      void run(query);
+      return;
+    }
+    const t = setTimeout(() => void run(query), 200);
     return () => {
       clearTimeout(t);
       abortRef.current?.abort();

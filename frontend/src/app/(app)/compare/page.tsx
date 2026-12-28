@@ -1,7 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import Link from "next/link";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { GitCompareArrows, Loader2 } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { EmptyState } from "@/components/ui/primitives";
@@ -19,31 +18,36 @@ export default function ComparePage() {
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const docsReqIdRef = useRef(0);
+  const runRef = useRef(false);
+  const exportRef = useRef(false);
 
-  useEffect(() => {
-    let cancelled = false;
-    listDocuments({ status: "ready" })
-      .then((res) => {
-        if (cancelled) return;
-        setDocs(res.documents);
-        setDocsError(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = (err as Error).message || "Failed to load ready PDFs.";
-        setDocsError(msg);
-        toast(msg, "error");
-      })
-      .finally(() => {
-        if (!cancelled) setDocsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+  const loadDocs = useCallback(async () => {
+    const reqId = ++docsReqIdRef.current;
+    setDocsLoading(true);
+    setDocsError(null);
+    try {
+      const res = await listDocuments({ status: "ready" });
+      if (reqId !== docsReqIdRef.current) return;
+      setDocs(res.documents);
+    } catch (err) {
+      if (reqId !== docsReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load ready PDFs.";
+      setDocsError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === docsReqIdRef.current) setDocsLoading(false);
+    }
   }, [toast]);
 
+  useEffect(() => {
+    void loadDocs();
+  }, [loadDocs]);
+
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+
   const toggle = (id: string) => {
-    if (selected.includes(id)) {
+    if (selectedSet.has(id)) {
       setSelected((prev) => prev.filter((x) => x !== id));
       return;
     }
@@ -55,11 +59,12 @@ export default function ComparePage() {
   };
 
   const run = async () => {
-    if (loading) return;
+    if (runRef.current) return;
     if (selected.length < 2) {
       setError("Choose between 2 and 5 ready PDFs.");
       return;
     }
+    runRef.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -69,18 +74,21 @@ export default function ComparePage() {
       setError((err as Error).message || "Comparison failed.");
       setMatrix(null);
     } finally {
+      runRef.current = false;
       setLoading(false);
     }
   };
 
   const exportMatrix = async (format: "md" | "csv" | "pdf") => {
-    if (exporting) return;
+    if (exportRef.current) return;
+    exportRef.current = true;
     setExporting(format);
     try {
       await downloadCompareExport(selected, undefined, format);
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      exportRef.current = false;
       setExporting(null);
     }
   };
@@ -99,8 +107,15 @@ export default function ComparePage() {
       {docsLoading ? (
         <div className="ios-card h-28 animate-pulse" />
       ) : docsError ? (
-        <div className="ios-card p-6 text-center">
+        <div className="ios-card p-6 text-center space-y-3">
           <p className="text-[14px] font-semibold text-[var(--danger)]">{docsError}</p>
+          <button
+            type="button"
+            onClick={() => void loadDocs()}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
         </div>
       ) : docs.length === 0 ? (
         <EmptyState icon={<GitCompareArrows className="h-6 w-6" />} title="No ready PDFs" description="Upload and index at least two PDFs to compare them." />
@@ -109,7 +124,7 @@ export default function ComparePage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap gap-2">
               {docs.map((doc) => {
-                const active = selected.includes(doc.id);
+                const active = selectedSet.has(doc.id);
                 return (
                   <button
                     key={doc.id}

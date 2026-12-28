@@ -1,6 +1,7 @@
 "use client";
 
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -13,9 +14,18 @@ import {
   Upload,
 } from "lucide-react";
 import { useAuth, useToast } from "@/components/providers";
-import { MultiPdfDropzone } from "@/components/pdf/MultiPdfDropzone";
 import { EmptyState, ModalSheet, PromptDialog, StatusBadge } from "@/components/ui/primitives";
 import SaveButton from "@/components/kokonutui/save-button";
+
+const MultiPdfDropzone = dynamic(
+  () => import("@/components/pdf/MultiPdfDropzone").then((m) => m.MultiPdfDropzone),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="h-36 animate-pulse rounded-[24px] bg-[var(--bg-secondary)]" />
+    ),
+  },
+);
 import {
   createCollection,
   createConversation,
@@ -41,12 +51,14 @@ function LibraryInner() {
   const [docs, setDocs] = useState<PdfDocument[]>([]);
   const [collections, setCollections] = useState<Collection[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
   const [unlockDoc, setUnlockDoc] = useState<PdfDocument | null>(null);
   const [renameDoc, setRenameDoc] = useState<PdfDocument | null>(null);
   const [importOpen, setImportOpen] = useState(false);
 
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [collFilter, setCollFilter] = useState(params.get("collection") || "all");
   const [sort, setSort] = useState("newest");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
@@ -56,7 +68,10 @@ function LibraryInner() {
   const [newCollOpen, setNewCollOpen] = useState(params.get("newCollection") === "1");
   const [newCollName, setNewCollName] = useState("");
   const loadReqIdRef = useRef(0);
+  const collReqIdRef = useRef(0);
+  const docsAbortRef = useRef<AbortController | null>(null);
   const pollDelayRef = useRef(2000);
+  const busyActionRef = useRef(false);
 
   const paramCollection = params.get("collection");
   const paramUpload = params.get("upload");
@@ -71,35 +86,76 @@ function LibraryInner() {
     if (paramNewCollection === "1") setNewCollOpen(true);
   }, [paramNewCollection]);
 
-  const loadAll = useCallback(async () => {
-    const reqId = ++loadReqIdRef.current;
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const t = window.setTimeout(() => setDebouncedQuery(trimmed), 200);
+    return () => window.clearTimeout(t);
+  }, [query]);
+
+  const loadCollections = useCallback(async () => {
+    const reqId = ++collReqIdRef.current;
     try {
-      const [dRes, cRes] = await Promise.all([
-        listDocuments({
-          search: query.trim(),
-          collection_id: collFilter !== "all" ? collFilter : null,
-          sort,
-        }),
-        listCollections(),
-      ]);
-      if (reqId !== loadReqIdRef.current) return;
-      setDocs(dRes.documents);
+      const cRes = await listCollections();
+      if (reqId !== collReqIdRef.current) return;
       setCollections(cRes.collections);
     } catch (err) {
+      if (reqId !== collReqIdRef.current) return;
+      toast((err as Error).message || "Failed to load collections", "error");
+    }
+  }, [toast]);
+
+  const loadDocuments = useCallback(async (opts?: { silent?: boolean }) => {
+    docsAbortRef.current?.abort();
+    const controller = new AbortController();
+    docsAbortRef.current = controller;
+    const reqId = ++loadReqIdRef.current;
+    if (!opts?.silent) setLoadError(null);
+    try {
+      const dRes = await listDocuments(
+        {
+          search: debouncedQuery,
+          collection_id: collFilter !== "all" ? collFilter : null,
+          sort,
+        },
+        controller.signal,
+      );
       if (reqId !== loadReqIdRef.current) return;
-      toast((err as Error).message || "Failed to load library", "error");
+      setDocs(dRes.documents);
+      setLoadError(null);
+    } catch (err) {
+      if ((err as Error).name === "AbortError" || reqId !== loadReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load library";
+      if (!opts?.silent) {
+        setLoadError(msg);
+        toast(msg, "error");
+      }
     } finally {
       if (reqId === loadReqIdRef.current) setLoading(false);
     }
-  }, [query, collFilter, sort, toast]);
+  }, [debouncedQuery, collFilter, sort, toast]);
+
+  const loadAll = useCallback(async () => {
+    await Promise.all([loadDocuments(), loadCollections()]);
+  }, [loadDocuments, loadCollections]);
 
   useEffect(() => {
-    const t = setTimeout(() => void loadAll(), 120);
-    return () => clearTimeout(t);
-  }, [loadAll]);
+    void loadCollections();
+  }, [loadCollections]);
 
-  const hasProcessing = docs.some((doc) =>
-    ["queued", "parsing", "ocr", "indexing"].includes(doc.status),
+  useEffect(() => {
+    void loadDocuments();
+    return () => {
+      docsAbortRef.current?.abort();
+    };
+  }, [loadDocuments]);
+
+  const hasProcessing = useMemo(
+    () => docs.some((doc) => ["queued", "parsing", "ocr", "indexing"].includes(doc.status)),
+    [docs],
   );
   useEffect(() => {
     if (!hasProcessing) {
@@ -109,53 +165,64 @@ function LibraryInner() {
     let stopped = false;
     let timerId: number | null = null;
 
+    const clearTimer = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
     const scheduleNext = () => {
-      if (stopped) return;
-      if (timerId !== null) window.clearTimeout(timerId);
+      clearTimer();
+      if (stopped || document.visibilityState !== "visible") return;
       const delay = pollDelayRef.current;
       timerId = window.setTimeout(async () => {
-        if (stopped) return;
-        if (!document.hidden) {
-          await loadAll();
-          pollDelayRef.current = Math.min(15000, Math.round(pollDelayRef.current * 1.5));
-        }
+        timerId = null;
+        if (stopped || document.visibilityState !== "visible") return;
+        await loadDocuments({ silent: true });
+        pollDelayRef.current = Math.min(15000, Math.round(pollDelayRef.current * 1.5));
         scheduleNext();
       }, delay);
     };
 
     const handleVisibility = () => {
-      if (!document.hidden && !stopped) {
-        pollDelayRef.current = 2000;
-        void loadAll();
-        scheduleNext();
+      if (stopped) return;
+      if (document.visibilityState !== "visible") {
+        clearTimer();
+        return;
       }
+      pollDelayRef.current = 2000;
+      void loadDocuments({ silent: true });
+      scheduleNext();
     };
 
     document.addEventListener("visibilitychange", handleVisibility);
     scheduleNext();
     return () => {
       stopped = true;
-      if (timerId !== null) window.clearTimeout(timerId);
+      clearTimer();
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [hasProcessing, loadAll]);
+  }, [hasProcessing, loadDocuments]);
 
   const handleUnlock = (doc: PdfDocument) => {
     setUnlockDoc(doc);
   };
 
   const unlockWithPassword = async (doc: PdfDocument, password: string) => {
-    if (!password || busyAction) return;
+    if (!password || busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
-      await unlockDocument(doc.id, password);
+      const updated = await unlockDocument(doc.id, password);
       setUnlockDoc(null);
+      setDocs((prev) => prev.map((d) => (d.id === doc.id ? updated : d)));
       pollDelayRef.current = 2000;
       toast("Document unlocked and queued for indexing", "success");
-      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
@@ -170,15 +237,17 @@ function LibraryInner() {
       setRenameDoc(null);
       return;
     }
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
-      await updateDocument(doc.id, { title: trimmed });
+      const updated = await updateDocument(doc.id, { title: trimmed });
       setRenameDoc(null);
-      await loadAll();
+      setDocs((prev) => prev.map((d) => (d.id === doc.id ? updated : d)));
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
@@ -188,7 +257,8 @@ function LibraryInner() {
   };
 
   const importFromUrl = async (url: string) => {
-    if (!url.trim() || busyAction) return;
+    if (!url.trim() || busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       await importDocumentFromUrl(url.trim(), collFilter !== "all" ? collFilter : null);
@@ -199,12 +269,14 @@ function LibraryInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
 
   const handleZip = async () => {
-    if (selectedIds.length === 0 || busyAction) return;
+    if (selectedIds.length === 0 || busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       await downloadDocumentsZip(selectedIds);
@@ -212,6 +284,7 @@ function LibraryInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
@@ -229,7 +302,8 @@ function LibraryInner() {
   };
 
   const handleStartChat = async (ids: string[], compare = false) => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       const res = await createConversation({
@@ -241,12 +315,14 @@ function LibraryInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
 
   const handleExtractAllQA = async (ids: string[]) => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       const res = await generateQABank(ids, "detailed", 36);
@@ -255,12 +331,14 @@ function LibraryInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
 
   const handleCreateQuiz = async (ids: string[]) => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       const res = await generateQuiz({
@@ -274,38 +352,61 @@ function LibraryInner() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
 
   const handleBatchDelete = async () => {
-    if (busyAction || !window.confirm(`Delete ${selectedIds.length} selected PDF(s)?`)) return;
+    if (busyActionRef.current || !window.confirm(`Delete ${selectedIds.length} selected PDF(s)?`)) return;
+    busyActionRef.current = true;
     setBusyAction(true);
+    const idsToDelete = [...selectedIds];
+    const deleteSet = new Set(idsToDelete);
     try {
-      await deleteDocuments(selectedIds);
-      toast(`Deleted ${selectedIds.length} PDF(s)`, "info");
+      await deleteDocuments(idsToDelete);
+      const removedByColl = new Map<string, number>();
+      for (const doc of docs) {
+        if (deleteSet.has(doc.id) && doc.collection_id) {
+          removedByColl.set(doc.collection_id, (removedByColl.get(doc.collection_id) || 0) + 1);
+        }
+      }
+      setDocs((prev) => prev.filter((d) => !deleteSet.has(d.id)));
+      if (removedByColl.size > 0) {
+        setCollections((prev) =>
+          prev.map((c) => {
+            const dec = removedByColl.get(c.id);
+            return dec ? { ...c, doc_count: Math.max(0, c.doc_count - dec) } : c;
+          }),
+        );
+      }
+      toast(`Deleted ${idsToDelete.length} PDF(s)`, "info");
       setSelectedIds([]);
-      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
 
   const handleCreateCollection = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busyAction || !newCollName.trim()) return;
+    if (busyActionRef.current || !newCollName.trim()) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
-      await createCollection({ name: newCollName.trim(), color: "#0071E3" });
+      const created = await createCollection({ name: newCollName.trim(), color: "#0071E3" });
+      setCollections((prev) =>
+        prev.some((c) => c.id === created.collection.id) ? prev : [...prev, created.collection],
+      );
       toast("Collection created", "success");
       setNewCollName("");
       setNewCollOpen(false);
-      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
@@ -313,10 +414,12 @@ function LibraryInner() {
   const pendingCollectionName = useRef("");
 
   const handleAssignCollection = async (doc: PdfDocument, collectionId: string | null) => {
-    if (busyAction) return;
+    if (busyActionRef.current) return;
+    busyActionRef.current = true;
     setBusyAction(true);
     try {
       let targetId = collectionId;
+      let createdCollection: Collection | null = null;
       if (targetId && !collections.some((c) => c.id === targetId)) {
         const name = pendingCollectionName.current.trim();
         pendingCollectionName.current = "";
@@ -325,19 +428,46 @@ function LibraryInner() {
           return;
         }
         const created = await createCollection({ name, color: "#0071E3" });
+        createdCollection = created.collection;
         targetId = created.collection.id;
       }
-      await updateDocument(doc.id, { collection_id: targetId });
+      const updated = await updateDocument(doc.id, { collection_id: targetId });
+      const prevCollId = doc.collection_id;
+      if (createdCollection) {
+        setCollections((prev) => [
+          ...prev.map((c) =>
+            c.id === prevCollId ? { ...c, doc_count: Math.max(0, c.doc_count - 1) } : c,
+          ),
+          { ...createdCollection, doc_count: 1 },
+        ]);
+      } else if (prevCollId !== targetId) {
+        setCollections((prev) =>
+          prev.map((c) => {
+            if (c.id === prevCollId) return { ...c, doc_count: Math.max(0, c.doc_count - 1) };
+            if (c.id === targetId) return { ...c, doc_count: c.doc_count + 1 };
+            return c;
+          }),
+        );
+      }
+      setDocs((prev) =>
+        collFilter !== "all" && targetId !== collFilter
+          ? prev.filter((d) => d.id !== doc.id)
+          : prev.map((d) => (d.id === doc.id ? updated : d)),
+      );
       toast(targetId ? "Saved to collection" : "Removed from collection", "success");
-      await loadAll();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyActionRef.current = false;
       setBusyAction(false);
     }
   };
 
-  const readyCount = docs.filter((d) => d.status === "ready").length;
+  const readyCount = useMemo(
+    () => docs.filter((d) => d.status === "ready").length,
+    [docs],
+  );
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const saveCollections = useMemo(
     () =>
       collections.map((c) => ({
@@ -469,6 +599,20 @@ function LibraryInner() {
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {[1, 2, 3].map((i) => <div key={i} className="ios-card h-36 animate-pulse" />)}
         </div>
+      ) : loadError && docs.length === 0 ? (
+        <div className="ios-card p-6 text-center space-y-3">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadAll();
+            }}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
+        </div>
       ) : docs.length === 0 ? (
         <EmptyState
           icon={<FileText className="h-6 w-6" />}
@@ -483,7 +627,7 @@ function LibraryInner() {
       ) : viewMode === "grid" ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {docs.map((doc) => {
-            const selected = selectedIds.includes(doc.id);
+            const selected = selectedSet.has(doc.id);
             return (
               <div
                 key={doc.id}
@@ -562,7 +706,7 @@ function LibraryInner() {
       ) : (
         <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
           {docs.map((doc) => {
-            const selected = selectedIds.includes(doc.id);
+            const selected = selectedSet.has(doc.id);
             return (
               <div
                 key={doc.id}

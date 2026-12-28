@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Check, FileText, GitCompareArrows, Layers, MessageSquarePlus } from "lucide-react";
@@ -21,38 +21,42 @@ export default function NewChatLauncherPage() {
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [selectedCollId, setSelectedCollId] = useState<string>("");
   const [creating, setCreating] = useState(false);
+  const loadReqIdRef = useRef(0);
+  const creatingRef = useRef(false);
+
+  const load = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [d, c] = await Promise.all([listDocuments({ status: "ready" }), listCollections()]);
+      if (reqId !== loadReqIdRef.current) return;
+      setDocs(d.documents);
+      setCollections(c.collections);
+      setSelectedDocIds(d.documents.slice(0, 2).map((x) => x.id));
+      setSelectedCollId((prev) => prev || c.collections[0]?.id || "");
+    } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load documents and collections.";
+      setLoadError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === loadReqIdRef.current) setLoading(false);
+    }
+  }, [toast]);
 
   useEffect(() => {
-    let cancelled = false;
-    Promise.all([listDocuments({ status: "ready" }), listCollections()])
-      .then(([d, c]) => {
-        if (cancelled) return;
-        setDocs(d.documents);
-        setCollections(c.collections);
-        setSelectedDocIds(d.documents.slice(0, 2).map((x) => x.id));
-        if (c.collections[0]) setSelectedCollId(c.collections[0].id);
-        setLoadError(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = (err as Error).message || "Failed to load documents and collections.";
-        setLoadError(msg);
-        toast(msg, "error");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [toast]);
+    void load();
+  }, [load]);
+
+  const selectedDocSet = useMemo(() => new Set(selectedDocIds), [selectedDocIds]);
 
   const toggleDoc = (id: string) => {
     setSelectedDocIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
   };
 
   const launch = async (compare = false) => {
-    if (creating) return;
+    if (creatingRef.current) return;
     if (scopeMode === "selected" && selectedDocIds.length === 0) {
       toast("Select at least one PDF, or switch scope to All Library.", "error");
       return;
@@ -65,6 +69,7 @@ export default function NewChatLauncherPage() {
       toast("Upload and index at least one PDF first.", "error");
       return;
     }
+    creatingRef.current = true;
     setCreating(true);
     try {
       const res = await createConversation({
@@ -77,6 +82,7 @@ export default function NewChatLauncherPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      creatingRef.current = false;
       setCreating(false);
     }
   };
@@ -106,8 +112,15 @@ export default function NewChatLauncherPage() {
       </div>
 
       {loadError ? (
-        <div className="ios-card p-6 text-center space-y-2">
+        <div className="ios-card p-6 text-center space-y-3">
           <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
         </div>
       ) : loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -124,7 +137,7 @@ export default function NewChatLauncherPage() {
         ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {docs.map((doc) => {
-            const active = selectedDocIds.includes(doc.id);
+            const active = selectedDocSet.has(doc.id);
             return (
               <button
                 key={doc.id}

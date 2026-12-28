@@ -26,6 +26,8 @@ export default function FlashcardsPage() {
   const [title, setTitle] = useState("");
   const [sourceDoc, setSourceDoc] = useState("");
   const [showBack, setShowBack] = useState<Record<string, boolean>>({});
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [creatingDeck, setCreatingDeck] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [reviewingCardId, setReviewingCardId] = useState<string | null>(null);
@@ -33,6 +35,11 @@ export default function FlashcardsPage() {
   const [exportingDeckId, setExportingDeckId] = useState<string | null>(null);
   const deckIdRef = useRef(deckId);
   const cardsReqIdRef = useRef(0);
+  const creatingDeckRef = useRef(false);
+  const generatingRef = useRef(false);
+  const reviewingRef = useRef(false);
+  const removingRef = useRef(false);
+  const exportingRef = useRef(false);
   deckIdRef.current = deckId;
 
   const loadDecks = useCallback(async () => {
@@ -65,22 +72,42 @@ export default function FlashcardsPage() {
     }
   }, [toast]);
 
-  useEffect(() => {
-    let cancelled = false;
-    void loadDecks();
-    listDocuments({ status: "ready" })
-      .then((res) => {
-        if (cancelled) return;
-        setDocs(res.documents);
-        if (res.documents[0]) setSourceDoc(res.documents[0].id);
-      })
-      .catch((err) => {
-        if (!cancelled) toast((err as Error).message || "Failed to load documents", "error");
+  const loadInitial = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    const [decksRes, docsRes] = await Promise.allSettled([
+      listFlashcardDecks(),
+      listDocuments({ status: "ready" }),
+    ]);
+    if (decksRes.status === "fulfilled") {
+      const list = decksRes.value.decks || [];
+      setDecks(list);
+      setDeckId((prev) => {
+        if (prev && list.some((deck) => String(deck.id) === prev)) return prev;
+        return list[0] ? String(list[0].id) : "";
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadDecks, toast]);
+    }
+    if (docsRes.status === "fulfilled") {
+      setDocs(docsRes.value.documents);
+      if (docsRes.value.documents[0]) {
+        setSourceDoc((prev) => prev || docsRes.value.documents[0].id);
+      }
+    }
+    if (decksRes.status === "rejected" && docsRes.status === "rejected") {
+      const msg = (decksRes.reason as Error)?.message || "Failed to load flashcards";
+      setLoadError(msg);
+      toast(msg, "error");
+    } else if (decksRes.status === "rejected") {
+      toast((decksRes.reason as Error)?.message || "Failed to load decks", "error");
+    } else if (docsRes.status === "rejected") {
+      toast((docsRes.reason as Error)?.message || "Failed to load documents", "error");
+    }
+    setLoading(false);
+  }, [toast]);
+
+  useEffect(() => {
+    void loadInitial();
+  }, [loadInitial]);
 
   useEffect(() => {
     setShowBack({});
@@ -90,42 +117,54 @@ export default function FlashcardsPage() {
 
   const createDeck = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || creatingDeck) return;
+    if (!title.trim() || creatingDeckRef.current) return;
+    creatingDeckRef.current = true;
     setCreatingDeck(true);
     try {
       const res = await createFlashcardDeck({ title: title.trim() });
+      const created = res.deck;
       setTitle("");
-      await loadDecks();
-      setDeckId(String(res.deck.id));
+      setDecks((prev) => [created, ...prev.filter((d) => String(d.id) !== String(created.id))]);
+      setDeckId(String(created.id));
       toast("Deck created", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      creatingDeckRef.current = false;
       setCreatingDeck(false);
     }
   };
 
   const generate = async () => {
-    if (!deckId || !sourceDoc || generating) return;
+    if (!deckId || !sourceDoc || generatingRef.current) return;
     const targetDeckId = deckId;
+    generatingRef.current = true;
     setGenerating(true);
     try {
       const res = await generateFlashcards(targetDeckId, "document", sourceDoc, 12);
       toast(`Generated ${res.created} flashcards`, "success");
-      await loadDecks();
+      if (res.deck && res.deck.id) {
+        setDecks((prev) =>
+          prev.map((d) => (String(d.id) === String(res.deck.id) ? { ...d, ...res.deck } : d)),
+        );
+      } else {
+        await loadDecks();
+      }
       if (deckIdRef.current === targetDeckId) {
         await loadCards(targetDeckId);
       }
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      generatingRef.current = false;
       setGenerating(false);
     }
   };
 
   const review = async (cardId: string, quality: number) => {
-    if (reviewingCardId) return;
+    if (reviewingRef.current) return;
     const targetDeckId = deckIdRef.current;
+    reviewingRef.current = true;
     setReviewingCardId(cardId);
     try {
       await reviewFlashcard(cardId, quality);
@@ -134,24 +173,28 @@ export default function FlashcardsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      reviewingRef.current = false;
       setReviewingCardId(null);
     }
   };
 
   const removeDeck = async (id: string) => {
-    if (removingDeckId || !window.confirm("Delete this flashcard deck?")) return;
+    if (removingRef.current || !window.confirm("Delete this flashcard deck?")) return;
+    removingRef.current = true;
     setRemovingDeckId(id);
     try {
       await deleteFlashcardDeck(id);
+      const next = decks.filter((d) => String(d.id) !== id);
+      setDecks(next);
       if (deckIdRef.current === id) {
-        setDeckId("");
+        setDeckId(next[0] ? String(next[0].id) : "");
         setCards([]);
       }
-      await loadDecks();
       toast("Deck deleted", "info");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      removingRef.current = false;
       setRemovingDeckId(null);
     }
   };
@@ -183,12 +226,15 @@ export default function FlashcardsPage() {
                 <button
                   disabled={exportingDeckId === id}
                   onClick={async () => {
+                    if (exportingRef.current) return;
+                    exportingRef.current = true;
                     setExportingDeckId(id);
                     try {
                       await downloadFlashcardExport(id, deckTitle);
                     } catch (err) {
                       toast((err as Error).message, "error");
                     } finally {
+                      exportingRef.current = false;
                       setExportingDeckId(null);
                     }
                   }}
@@ -219,7 +265,20 @@ export default function FlashcardsPage() {
               {generating ? "Generating…" : "Generate cards"}
             </button>
           </div>
-          {cards.length === 0 ? (
+          {loading ? (
+            <div className="ios-card h-36 animate-pulse" />
+          ) : loadError && decks.length === 0 ? (
+            <div className="ios-card p-6 text-center space-y-3">
+              <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+              <button
+                type="button"
+                onClick={() => void loadInitial()}
+                className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+              >
+                Retry
+              </button>
+            </div>
+          ) : cards.length === 0 ? (
             <EmptyState icon={<BookOpenCheck className="h-6 w-6" />} title="No cards" description="Create a deck, pick a PDF, and generate cards." />
           ) : (
             <div className="space-y-3">

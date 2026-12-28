@@ -15,41 +15,59 @@ export default function SavedPage() {
   const { toast } = useToast();
   const [notes, setNotes] = useState<SavedNote[]>([]);
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [shareNoteId, setShareNoteId] = useState<string | null>(null);
   const [shareLinkDialog, setShareLinkDialog] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const reqIdRef = useRef(0);
+  const busyRef = useRef(false);
+  const shareBusyRef = useRef(false);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setDebouncedQuery("");
+      return;
+    }
+    const t = window.setTimeout(() => setDebouncedQuery(trimmed), 200);
+    return () => window.clearTimeout(t);
+  }, [query]);
 
   const load = useCallback(async () => {
     const reqId = ++reqIdRef.current;
+    setLoadError(null);
     try {
-      const res = await listSavedNotes(query.trim());
+      const res = await listSavedNotes(debouncedQuery);
       if (reqId !== reqIdRef.current) return;
       setNotes(res.notes);
     } catch (err) {
       if (reqId !== reqIdRef.current) return;
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Failed to load saved notes";
+      setLoadError(msg);
+      toast(msg, "error");
     } finally {
       if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [query, toast]);
+  }, [debouncedQuery, toast]);
 
   useEffect(() => {
-    const t = setTimeout(() => void load(), 120);
-    return () => clearTimeout(t);
+    void load();
   }, [load]);
 
   const handleDelete = async (id: string) => {
-    if (busyId === id) return;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusyId(id);
     try {
       await deleteSavedNote(id);
+      setNotes((prev) => prev.filter((n) => n.id !== id));
       toast("Bookmark removed", "info");
-      await load();
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      busyRef.current = false;
       setBusyId(null);
     }
   };
@@ -59,12 +77,13 @@ export default function SavedPage() {
   };
 
   const createNoteShare = async (password: string) => {
-    if (!shareNoteId) return;
+    if (!shareNoteId || shareBusyRef.current) return;
     const trimmedPw = password.trim();
     if (trimmedPw.length > 0 && trimmedPw.length < 8) {
       toast("Share password must be at least 8 characters.", "error");
       return;
     }
+    shareBusyRef.current = true;
     try {
       const res = await createShareLink({
         resource_type: "saved_note",
@@ -86,6 +105,8 @@ export default function SavedPage() {
       }
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      shareBusyRef.current = false;
     }
   };
 
@@ -122,6 +143,20 @@ export default function SavedPage() {
 
       {loading ? (
         <div className="ios-card h-36 animate-pulse" />
+      ) : loadError && notes.length === 0 ? (
+        <div className="ios-card p-6 text-center space-y-3">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void load();
+            }}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
+        </div>
       ) : notes.length === 0 ? (
         <EmptyState
           icon={<Bookmark className="h-6 w-6" />}
