@@ -5,8 +5,8 @@
   <br />
 
   <p>
-    <a href="https://pdf-chatbot-web.pdfchatbot5.workers.dev"><img src="https://img.shields.io/badge/Live_App-Open_PDF_Chatbot-10b981?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Live App" /></a>
-    <a href="https://pdf-chatbot-api-2qym.onrender.com/health"><img src="https://img.shields.io/badge/API_Health-Live-06b6d4?style=for-the-badge&logo=fastapi&logoColor=white" alt="API Health" /></a>
+    <a href="https://pdfchatbot.dpdns.org"><img src="https://img.shields.io/badge/Live_App-pdfchatbot.dpdns.org-10b981?style=for-the-badge&logo=cloudflare&logoColor=white" alt="Live App" /></a>
+    <a href="https://api.pdfchatbot.dpdns.org/health"><img src="https://img.shields.io/badge/API_Health-api.pdfchatbot.dpdns.org-06b6d4?style=for-the-badge&logo=fastapi&logoColor=white" alt="API Health" /></a>
     <a href="https://github.com/iompatel/pdf-chatbot/actions/workflows/ci-cd.yml"><img src="https://img.shields.io/github/actions/workflow/status/iompatel/pdf-chatbot/ci-cd.yml?branch=main&style=for-the-badge&label=CI%2FCD&logo=githubactions&logoColor=white" alt="CI/CD Status" /></a>
     <a href="https://github.com/iompatel/pdf-chatbot/actions/workflows/health-monitor.yml"><img src="https://img.shields.io/github/actions/workflow/status/iompatel/pdf-chatbot/health-monitor.yml?branch=main&style=for-the-badge&label=Monitor&logo=githubactions&logoColor=white" alt="Health Monitor" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-6366f1?style=for-the-badge" alt="MIT License" /></a>
@@ -46,12 +46,12 @@ It works **offline / local-first** with zero API keys (local hash embeddings + B
 
 ## 🌐 Live Deployments
 
-| Surface | URL | Notes |
-| --- | --- | --- |
-| **Public Web App** | [pdf-chatbot-web.pdfchatbot5.workers.dev](https://pdf-chatbot-web.pdfchatbot5.workers.dev) | Cloudflare Worker (`vinext`), responsive across all display sizes |
-| **Isolated Admin Console** | [pdf-chatbot-admin.pdfchatbot5.workers.dev](https://pdf-chatbot-admin.pdfchatbot5.workers.dev/login) | Dedicated origin, `SameSite=Strict` cookies, mandatory TOTP 2FA |
-| **Backend API Health** | [pdf-chatbot-api-2qym.onrender.com/health](https://pdf-chatbot-api-2qym.onrender.com/health) | Readiness probe (`database` + `storage`, `60s` S3 health cache) |
-| **Backend Liveness** | [pdf-chatbot-api-2qym.onrender.com/livez](https://pdf-chatbot-api-2qym.onrender.com/livez) | Dependency-free probe used by Render & `pdf-chatbot-keepalive` |
+| Surface | Primary Custom Domain | Direct Origin / Fallback | Notes |
+| --- | --- | --- | --- |
+| **Public Web App** | [pdfchatbot.dpdns.org](https://pdfchatbot.dpdns.org) | [workers.dev](https://pdf-chatbot-web.pdfchatbot5.workers.dev) | Cloudflare Worker (`vinext`), `www` redirects `301` → apex |
+| **Isolated Admin Console** | [admin.pdfchatbot.dpdns.org](https://admin.pdfchatbot.dpdns.org/login) | [workers.dev](https://pdf-chatbot-admin.pdfchatbot5.workers.dev/login) | Separate origin, `SameSite=Strict` cookies, mandatory TOTP 2FA |
+| **Backend API Health** | [api.pdfchatbot.dpdns.org/health](https://api.pdfchatbot.dpdns.org/health) | [onrender.com/health](https://pdf-chatbot-api-2qym.onrender.com/health) | Readiness probe (`database` + `storage`, `60s` S3 health cache) |
+| **Backend Liveness** | [api.pdfchatbot.dpdns.org/livez](https://api.pdfchatbot.dpdns.org/livez) | [onrender.com/livez](https://pdf-chatbot-api-2qym.onrender.com/livez) | Dependency-free probe used by Render & `pdf-chatbot-keepalive` |
 
 <img src="docs/assets/divider.svg" alt="" width="100%" />
 
