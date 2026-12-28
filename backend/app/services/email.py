@@ -90,20 +90,61 @@ def send_password_reset_email(to: str, reset_url: str) -> bool:
         return False
     return send_email(
         to,
-        "Reset your PDF Chatbot password",
+        "Change or reset your PDF Chatbot password",
         (
-            "Use this link to reset your PDF Chatbot password (expires in 30 minutes):\n\n"
+            "Use this link to change or reset your PDF Chatbot password (expires in 30 minutes):\n\n"
             f"{reset_url}\n\n"
             "If you didn't request this, you can safely ignore this email."
         ),
         html=_branded_link_html(
-            heading="Reset your password",
-            intro="We received a request to reset your PDF Chatbot password. Click below to choose a new one.",
-            button_label="Reset Password",
+            heading="Change your password",
+            intro="Click below to securely choose a new PDF Chatbot password. After updating, all existing sessions and API keys will be signed out.",
+            button_label="Set New Password",
             url=reset_url,
             expiry_note="This single-use link expires in 30 minutes. If you didn't request this, ignore this email.",
         ),
     )
+
+
+def send_password_changed_email(to: str, reset_url: str | None = None) -> bool:
+    if reset_url and not (reset_url.startswith("https://") or reset_url.startswith("http://")):
+        logger.warning("Refused to send password changed alert with invalid link scheme")
+        return False
+    if reset_url:
+        text = (
+            "Your PDF Chatbot password was just changed.\n\n"
+            "For your security, existing sessions and API keys were revoked.\n\n"
+            f"If this wasn't you, secure your account immediately by resetting your password:\n{reset_url}\n"
+        )
+        html = _branded_link_html(
+            heading="Your password was changed",
+            intro="Your PDF Chatbot password was just updated and existing sessions/API keys were revoked for your security. If this was you, no action is needed.",
+            button_label="Wasn't You? Reset Password",
+            url=reset_url,
+            expiry_note="If you did not make this change, click above right away to regain control of your account.",
+        )
+    else:
+        text = (
+            "Your PDF Chatbot password was just changed.\n\n"
+            "For your security, existing sessions and API keys were revoked.\n"
+            "If this wasn't you, reset your password immediately from the sign-in page.\n"
+        )
+        html = (
+            "<!doctype html><html><body style=\"margin:0;padding:24px;background:#f8fafc;"
+            "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a;\">"
+            "<div style=\"max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;"
+            "border-radius:16px;padding:28px 24px;\">"
+            "<p style=\"margin:0 0 12px;font-size:13px;font-weight:700;letter-spacing:0.06em;"
+            "text-transform:uppercase;color:#4f46e5;\">PDF Chatbot</p>"
+            "<h1 style=\"margin:0 0 12px;font-size:22px;line-height:1.25;color:#0f172a;\">Your password was changed</h1>"
+            "<p style=\"margin:0 0 12px;font-size:14px;line-height:1.55;color:#334155;\">"
+            "Your PDF Chatbot password was just updated and existing sessions/API keys were revoked for your security."
+            "</p>"
+            "<p style=\"margin:0;font-size:12px;line-height:1.5;color:#64748b;\">"
+            "If this wasn't you, reset your password immediately from the sign-in page.</p>"
+            "</div></body></html>"
+        )
+    return send_email(to, "Security alert: your PDF Chatbot password was changed", text, html=html)
 
 
 def send_verification_email(to: str, verify_url: str) -> bool:

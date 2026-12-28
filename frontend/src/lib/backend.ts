@@ -231,6 +231,23 @@ export async function changePassword(currentPassword: string, newPassword: strin
   });
 }
 
+export async function requestPasswordChangeLink(): Promise<{
+  message: string;
+  reset_token?: string;
+  reset_url?: string;
+  expires_in_minutes?: number;
+}> {
+  return apiFetch<{
+    message: string;
+    reset_token?: string;
+    reset_url?: string;
+    expires_in_minutes?: number;
+  }>(`${API}/me/change-password/request-link`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
 export async function requestEmailVerification(): Promise<{ message: string; verify_token?: string; verify_url?: string }> {
   return apiFetch<{ message: string; verify_token?: string; verify_url?: string }>(`${API}/auth/verify-email/request`, {
     method: "POST",

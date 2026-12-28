@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { ArrowLeft, CheckCircle2, Loader2 } from "lucide-react";
@@ -13,12 +13,18 @@ export default function ForgotPasswordPage() {
   const [newPassword, setNewPassword] = useState("");
   const [step, setStep] = useState<"request" | "sent" | "reset" | "done">("request");
   const [loading, setLoading] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
 
-  const handleRequest = async (e: React.FormEvent) => {
-    e.preventDefault();
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setTimeout(() => setResendCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldown]);
+
+  const requestLink = async () => {
     if (submittingRef.current) return;
     submittingRef.current = true;
     setLoading(true);
@@ -26,9 +32,10 @@ export default function ForgotPasswordPage() {
     try {
       const res = await apiFetch<{ message: string; reset_token?: string }>(
         "/api/v1/auth/forgot-password",
-        { method: "POST", body: JSON.stringify({ email }) },
+        { method: "POST", body: JSON.stringify({ email: email.trim() }) },
       );
       setMessage(res.message);
+      setResendCooldown(60);
       if (res.reset_token) {
         setToken(res.reset_token);
         setStep("reset");
@@ -41,6 +48,11 @@ export default function ForgotPasswordPage() {
       submittingRef.current = false;
       setLoading(false);
     }
+  };
+
+  const handleRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await requestLink();
   };
 
   const handleReset = async (e: React.FormEvent) => {
@@ -83,20 +95,21 @@ export default function ForgotPasswordPage() {
         {step === "request" && (
           <form onSubmit={handleRequest} className="mt-6 space-y-4">
             <p className="text-center text-[13.5px] text-[var(--text-secondary)]">
-              Enter your email to generate a secure password reset token.
+              Enter your email to receive a single-use password change link (expires in 30 minutes).
             </p>
             <input
               type="email"
               required
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="name@example.com"
               className="ios-input w-full px-3.5 py-2.5 text-[15px]"
             />
             {error && <p className="text-[13px] text-[var(--danger)]">{error}</p>}
-            <button type="submit" disabled={loading} className="ios-btn-primary flex w-full items-center justify-center gap-2 py-3 text-[15px]">
+            <button type="submit" disabled={loading} className="ios-btn-primary flex w-full items-center justify-center gap-2 rounded-full py-3 text-[15px] disabled:opacity-60">
               {loading && <Loader2 className="h-4 w-4 animate-spin" />}
-              Continue
+              Send Reset Link
             </button>
           </form>
         )}
@@ -107,7 +120,23 @@ export default function ForgotPasswordPage() {
             <p className="text-[14px] text-[var(--text-secondary)]">
               {message || "If an account exists for that email, we've sent a password reset link."}
             </p>
-            <Link href="/login" className="ios-btn-primary block w-full py-3 text-[15px]">
+            <p className="text-[12px] text-[var(--text-tertiary)]">
+              The single-use link expires in 30 minutes. Check Spam/Promotions if you don&apos;t see it right away.
+            </p>
+            {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            <button
+              type="button"
+              disabled={loading || resendCooldown > 0}
+              onClick={requestLink}
+              className="ios-btn-secondary w-full rounded-full py-2.5 text-[13.5px] disabled:opacity-60"
+            >
+              {loading
+                ? "Sending…"
+                : resendCooldown > 0
+                  ? `Resend available in ${resendCooldown}s`
+                  : "Resend link"}
+            </button>
+            <Link href="/login" className="ios-btn-primary block w-full rounded-full py-3 text-[15px]">
               Back to Sign In
             </Link>
           </div>

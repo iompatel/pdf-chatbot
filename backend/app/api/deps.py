@@ -212,6 +212,7 @@ def _password_reset_gate(request: Request, user: User) -> None:
         (method, path)
         in {
             ("POST", f"{prefix}/me/change-password"),
+            ("POST", f"{prefix}/me/change-password/request-link"),
             ("POST", f"{prefix}/auth/logout"),
             ("POST", f"{prefix}/auth/refresh"),
             ("POST", f"{prefix}/admin/impersonation/stop"),
@@ -251,6 +252,7 @@ def _email_verification_gate(request: Request, db: Session, user: User) -> None:
             ("GET", f"{prefix}/config/public"),
             ("POST", f"{prefix}/auth/verify-email/request"),
             ("POST", f"{prefix}/me/change-password"),
+            ("POST", f"{prefix}/me/change-password/request-link"),
             ("POST", f"{prefix}/auth/logout"),
             ("POST", f"{prefix}/auth/refresh"),
             ("POST", f"{prefix}/admin/impersonation/stop"),

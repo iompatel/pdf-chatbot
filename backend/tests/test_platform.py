@@ -820,6 +820,122 @@ def test_auth_email_escaping_and_login_timing_guard(client, monkeypatch):
     assert calls == [None]
 
 
+def test_password_change_link_and_security_alert(client, monkeypatch):
+    from urllib.parse import parse_qs, urlparse
+
+    from app.api import auth as auth_module
+    from app.api import me as me_module
+    from app.services import email as email_service
+
+    # Security alert email template escapes HTML and rejects invalid link schemes.
+    alert_sent: list[dict] = []
+    monkeypatch.setattr(
+        email_service,
+        "send_email",
+        lambda to, subject, body, *, html=None: alert_sent.append({"to": to, "subject": subject, "html": html}) or True,
+    )
+    assert email_service.send_password_changed_email("u@example.test", "javascript:alert(1)") is False
+    assert alert_sent == []
+    assert email_service.send_password_changed_email(
+        "u@example.test", 'https://pdfchatbot.dpdns.org/forgot-password?x="><script>'
+    ) is True
+    assert "<script>" not in alert_sent[0]["html"]
+    assert "&quot;&gt;&lt;script&gt;" in alert_sent[0]["html"]
+
+    reset_urls: list[str] = []
+    changed_alerts: list[str] = []
+    _set_runtime("smtp_host", "smtp.example.test")
+    monkeypatch.setattr(
+        me_module,
+        "send_password_reset_email",
+        lambda to, url: reset_urls.append(url) or True,
+    )
+    monkeypatch.setattr(
+        me_module,
+        "send_password_changed_email",
+        lambda to, url=None: changed_alerts.append(to) or True,
+    )
+    monkeypatch.setattr(
+        auth_module,
+        "send_password_changed_email",
+        lambda to, url=None: changed_alerts.append(to) or True,
+    )
+    monkeypatch.setattr(auth_module, "send_verification_email", lambda to, url: True)
+    try:
+        user = new_client()
+        data = register(user, "pwlink")
+        # Mark email verified directly so the signed-in user can request a change-password link.
+        with SessionLocal() as db:
+            from app.models import User as UserModel
+
+            u = db.scalar(select(UserModel).where(UserModel.email == data["email"]))
+            assert u is not None
+            u.email_verified = True
+            u.status = "active"
+            db.commit()
+        user = new_client()
+        assert login(user, data["email"], "TestPass123").status_code == 200
+
+        r1 = user.post("/api/v1/me/change-password/request-link", headers=headers(user))
+        assert r1.status_code == 200, r1.text
+        assert r1.headers.get("Cache-Control") == "no-store"
+        assert "reset_token" not in r1.json()
+        t1 = parse_qs(urlparse(reset_urls[-1]).query)["token"][0]
+
+        # Requesting a second link invalidates the first one.
+        r2 = user.post("/api/v1/me/change-password/request-link", headers=headers(user))
+        assert r2.status_code == 200
+        t2 = parse_qs(urlparse(reset_urls[-1]).query)["token"][0]
+        assert t2 != t1
+
+        # Create an API key to ensure reset-password revokes API keys too.
+        key_resp = user.post("/api/v1/developer/api-keys", json={"name": "k1"}, headers=headers(user))
+        assert key_resp.status_code == 201, key_resp.text
+        created_key_id = key_resp.json()["api_key"]["id"]
+
+        assert (
+            new_client().post(
+                "/api/v1/auth/reset-password", json={"token": t1, "password": "NewLinkPassword9!"}
+            ).status_code
+            == 400
+        )
+        ok = user.post(
+            "/api/v1/auth/reset-password", json={"token": t2, "password": "NewLinkPassword9!"}
+        )
+        assert ok.status_code == 200, ok.text
+        assert ok.headers.get("Cache-Control") == "no-store"
+        assert not user.cookies.get("pdfchat_access")
+        assert changed_alerts == [data["email"]]
+        with SessionLocal() as db:
+            from app.models import ApiKey
+
+            api_key_row = db.get(ApiKey, created_key_id)
+            assert api_key_row is not None and api_key_row.revoked_at is not None
+
+        # Replay fails; old password fails; new password works.
+        assert (
+            new_client().post(
+                "/api/v1/auth/reset-password", json={"token": t2, "password": "AnotherPassword9!"}
+            ).status_code
+            == 400
+        )
+        assert login(new_client(), data["email"], "TestPass123").status_code == 401
+        fresh = new_client()
+        assert login(fresh, data["email"], "NewLinkPassword9!").status_code == 200
+
+        # Direct change-password in Settings also sends security alert.
+        ch = fresh.post(
+            "/api/v1/me/change-password",
+            json={"current_password": "NewLinkPassword9!", "new_password": "FinalPassword9!"},
+            headers=headers(fresh),
+        )
+        assert ch.status_code == 200, ch.text
+        assert ch.headers.get("Cache-Control") == "no-store"
+        assert len(changed_alerts) == 2
+    finally:
+        _set_runtime("smtp_host", "")
+
+
 def test_chat_grounding_bbox_and_daily_limit(client):
     user = new_client()
     data = register(user, "grounding")

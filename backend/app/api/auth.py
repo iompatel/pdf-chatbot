@@ -74,7 +74,11 @@ from app.schemas import (
 )
 from app.serializers import storage_used_bytes, user_out
 from app.services.audit import record_audit
-from app.services.email import send_password_reset_email, send_verification_email
+from app.services.email import (
+    send_password_changed_email,
+    send_password_reset_email,
+    send_verification_email,
+)
 from app.services.mfa import consume_recovery_code, verify_totp_step
 from app.services.runtime_config import decrypt_secret, get_setting
 
@@ -635,6 +639,14 @@ def forgot_password(
             expires_at=now + timedelta(minutes=RESET_TOKEN_TTL_MINUTES),
         )
     )
+    record_audit(
+        db,
+        actor=user,
+        action="auth.password_reset_requested",
+        target_type="user",
+        target_id=user.id,
+        request=request,
+    )
     db.commit()
 
     data: dict[str, Any] = {"message": generic}
@@ -654,9 +666,12 @@ def forgot_password(
 def reset_password(
     payload: ResetPasswordRequest,
     request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     enforce_rate_limit(request, "auth:reset", 10, 900)
+    settings = get_settings()
     now = utcnow()
     token_hash = hash_token(payload.token)
     reset = db.scalar(
@@ -684,6 +699,15 @@ def reset_password(
     user.password_hash = hash_password(payload.password)
     user.force_password_reset = False
     user.updated_at = now
+    # Invalidate any other unused reset tokens for this account.
+    db.execute(
+        update(PasswordResetToken)
+        .where(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
     # Sign out every existing session and revoke API keys after a password reset.
     db.execute(
         update(UserSession)
@@ -695,8 +719,23 @@ def reset_password(
         .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
         .values(revoked_at=now)
     )
+    record_audit(
+        db,
+        actor=user,
+        action="auth.password_reset",
+        target_type="user",
+        target_id=user.id,
+        request=request,
+    )
     db.commit()
-    return {"message": "Your password has been reset. Sign in with your new password."}
+    clear_auth_cookies(response)
+    if bool(get_setting(db, "smtp_host", settings.smtp_host)):
+        background_tasks.add_task(
+            send_password_changed_email,
+            user.email,
+            f"{settings.frontend_url}/forgot-password",
+        )
+    return {"message": "Your password has been updated. All previous sessions were signed out—sign in with your new password."}
 
 
 @router.post("/verify-email/request")

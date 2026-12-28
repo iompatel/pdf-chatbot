@@ -4,7 +4,9 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from urllib.parse import quote
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import delete, select, update
@@ -40,8 +42,10 @@ from app.models import (
     Flashcard,
     FlashcardDeck,
     Message,
+    PasswordResetToken,
     QuizAttempt,
     SavedNote,
+    STAFF_ROLES,
     User,
     UserSession,
     utcnow,
@@ -61,6 +65,8 @@ from app.serializers import (
 )
 from app.services.access import accessible_documents_clause
 from app.services.audit import record_audit
+from app.services.email import send_password_changed_email, send_password_reset_email
+from app.services.runtime_config import get_setting
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/me", tags=["me"])
@@ -147,11 +153,77 @@ def update_me(
     return {"user": user_out(db_user, used_bytes=storage_used_bytes(db, db_user.id))}
 
 
+@router.post("/change-password/request-link")
+def request_password_change_link(
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Email a single-use 30-minute link to change the signed-in user's password."""
+    reject_impersonation(request)
+    enforce_rate_limit(request, "me:password:link", 5, 900, suffix=user.id)
+    response.headers["Cache-Control"] = "no-store"
+    db_user = _load_user(db, user.id)
+    if (db_user.role or "user") in STAFF_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Staff accounts must change passwords from the Admin Console.",
+        )
+    if (db_user.status or "active") in {"suspended", "deleted"}:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account cannot request a password change link right now.",
+        )
+    settings = get_settings()
+    now = utcnow()
+    db.execute(
+        update(PasswordResetToken)
+        .where(
+            PasswordResetToken.user_id == db_user.id,
+            PasswordResetToken.used_at.is_(None),
+        )
+        .values(used_at=now)
+    )
+    token = generate_token(32)
+    db.add(
+        PasswordResetToken(
+            user_id=db_user.id,
+            token_hash=hash_token(token),
+            expires_at=now + timedelta(minutes=30),
+        )
+    )
+    record_audit(
+        db,
+        actor=db_user,
+        action="me.password_change_link_requested",
+        target_type="user",
+        target_id=db_user.id,
+        request=request,
+    )
+    db.commit()
+
+    reset_url = f"{settings.frontend_url}/reset-password?token={quote(token)}"
+    data: dict[str, Any] = {
+        "message": f"We sent a single-use password change link to {db_user.email}. It expires in 30 minutes.",
+        "expires_in_minutes": 30,
+    }
+    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    if smtp_configured:
+        background_tasks.add_task(send_password_reset_email, db_user.email, reset_url)
+    elif not settings.is_production:
+        data["reset_token"] = token
+        data["reset_url"] = reset_url
+    return data
+
+
 @router.post("/change-password")
 def change_password(
     payload: ChangePasswordRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict:
@@ -203,7 +275,22 @@ def change_password(
     db.add(new_session)
     db.flush()
     access_token = create_access_token(db_user.id, new_session.id, settings)
+    record_audit(
+        db,
+        actor=db_user,
+        action="me.password_changed",
+        target_type="user",
+        target_id=db_user.id,
+        request=request,
+    )
     db.commit()
+    if bool(get_setting(db, "smtp_host", settings.smtp_host)):
+        background_tasks.add_task(
+            send_password_changed_email,
+            db_user.email,
+            f"{settings.frontend_url}/forgot-password",
+        )
+    response.headers["Cache-Control"] = "no-store"
     csrf = set_auth_cookies(
         response,
         access_token=access_token,
