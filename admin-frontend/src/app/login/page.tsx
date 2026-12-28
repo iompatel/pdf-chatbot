@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Check, Copy, Eye, EyeOff, KeyRound, Loader2, ShieldCheck } from "lucide-react";
 import { useAuth, useToast } from "@/components/AdminProviders";
@@ -29,6 +29,13 @@ export default function AdminLoginPage() {
   const [copied, setCopied] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!loading && user && step !== "recovery_codes") {
@@ -46,7 +53,8 @@ export default function AdminLoginPage() {
       await navigator.clipboard.writeText(value);
       setCopied(label);
       toast(`${label} copied`, "success");
-      setTimeout(() => setCopied(null), 1800);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(null), 1800);
     } catch {
       toast(`Could not copy ${label}`, "error");
     }

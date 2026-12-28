@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import { useToast } from "@/components/AdminProviders";
 import { getAdminSystem, listFeatureFlags, reindexStaleEmbeddings, setFeatureFlag, testProvider, updateAdminSystem } from "@/lib/admin-backend";
 import type { AdminSystemData } from "@/lib/types";
@@ -24,6 +25,9 @@ export default function AdminSystemPage() {
   const [quotaMb, setQuotaMb] = useState(500);
   const [quotaMbInput, setQuotaMbInput] = useState("500");
   const [compareEnabled, setCompareEnabled] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [systemError, setSystemError] = useState<string | null>(null);
   const [flagError, setFlagError] = useState<string | null>(null);
   const [togglingFlag, setTogglingFlag] = useState(false);
   const [embeddingTest, setEmbeddingTest] = useState("");
@@ -32,40 +36,52 @@ export default function AdminSystemPage() {
   const [testingOcr, setTestingOcr] = useState(false);
   const [savingLimits, setSavingLimits] = useState(false);
   const [reindexBusy, setReindexBusy] = useState(false);
+  const reqIdRef = useRef(0);
+
+  const loadSystem = useCallback(async (fresh = false) => {
+    const reqId = ++reqIdRef.current;
+    if (fresh) setRefreshing(true);
+    else setLoading(true);
+    const opts = fresh ? { fresh: true } : undefined;
+    const [sysRes, flagRes] = await Promise.allSettled([
+      getAdminSystem(opts),
+      listFeatureFlags(opts),
+    ]);
+    if (reqId !== reqIdRef.current) return;
+    if (sysRes.status === "fulfilled") {
+      const res = sysRes.value;
+      setData(res);
+      setMaxMb(res.max_upload_mb);
+      setMaxMbInput(String(res.max_upload_mb));
+      setMaxPages(res.max_pages_per_pdf);
+      setMaxPagesInput(String(res.max_pages_per_pdf));
+      setQuotaMb(res.storage_quota_mb);
+      setQuotaMbInput(String(res.storage_quota_mb));
+      setSystemError(null);
+    } else {
+      const msg = (sysRes.reason as Error)?.message || "Failed to load system settings.";
+      setSystemError(msg);
+      toast(msg, "error");
+    }
+    if (flagRes.status === "fulfilled") {
+      const flag = (flagRes.value.items || []).find((item) => item.key === "document_compare");
+      setCompareEnabled(Boolean(flag?.enabled));
+      setFlagError(null);
+    } else {
+      const msg = (flagRes.reason as Error)?.message || "Failed to load feature flags.";
+      setFlagError(msg);
+      toast(msg, "error");
+    }
+    setLoading(false);
+    setRefreshing(false);
+  }, [toast]);
 
   useEffect(() => {
-    let cancelled = false;
-    getAdminSystem()
-      .then((res) => {
-        if (cancelled) return;
-        setData(res);
-        setMaxMb(res.max_upload_mb);
-        setMaxMbInput(String(res.max_upload_mb));
-        setMaxPages(res.max_pages_per_pdf);
-        setMaxPagesInput(String(res.max_pages_per_pdf));
-        setQuotaMb(res.storage_quota_mb);
-        setQuotaMbInput(String(res.storage_quota_mb));
-      })
-      .catch((err) => {
-        if (!cancelled) toast((err as Error).message, "error");
-      });
-    listFeatureFlags()
-      .then((res) => {
-        if (cancelled) return;
-        const flag = (res.items || []).find((item) => item.key === "document_compare");
-        setCompareEnabled(Boolean(flag?.enabled));
-        setFlagError(null);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        const msg = (err as Error).message || "Failed to load feature flags";
-        setFlagError(msg);
-        toast(msg, "error");
-      });
+    void loadSystem(false);
     return () => {
-      cancelled = true;
+      reqIdRef.current += 1;
     };
-  }, [toast]);
+  }, [loadSystem]);
 
   const toggleCompare = async () => {
     if (togglingFlag || flagError) return;
@@ -123,11 +139,12 @@ export default function AdminSystemPage() {
   };
 
   const handleReindexStale = async () => {
+    if (reindexBusy) return;
     setReindexBusy(true);
     try {
       const res = await reindexStaleEmbeddings();
       toast(`Queued ${res.queued} document(s) for reindex${res.skipped ? ` (${res.skipped} skipped)` : ""}`, "success");
-      const fresh = await getAdminSystem().catch(() => null);
+      const fresh = await getAdminSystem({ fresh: true }).catch(() => null);
       if (fresh) setData(fresh);
     } catch (err) {
       toast((err as Error).message, "error");
@@ -137,7 +154,7 @@ export default function AdminSystemPage() {
   };
 
   const handleSave = async () => {
-    if (savingLimits) return;
+    if (savingLimits || loading || Boolean(systemError) || !data) return;
     const rawMaxMb = maxMbInput.trim();
     const rawMaxPages = maxPagesInput.trim();
     const rawQuotaMb = quotaMbInput.trim();
@@ -180,14 +197,39 @@ export default function AdminSystemPage() {
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 lg:px-8 space-y-5">
-      <div>
-        <h1 className="text-[32px] sm:text-[36px] font-bold tracking-[-0.03em] leading-tight">
-          RAG Engine, Storage &amp; Audit
-        </h1>
-        <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">
-          Choose the synthesizer, verify embeddings &amp; OAuth, tune limits, and inspect security events.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-[32px] sm:text-[36px] font-bold tracking-[-0.03em] leading-tight">
+            RAG Engine, Storage &amp; Audit
+          </h1>
+          <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">
+            Choose the synthesizer, verify embeddings &amp; OAuth, tune limits, and inspect security events.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={loading || refreshing}
+          onClick={() => void loadSystem(true)}
+          className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50"
+        >
+          <RefreshCw className={cn("h-3.5 w-3.5", (loading || refreshing) && "animate-spin")} />
+          Refresh
+        </button>
       </div>
+
+      {systemError ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--danger)]/25 bg-[var(--danger-soft)] px-4 py-3 text-[12.5px] font-medium text-[var(--danger)]">
+          <span>{systemError}</span>
+          <button
+            type="button"
+            disabled={loading || refreshing}
+            onClick={() => void loadSystem(true)}
+            className="ios-btn-secondary shrink-0 rounded-full px-3.5 py-1 text-[12px] font-semibold disabled:opacity-50"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left Column */}
@@ -384,17 +426,28 @@ export default function AdminSystemPage() {
                   {flagError ? `Could not load flag: ${flagError}` : "Enables the Compare page for all users."}
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={togglingFlag || Boolean(flagError)}
-                onClick={() => void toggleCompare()}
-                className={cn(
-                  "rounded-full px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50",
-                  compareEnabled ? "bg-[var(--success)] text-white" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)]",
-                )}
-              >
-                {flagError ? "Unavailable" : togglingFlag ? "Saving…" : compareEnabled ? "Enabled" : "Disabled"}
-              </button>
+              {flagError ? (
+                <button
+                  type="button"
+                  disabled={loading || refreshing}
+                  onClick={() => void loadSystem(true)}
+                  className="ios-btn-secondary rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50"
+                >
+                  Retry
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={togglingFlag}
+                  onClick={() => void toggleCompare()}
+                  className={cn(
+                    "rounded-full px-3 py-1.5 text-[12px] font-semibold disabled:opacity-50",
+                    compareEnabled ? "bg-[var(--success)] text-white" : "bg-[var(--bg-secondary)] text-[var(--text-secondary)]",
+                  )}
+                >
+                  {togglingFlag ? "Saving…" : compareEnabled ? "Enabled" : "Disabled"}
+                </button>
+              )}
             </div>
           </section>
 
@@ -502,7 +555,7 @@ export default function AdminSystemPage() {
                   className="mt-2 w-full accent-[var(--accent)]"
                 />
               </div>
-              <button onClick={() => void handleSave()} disabled={savingLimits} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px] disabled:opacity-50">
+              <button onClick={() => void handleSave()} disabled={savingLimits || loading || Boolean(systemError) || !data} className="ios-btn-primary rounded-full px-4 py-1.5 text-[12.5px] disabled:opacity-50">
                 {savingLimits ? "Saving…" : "Save Limits"}
               </button>
             </div>
