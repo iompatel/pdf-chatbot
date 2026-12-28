@@ -936,6 +936,68 @@ def test_password_change_link_and_security_alert(client, monkeypatch):
         _set_runtime("smtp_host", "")
 
 
+def test_https_email_providers_brevo_and_resend(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services import email as email_service
+
+    captured: list[dict] = []
+
+    def fake_post(url: str, *, headers=None, json=None, timeout=None):
+        captured.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return SimpleNamespace(status_code=201, text='{"id":"ok"}')
+
+    monkeypatch.setattr(email_service.httpx, "post", fake_post)
+
+    # Brevo HTTPS API works without SMTP_HOST.
+    brevo_settings = SimpleNamespace(
+        brevo_api_key="xkeysib-test-key",
+        resend_api_key="",
+        smtp_host="",
+        smtp_from="PDF Chatbot <sender@example.com>",
+        smtp_port=587,
+        smtp_user="",
+        smtp_password="",
+        smtp_tls=True,
+    )
+    monkeypatch.setattr(email_service, "get_settings", lambda: brevo_settings)
+    assert email_service.is_email_configured() is True
+    assert email_service.send_email("user@example.com", "Verify", "plain text", html="<p>hi</p>") is True
+    assert captured[-1]["url"] == "https://api.brevo.com/v3/smtp/email"
+    assert captured[-1]["headers"]["api-key"] == "xkeysib-test-key"
+    assert captured[-1]["json"]["sender"] == {"email": "sender@example.com", "name": "PDF Chatbot"}
+    assert captured[-1]["json"]["to"] == [{"email": "user@example.com"}]
+    assert captured[-1]["json"]["htmlContent"] == "<p>hi</p>"
+
+    # Resend HTTPS API works without SMTP_HOST.
+    resend_settings = SimpleNamespace(
+        brevo_api_key="",
+        resend_api_key="re_test_key",
+        smtp_host="",
+        smtp_from="noreply@pdfchatbot.dpdns.org",
+        smtp_port=587,
+        smtp_user="",
+        smtp_password="",
+        smtp_tls=True,
+    )
+    monkeypatch.setattr(email_service, "get_settings", lambda: resend_settings)
+    assert email_service.is_email_configured() is True
+    assert email_service.send_email("user@example.com", "Reset", "reset link", html="<p>reset</p>") is True
+    assert captured[-1]["url"] == "https://api.resend.com/emails"
+    assert captured[-1]["headers"]["Authorization"] == "Bearer re_test_key"
+    assert captured[-1]["json"]["from"] == "PDF Chatbot <noreply@pdfchatbot.dpdns.org>"
+    assert captured[-1]["json"]["to"] == ["user@example.com"]
+    assert captured[-1]["json"]["html"] == "<p>reset</p>"
+
+    # Non-2xx response returns False safely.
+    monkeypatch.setattr(
+        email_service.httpx,
+        "post",
+        lambda url, **kw: SimpleNamespace(status_code=401, text="unauthorized"),
+    )
+    assert email_service.send_email("user@example.com", "Reset", "reset link") is False
+
+
 def test_chat_grounding_bbox_and_daily_limit(client):
     user = new_client()
     data = register(user, "grounding")

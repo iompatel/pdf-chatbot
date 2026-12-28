@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from: str = "no-reply@pdfchat.local"
     smtp_tls: bool = True
+    # HTTPS transactional email providers (recommended on hosts like Render Free that block outbound SMTP)
+    brevo_api_key: str = ""
+    resend_api_key: str = ""
 
     # Auth / sessions
     secret_key: str = DEFAULT_SECRET_KEY

@@ -5,18 +5,109 @@ import logging
 import smtplib
 import ssl
 from email.message import EmailMessage
+from email.utils import parseaddr
+from typing import Any
+
+import httpx
 
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 
-def is_email_configured() -> bool:
-    return bool(getattr(get_settings(), "smtp_host", ""))
+def _resolve_email_setting(db: Any | None, key: str, default: str) -> str:
+    if db is not None:
+        from app.services.runtime_config import get_setting
+
+        return str(get_setting(db, key, default) or "").strip()
+    return str(default or "").strip()
+
+
+def is_email_configured(db: Any | None = None) -> bool:
+    settings = get_settings()
+    return bool(
+        _resolve_email_setting(db, "brevo_api_key", settings.brevo_api_key)
+        or _resolve_email_setting(db, "resend_api_key", settings.resend_api_key)
+        or _resolve_email_setting(db, "smtp_host", settings.smtp_host)
+    )
+
+
+def _send_via_brevo(
+    api_key: str,
+    sender: str,
+    to: str,
+    subject: str,
+    body: str,
+    html: str | None,
+) -> bool:
+    name, addr = parseaddr(sender)
+    if not addr:
+        logger.error("Brevo email skipped: invalid sender address")
+        return False
+    if addr.endswith(".local"):
+        logger.warning("SMTP_FROM is still a .local placeholder; Brevo requires a verified sender address.")
+    payload: dict[str, Any] = {
+        "sender": {"email": addr, "name": name or "PDF Chatbot"},
+        "to": [{"email": to}],
+        "subject": subject,
+        "textContent": body,
+    }
+    if html:
+        payload["htmlContent"] = html
+    resp = httpx.post(
+        "https://api.brevo.com/v3/smtp/email",
+        headers={
+            "api-key": api_key,
+            "accept": "application/json",
+            "content-type": "application/json",
+        },
+        json=payload,
+        timeout=10.0,
+    )
+    if 200 <= resp.status_code < 300:
+        return True
+    logger.error("Brevo rejected email '%s' (HTTP %s): %s", subject, resp.status_code, resp.text[:300])
+    return False
+
+
+def _send_via_resend(
+    api_key: str,
+    sender: str,
+    to: str,
+    subject: str,
+    body: str,
+    html: str | None,
+) -> bool:
+    name, addr = parseaddr(sender)
+    if not addr:
+        logger.error("Resend email skipped: invalid sender address")
+        return False
+    formatted_from = f"{name} <{addr}>" if name else f"PDF Chatbot <{addr}>"
+    payload: dict[str, Any] = {
+        "from": formatted_from,
+        "to": [to],
+        "subject": subject,
+        "text": body,
+    }
+    if html:
+        payload["html"] = html
+    resp = httpx.post(
+        "https://api.resend.com/emails",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "content-type": "application/json",
+        },
+        json=payload,
+        timeout=10.0,
+    )
+    if 200 <= resp.status_code < 300:
+        return True
+    logger.error("Resend rejected email '%s' (HTTP %s): %s", subject, resp.status_code, resp.text[:300])
+    return False
 
 
 def send_email(to: str, subject: str, body: str, *, html: str | None = None) -> bool:
-    """Send transactional email via SMTP. Logs and returns False when unconfigured."""
+    """Send transactional email via HTTPS API (Brevo/Resend) or SMTP fallback."""
     settings = get_settings()
     if not to:
         return False
@@ -24,6 +115,14 @@ def send_email(to: str, subject: str, body: str, *, html: str | None = None) -> 
         logger.info("Email not configured; skipped '%s' to %s", subject, to)
         return False
     try:
+        brevo_key = (settings.brevo_api_key or "").strip()
+        if brevo_key:
+            return _send_via_brevo(brevo_key, settings.smtp_from, to, subject, body, html)
+
+        resend_key = (settings.resend_api_key or "").strip()
+        if resend_key:
+            return _send_via_resend(resend_key, settings.smtp_from, to, subject, body, html)
+
         message = EmailMessage()
         message["Subject"] = subject
         message["From"] = settings.smtp_from
@@ -34,12 +133,12 @@ def send_email(to: str, subject: str, body: str, *, html: str | None = None) -> 
         port = int(settings.smtp_port or 587)
         context = ssl.create_default_context()
         if settings.smtp_tls and port == 465:
-            with smtplib.SMTP_SSL(settings.smtp_host, port, timeout=15, context=context) as server:
+            with smtplib.SMTP_SSL(settings.smtp_host, port, timeout=10, context=context) as server:
                 if settings.smtp_user:
                     server.login(settings.smtp_user, settings.smtp_password)
                 server.send_message(message)
         else:
-            with smtplib.SMTP(settings.smtp_host, port, timeout=15) as server:
+            with smtplib.SMTP(settings.smtp_host, port, timeout=10) as server:
                 if settings.smtp_tls:
                     # Fail closed with verified TLS; never send credentials unverified or in plaintext.
                     server.starttls(context=context)
@@ -47,6 +146,16 @@ def send_email(to: str, subject: str, body: str, *, html: str | None = None) -> 
                     server.login(settings.smtp_user, settings.smtp_password)
                 server.send_message(message)
         return True
+    except OSError as exc:
+        if getattr(exc, "errno", None) == 101:
+            logger.error(
+                "SMTP network unreachable for '%s' to %s (outbound SMTP ports 25/465/587 are blocked on hosts like Render Free; configure BREVO_API_KEY or RESEND_API_KEY instead).",
+                subject,
+                to,
+            )
+            return False
+        logger.exception("Failed to send email '%s' to %s", subject, to)
+        return False
     except Exception:
         logger.exception("Failed to send email '%s' to %s", subject, to)
         return False

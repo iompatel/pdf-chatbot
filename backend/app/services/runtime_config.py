@@ -28,6 +28,8 @@ SECRET_KEYS = {
     "reranker_api_key",
     "ocr_api_key",
     "smtp_password",
+    "brevo_api_key",
+    "resend_api_key",
     "s3_secret_access_key",
 }
 
@@ -83,6 +85,8 @@ SETTING_CATEGORIES: dict[str, str] = {
     "smtp_password": "email",
     "smtp_from": "email",
     "smtp_tls": "email",
+    "brevo_api_key": "email",
+    "resend_api_key": "email",
 }
 
 DEFAULT_KEYS = list(SETTING_CATEGORIES.keys())

@@ -75,6 +75,7 @@ from app.schemas import (
 from app.serializers import storage_used_bytes, user_out
 from app.services.audit import record_audit
 from app.services.email import (
+    is_email_configured,
     send_password_changed_email,
     send_password_reset_email,
     send_verification_email,
@@ -314,7 +315,7 @@ def register(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists. Try signing in instead.",
         )
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     user = User(
         email=email,
         password_hash=hash_password(payload.password),
@@ -406,7 +407,7 @@ def login(
             detail="Incorrect email or password. Please check your details and try again.",
         )
     settings = get_settings()
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     user_status = getattr(user, "status", "active") or "active"
     if user_status in {"suspended", "deleted"}:
         raise HTTPException(
@@ -650,7 +651,7 @@ def forgot_password(
     db.commit()
 
     data: dict[str, Any] = {"message": generic}
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     reset_url = f"{settings.frontend_url}/reset-password?token={quote(token)}"
     if smtp_configured:
         background_tasks.add_task(send_password_reset_email, email, reset_url)
@@ -729,7 +730,7 @@ def reset_password(
     )
     db.commit()
     clear_auth_cookies(response)
-    if bool(get_setting(db, "smtp_host", settings.smtp_host)):
+    if is_email_configured(db):
         background_tasks.add_task(
             send_password_changed_email,
             user.email,
@@ -769,7 +770,7 @@ def request_email_verification(
     db.commit()
     verify_url = f"{settings.frontend_url}/verify-email?token={quote(token)}"
     data: dict[str, Any] = {"message": "Verification email sent. Check your inbox.", "email_verified": False}
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     if smtp_configured:
         background_tasks.add_task(send_verification_email, user.email, verify_url)
         return data
@@ -802,7 +803,7 @@ def resend_email_verification(
     ):
         return {"message": generic}
     settings = get_settings()
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     if not smtp_configured:
         return {"message": generic}
     now = utcnow()

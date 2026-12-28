@@ -65,7 +65,7 @@ from app.serializers import (
 )
 from app.services.access import accessible_documents_clause
 from app.services.audit import record_audit
-from app.services.email import send_password_changed_email, send_password_reset_email
+from app.services.email import is_email_configured, send_password_changed_email, send_password_reset_email
 from app.services.runtime_config import get_setting
 
 logger = logging.getLogger(__name__)
@@ -209,7 +209,7 @@ def request_password_change_link(
         "message": f"We sent a single-use password change link to {db_user.email}. It expires in 30 minutes.",
         "expires_in_minutes": 30,
     }
-    smtp_configured = bool(get_setting(db, "smtp_host", settings.smtp_host))
+    smtp_configured = is_email_configured(db)
     if smtp_configured:
         background_tasks.add_task(send_password_reset_email, db_user.email, reset_url)
     elif not settings.is_production:
@@ -284,7 +284,7 @@ def change_password(
         request=request,
     )
     db.commit()
-    if bool(get_setting(db, "smtp_host", settings.smtp_host)):
+    if is_email_configured(db):
         background_tasks.add_task(
             send_password_changed_email,
             db_user.email,

@@ -234,10 +234,10 @@ def _password_reset_gate(request: Request, user: User) -> None:
 def _email_verification_gate(request: Request, db: Session, user: User) -> None:
     if user.email_verified:
         return
-    from app.services.runtime_config import get_setting
+    from app.services.email import is_email_configured
 
     settings = get_settings()
-    if not bool(get_setting(db, "smtp_host", settings.smtp_host)):
+    if not is_email_configured(db):
         return
     prefix = _normalized_path(settings.api_prefix)
     path = _normalized_path(request.url.path)
