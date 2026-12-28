@@ -11,7 +11,7 @@
     "providers": {
       "googleSignIn": {
         "oAuthBrandDisplayName": "PDF Chatbot",
-        "supportEmail": "pdfchatbot5@gmail.com",
+        "supportEmail": "<your-support-email>",
         "authorizedRedirectUris": [
           "https://pdfchatbot-a1cd4.firebaseapp.com/__/auth/handler",
           "http://localhost:3000",

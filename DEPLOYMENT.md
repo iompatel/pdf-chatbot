@@ -207,12 +207,12 @@ Set environment variables in `backend/.env` and `frontend/.env.local` as needed.
 
 ## Cloudflare Workers + GitHub Actions CI/CD
 
-### Target Cloudflare Account (`pdfchatbot5@gmail.com`)
+### Target Cloudflare Account (`<your-cloudflare-email>`)
 
 | Resource | Value | Current Status |
 | --- | --- | --- |
-| Account email | `pdfchatbot5@gmail.com` | Connected |
-| Account ID | `3aec49d60618642ca051ae6b64d7731d` | Set as GitHub repo variable `CLOUDFLARE_ACCOUNT_ID` |
+| Account email | `<your-cloudflare-email>` | Connected |
+| Account ID | `<CLOUDFLARE_ACCOUNT_ID>` | Set as GitHub repo variable `CLOUDFLARE_ACCOUNT_ID` |
 | `workers.dev` subdomain | `pdfchatbot5` | Registered |
 | Frontend Worker URL | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` | Ready for deploy once `CLOUDFLARE_API_TOKEN` (+ backend URL) is set |
 | Cloudflare Containers (backend) | `backend/Dockerfile` | Requires **Workers Paid** plan (Free plan returns HTTP 401) |
@@ -223,10 +223,10 @@ Set environment variables in `backend/.env` and `frontend/.env.local` as needed.
 The FastAPI backend (`backend/`) depends on native C/system binaries (`pymupdf`, `tesseract-ocr`, `argon2-cffi`, `pillow`, `psycopg[binary]`, `reportlab`) plus persistent PostgreSQL + pgvector storage and file storage. Cloudflare Python Workers only support pure Python / PyEmscripten wheels.
 
 To run **all components on Cloudflare**:
-1. Upgrade `pdfchatbot5@gmail.com` to **Workers Paid** (unlocks **Cloudflare Containers** for `backend/Dockerfile`).
+1. Upgrade `<your-cloudflare-email>` to **Workers Paid** (unlocks **Cloudflare Containers** for `backend/Dockerfile`).
 2. Enable **R2** in the Cloudflare Dashboard, create a bucket (e.g. `pdfchat-uploads`), generate an R2 S3 API token, and configure the backend with:
    - `STORAGE_BACKEND=s3`
-   - `S3_ENDPOINT_URL=https://3aec49d60618642ca051ae6b64d7731d.r2.cloudflarestorage.com`
+   - `S3_ENDPOINT_URL=https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com`
    - `S3_REGION=auto`
    - `S3_BUCKET=pdfchat-uploads`
    - `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` (stored as secrets, never committed)
@@ -237,7 +237,7 @@ To run **all components on Cloudflare**:
 
 ```bash
 cd frontend
-npx cf auth login          # sign in as pdfchatbot5@gmail.com
+npx cf auth login          # sign in as <your-cloudflare-email>
 npm run copy-pdf-worker
 npm run build:vinext
 npm run deploy:vinext
@@ -259,13 +259,13 @@ Set non-secret values as **Variables** and sensitive values as **Secrets** in `i
 
 | Name | Type | Required | Purpose / Value |
 | --- | --- | --- | --- |
-| `CLOUDFLARE_ACCOUNT_ID` | Variable (or Secret) | Yes | `3aec49d60618642ca051ae6b64d7731d` |
+| `CLOUDFLARE_ACCOUNT_ID` | Variable (or Secret) | Yes | `<CLOUDFLARE_ACCOUNT_ID>` |
 | `FRONTEND_URL` | Variable | Yes | `https://pdf-chatbot-web.pdfchatbot5.workers.dev` |
-| `CLOUDFLARE_API_TOKEN` | **Secret** | Yes | Create in Cloudflare Dashboard (`pdfchatbot5@gmail.com`) → API Tokens with **Workers Scripts: Edit**, **Account Settings: Read**, **Workers Observability: Edit** |
+| `CLOUDFLARE_API_TOKEN` | **Secret** | Yes | Create in Cloudflare Dashboard (`<your-cloudflare-email>`) → API Tokens with **Workers Scripts: Edit**, **Account Settings: Read**, **Workers Observability: Edit** |
 | `API_PROXY_TARGET` | Variable (or Secret) | Yes (or override on manual dispatch) | Public HTTPS URL of your deployed FastAPI backend (e.g. `https://pdf-chatbot-api.pdfchatbot5.workers.dev`) |
 | `NEXT_PUBLIC_FIREBASE_API_KEY` | Variable (or Secret) | Optional | Firebase Web App `apiKey` |
 | `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` | Variable | Optional | `<project-id>.firebaseapp.com` |
-| `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | Variable | Optional | New Firebase project ID under `pdfchatbot5@gmail.com` |
+| `NEXT_PUBLIC_FIREBASE_PROJECT_ID` | Variable | Optional | New Firebase project ID under `<your-cloudflare-email>` |
 | `NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET` | Variable | Optional | `<project-id>.firebasestorage.app` |
 | `NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID` | Variable | Optional | Firebase Web App `messagingSenderId` |
 | `NEXT_PUBLIC_FIREBASE_APP_ID` | Variable | Optional | Firebase Web App `appId` |
@@ -292,7 +292,7 @@ Configure these in your backend host / Cloudflare Container runtime secrets (nev
 | `TRUST_PROXY_HEADERS` | Yes | `true` |
 | `METRICS_TOKEN` | Recommended | Random scrape token |
 | `STORAGE_BACKEND` | Yes (for Containers) | `s3` |
-| `S3_ENDPOINT_URL` | Yes (for R2) | `https://3aec49d60618642ca051ae6b64d7731d.r2.cloudflarestorage.com` |
+| `S3_ENDPOINT_URL` | Yes (for R2) | `https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com` |
 | `S3_REGION` | Yes (for R2) | `auto` |
 | `S3_BUCKET` | Yes (for R2) | `pdfchat-uploads` |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | Yes (for R2) | R2 S3 API token credentials (secret) |
@@ -302,16 +302,16 @@ Configure these in your backend host / Cloudflare Container runtime secrets (nev
 | `RERANKER_ENABLED` / `RERANKER_BACKEND` / `RERANKER_BASE_URL` / `RERANKER_API_KEY` / `RERANKER_MODEL` | Optional | Optional reranker |
 | `OCR_BASE_URL` / `OCR_API_KEY` / `OCR_MODEL` | Optional | Local Tesseract is built into `backend/Dockerfile` |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` / `SMTP_FROM` / `SMTP_TLS` | Optional | Enables emailed verification/reset links |
-| `FIREBASE_PROJECT_ID` | Optional | Same project ID created under `pdfchatbot5@gmail.com` |
+| `FIREBASE_PROJECT_ID` | Optional | Same project ID created under `<your-cloudflare-email>` |
 
-### Firebase Setup (`pdfchatbot5@gmail.com`)
+### Firebase Setup (`<your-cloudflare-email>`)
 
-1. Run locally and sign in with **`pdfchatbot5@gmail.com`**:
+1. Run locally and sign in with **`<your-cloudflare-email>`**:
    ```bash
    npx -y firebase-tools@latest login
    ```
-2. Create a new Firebase project (or create it in [Firebase Console](https://console.firebase.google.com/) signed in as `pdfchatbot5@gmail.com`):
-   - Enable **Authentication → Sign-in method → Google** (support email: `pdfchatbot5@gmail.com`).
+2. Create a new Firebase project (or create it in [Firebase Console](https://console.firebase.google.com/) signed in as `<your-cloudflare-email>`):
+   - Enable **Authentication → Sign-in method → Google** (support email: `<your-cloudflare-email>`).
    - Add **Authorized domain**: `pdf-chatbot-web.pdfchatbot5.workers.dev` (domain only, no `https://`).
    - Register a **Web app** (`pdf-chatbot-web`) and copy its 6 non-secret config values into `frontend/.env.local` and GitHub repository variables (`NEXT_PUBLIC_FIREBASE_*`).
    - Set `FIREBASE_PROJECT_ID` in `backend/.env` and backend production env vars.
