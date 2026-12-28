@@ -361,10 +361,16 @@ async function executeFetch<T>(
 
   const isAuthCall = isAuthFlowCall(path);
   if (res.status === 401 && !isAuthCall) {
+    if (expectedScopeEpoch !== scopeEpoch) {
+      throw await errorFromResponse(res);
+    }
     if (!authRetried) {
       const refreshed = await tryRefreshSession();
       if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      if (refreshed && expectedScopeEpoch === scopeEpoch) {
+      if (expectedScopeEpoch !== scopeEpoch) {
+        throw await errorFromResponse(res);
+      }
+      if (refreshed) {
         return executeFetch<T>(
           path,
           init,
@@ -380,7 +386,7 @@ async function executeFetch<T>(
     clearApiCache();
     sessionExpiredHandler?.();
   }
-  if (res.status === 403 && path.startsWith(`${API_BASE}/admin/`)) {
+  if (res.status === 403 && path.startsWith(`${API_BASE}/admin/`) && expectedScopeEpoch === scopeEpoch) {
     forbiddenHandler?.();
   }
 
@@ -478,7 +484,12 @@ export interface DownloadResult {
   contentType: string;
 }
 
-export async function apiDownload(path: string, init: RequestInit = {}, retried = false): Promise<DownloadResult> {
+async function apiDownloadInternal(
+  path: string,
+  init: RequestInit,
+  retried: boolean,
+  expectedScopeEpoch: number,
+): Promise<DownloadResult> {
   const method = (init.method || "GET").toUpperCase();
   const headers = prepareHeaders(init, method);
   headers.delete("Accept");
@@ -493,9 +504,16 @@ export async function apiDownload(path: string, init: RequestInit = {}, retried 
     throw new ApiError("Can't reach the server. Check your connection and try again.", 0);
   }
   if (res.status === 401) {
+    if (expectedScopeEpoch !== scopeEpoch) {
+      throw await errorFromResponse(res);
+    }
     if (!retried) {
       const refreshed = await tryRefreshSession();
-      if (refreshed) return apiDownload(path, init, true);
+      if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (expectedScopeEpoch !== scopeEpoch) {
+        throw await errorFromResponse(res);
+      }
+      if (refreshed) return apiDownloadInternal(path, init, true, expectedScopeEpoch);
     }
     scopeEpoch += 1;
     clearApiCache();
@@ -516,6 +534,10 @@ export async function apiDownload(path: string, init: RequestInit = {}, retried 
     filename = plain[1];
   }
   return { blob: await res.blob(), filename, contentType: res.headers.get("content-type") || "" };
+}
+
+export async function apiDownload(path: string, init: RequestInit = {}, retried = false): Promise<DownloadResult> {
+  return apiDownloadInternal(path, init, retried, scopeEpoch);
 }
 
 export interface StreamCallbacks {
@@ -562,14 +584,15 @@ export interface StreamCallbacks {
   onError?: (msg: string) => void;
 }
 
-export async function streamChatMessage(
+async function streamChatMessageInternal(
   conversationId: string,
   content: string,
   mode: string,
   callbacks: StreamCallbacks,
-  signal?: AbortSignal,
-  regenerate = false,
-  retried = false,
+  signal: AbortSignal | undefined,
+  regenerate: boolean,
+  retried: boolean,
+  expectedScopeEpoch: number,
 ): Promise<void> {
   clearApiCache();
   const headers: Record<string, string> = {
@@ -598,11 +621,30 @@ export async function streamChatMessage(
   }
 
   if (res.status === 401) {
+    if (expectedScopeEpoch !== scopeEpoch) {
+      const err = await errorFromResponse(res);
+      callbacks.onError?.(err.message || `Stream error (${res.status})`);
+      return;
+    }
     if (!retried) {
       const refreshed = await tryRefreshSession();
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (expectedScopeEpoch !== scopeEpoch) {
+        const err = await errorFromResponse(res);
+        callbacks.onError?.(err.message || `Stream error (${res.status})`);
+        return;
+      }
       if (refreshed) {
-        return streamChatMessage(conversationId, content, mode, callbacks, signal, regenerate, true);
+        return streamChatMessageInternal(
+          conversationId,
+          content,
+          mode,
+          callbacks,
+          signal,
+          regenerate,
+          true,
+          expectedScopeEpoch,
+        );
       }
     }
     scopeEpoch += 1;
@@ -695,7 +737,7 @@ export async function streamChatMessage(
     } else if (event === "replace") {
       callbacks.onReplace?.(typeof parsed.content === "string" ? parsed.content : "");
     } else if (event === "done") {
-      clearApiCache();
+      if (expectedScopeEpoch === scopeEpoch) clearApiCache();
       const followups = Array.isArray(parsed.suggested_followups)
         ? (parsed.suggested_followups as unknown[]).map(String)
         : Array.isArray(parsed.followups)
@@ -759,4 +801,16 @@ export async function streamChatMessage(
       // ignore if already released
     }
   }
+}
+
+export async function streamChatMessage(
+  conversationId: string,
+  content: string,
+  mode: string,
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  regenerate = false,
+  retried = false,
+): Promise<void> {
+  return streamChatMessageInternal(conversationId, content, mode, callbacks, signal, regenerate, retried, scopeEpoch);
 }
