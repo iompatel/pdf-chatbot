@@ -364,13 +364,17 @@ def _api_key_user(request: Request) -> User:
     now = utcnow()
     db = SessionLocal()
     try:
-        key = db.scalar(select(ApiKey).where(ApiKey.prefix == prefix))
-        if key is None or key.revoked_at is not None or (key.expires_at is not None and key.expires_at <= now):
+        api_row = db.execute(
+            select(ApiKey, User)
+            .join(User, User.id == ApiKey.user_id)
+            .where(ApiKey.prefix == prefix)
+        ).one_or_none()
+        if api_row is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
+        key, user = api_row
+        if key.revoked_at is not None or (key.expires_at is not None and key.expires_at <= now):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or revoked API key.")
         if not hmac.compare_digest(key.key_hash, hash_token(raw)):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
-        user = db.get(User, key.user_id)
-        if user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key.")
         if (user.status or "active") != "active":
             raise HTTPException(
@@ -427,20 +431,18 @@ def get_current_user(request: Request) -> User:
     now = utcnow()
     db = SessionLocal()
     try:
-        session = db.get(UserSession, payload["sid"])
-        if session is None or session.user_id != payload["sub"]:
+        row = db.execute(
+            select(UserSession, User)
+            .join(User, User.id == UserSession.user_id)
+            .where(UserSession.id == payload["sid"], UserSession.user_id == payload["sub"])
+        ).one_or_none()
+        if row is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=SESSION_EXPIRED_DETAIL,
                 headers={"WWW-Authenticate": "Cookie"},
             )
-        user = db.get(User, payload["sub"])
-        if user is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=SESSION_EXPIRED_DETAIL,
-                headers={"WWW-Authenticate": "Cookie"},
-            )
+        session, user = row
         # Account-status checks come before session validity so suspended/deleted accounts
         # always receive a clear 403 (even after their sessions were revoked).
         if (user.status or "active") != "active":
@@ -575,22 +577,31 @@ def get_current_admin_user(request: Request) -> User:
     now = utcnow()
     db = SessionLocal()
     try:
-        session = db.get(UserSession, payload["sid"])
-        if (
-            session is None
-            or session.user_id != payload["sub"]
-            or session.revoked_at is not None
-            or session.expires_at <= now
-            or session.impersonator_id is not None
-        ):
+        if settings.admin_require_mfa:
+            admin_row = db.execute(
+                select(UserSession, User, UserMfa.enabled)
+                .join(User, User.id == UserSession.user_id)
+                .outerjoin(UserMfa, UserMfa.user_id == User.id)
+                .where(UserSession.id == payload["sid"], UserSession.user_id == payload["sub"])
+            ).one_or_none()
+        else:
+            pair = db.execute(
+                select(UserSession, User)
+                .join(User, User.id == UserSession.user_id)
+                .where(UserSession.id == payload["sid"], UserSession.user_id == payload["sub"])
+            ).one_or_none()
+            admin_row = (pair[0], pair[1], None) if pair is not None else None
+        if admin_row is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail=SESSION_EXPIRED_DETAIL,
                 headers={"WWW-Authenticate": "Cookie"},
             )
-        user = db.get(User, payload["sub"])
+        session, user, mfa_enabled = admin_row
         if (
-            user is None
+            session.revoked_at is not None
+            or session.expires_at <= now
+            or session.impersonator_id is not None
             or (user.status or "active") != "active"
             or (user.role or "user") not in STAFF_ROLES
         ):
@@ -599,13 +610,11 @@ def get_current_admin_user(request: Request) -> User:
                 detail=SESSION_EXPIRED_DETAIL,
                 headers={"WWW-Authenticate": "Cookie"},
             )
-        if settings.admin_require_mfa:
-            mfa = db.get(UserMfa, user.id)
-            if mfa is None or not mfa.enabled:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Two-factor authentication must be enabled to access the Admin Console.",
-                )
+        if settings.admin_require_mfa and not bool(mfa_enabled):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Two-factor authentication must be enabled to access the Admin Console.",
+            )
         if user.last_active_at is None or (now - user.last_active_at).total_seconds() >= 60:
             user.last_active_at = now
             db.commit()

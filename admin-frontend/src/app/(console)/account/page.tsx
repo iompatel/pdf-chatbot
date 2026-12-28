@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { Check, Copy, KeyRound, Loader2, ShieldCheck } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Copy, KeyRound, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import { useAuth, useToast } from "@/components/AdminProviders";
 import {
   changeAdminPassword,
@@ -18,6 +18,8 @@ export default function AdminAccountPage() {
     required: boolean;
     remaining_recovery_codes: number;
   } | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [statusError, setStatusError] = useState<string | null>(null);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -29,17 +31,36 @@ export default function AdminAccountPage() {
   const [rcBusy, setRcBusy] = useState(false);
   const [newCodes, setNewCodes] = useState<string[] | null>(null);
   const [copied, setCopied] = useState(false);
+  const statusReqIdRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadStatus = () => {
-    getAdminMfaStatus().then(setMfaStatus).catch(() => {});
-  };
+  const loadStatus = useCallback(async (fresh = false) => {
+    const reqId = ++statusReqIdRef.current;
+    setStatusLoading(true);
+    setStatusError(null);
+    try {
+      const res = await getAdminMfaStatus({ fresh });
+      if (reqId === statusReqIdRef.current) setMfaStatus(res);
+    } catch (err) {
+      if (reqId === statusReqIdRef.current) {
+        setStatusError((err as Error).message || "Could not load 2FA status.");
+      }
+    } finally {
+      if (reqId === statusReqIdRef.current) setStatusLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    loadStatus();
-  }, []);
+    void loadStatus(false);
+    return () => {
+      statusReqIdRef.current += 1;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, [loadStatus]);
 
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pwBusy) return;
     setPwBusy(true);
     try {
       await changeAdminPassword({
@@ -60,13 +81,14 @@ export default function AdminAccountPage() {
 
   const handleRegenerateCodes = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (rcBusy) return;
     setRcBusy(true);
     try {
       const res = await regenerateAdminRecoveryCodes(rcPassword, rcMfaCode.trim());
       setNewCodes(res.recovery_codes);
       setRcPassword("");
       setRcMfaCode("");
-      loadStatus();
+      void loadStatus(true);
       toast("Recovery codes regenerated.", "success");
     } catch (err) {
       toast((err as Error).message || "Could not regenerate codes.", "error");
@@ -85,16 +107,38 @@ export default function AdminAccountPage() {
       </div>
 
       <div className="rounded-2xl border border-[var(--separator)] bg-[var(--bg-surface)] p-5">
-        <div className="flex items-center gap-3">
-          <ShieldCheck className="h-5 w-5 text-[var(--success)]" />
-          <div>
-            <p className="text-[14.5px] font-semibold">
-              Two-factor authentication: {mfaStatus?.enabled ? "Enabled" : "Loading…"}
-            </p>
-            <p className="text-[12.5px] text-[var(--text-secondary)]">
-              Remaining recovery codes: {mfaStatus?.remaining_recovery_codes ?? "—"} · Session TTL: 8h max
-            </p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <ShieldCheck className="h-5 w-5 text-[var(--success)]" />
+            <div>
+              <p className="text-[14.5px] font-semibold">
+                Two-factor authentication:{" "}
+                {statusLoading
+                  ? "Loading…"
+                  : statusError
+                    ? "Unavailable"
+                    : mfaStatus?.enabled
+                      ? "Enabled"
+                      : "Disabled"}
+              </p>
+              <p className="text-[12.5px] text-[var(--text-secondary)]">
+                {statusError
+                  ? statusError
+                  : `Remaining recovery codes: ${mfaStatus?.remaining_recovery_codes ?? "—"} · Session TTL: 8h max`}
+              </p>
+            </div>
           </div>
+          {statusError ? (
+            <button
+              type="button"
+              disabled={statusLoading}
+              onClick={() => void loadStatus(true)}
+              className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold disabled:opacity-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -185,7 +229,8 @@ export default function AdminAccountPage() {
                   try {
                     await navigator.clipboard.writeText(newCodes.join("\n"));
                     setCopied(true);
-                    setTimeout(() => setCopied(false), 1800);
+                    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                    copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
                   } catch {
                     // ignore
                   }

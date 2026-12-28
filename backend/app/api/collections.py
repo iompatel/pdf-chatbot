@@ -33,6 +33,11 @@ def _validate_parent(db: Session, user_id: str, parent_id: str | None, *, self_i
     if parent is None or parent.user_id != user_id:
         raise HTTPException(status_code=404, detail="Parent collection not found.")
     if self_id:
+        parent_map = dict(
+            db.execute(
+                select(Collection.id, Collection.parent_id).where(Collection.user_id == user_id)
+            ).all()
+        )
         cursor: str | None = cleaned
         seen: set[str] = set()
         while cursor:
@@ -41,10 +46,9 @@ def _validate_parent(db: Session, user_id: str, parent_id: str | None, *, self_i
             if cursor in seen:
                 raise HTTPException(status_code=422, detail="That parent collection creates a cycle.")
             seen.add(cursor)
-            node = db.get(Collection, cursor)
-            if node is None:
+            if cursor not in parent_map:
                 break
-            cursor = node.parent_id
+            cursor = parent_map[cursor]
     return cleaned
 
 

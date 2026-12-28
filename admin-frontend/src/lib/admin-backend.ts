@@ -1,4 +1,4 @@
-import { apiFetch, ApiError } from "@/lib/admin-api";
+import { apiFetch, ApiError, clearAdminCache } from "@/lib/admin-api";
 import { canAccessAdminPath } from "@/lib/permissions";
 import type {
   AdminEmbeddingStatus,
@@ -86,8 +86,16 @@ export async function adminMfaEnable(setupToken: string, code: string): Promise<
   return { user: normalizeUser(data.user) };
 }
 
+export interface AdminReadOptions {
+  fresh?: boolean;
+}
+
 export async function adminLogout(): Promise<void> {
-  await apiFetch(`${API}/auth/logout`, { method: "POST" });
+  try {
+    await apiFetch(`${API}/auth/logout`, { method: "POST" });
+  } finally {
+    clearAdminCache();
+  }
 }
 
 export async function getAdminMe(): Promise<{ user: User; mfa_enabled: boolean; remaining_recovery_codes: number }> {
@@ -103,12 +111,12 @@ export async function getAdminMe(): Promise<{ user: User; mfa_enabled: boolean; 
   };
 }
 
-export async function getAdminMfaStatus(): Promise<{
+export async function getAdminMfaStatus(options?: AdminReadOptions): Promise<{
   enabled: boolean;
   required: boolean;
   remaining_recovery_codes: number;
 }> {
-  return apiFetch(`${API}/auth/mfa/status`);
+  return apiFetch(`${API}/auth/mfa/status`, options?.fresh ? { bypassCache: true } : undefined);
 }
 
 export async function regenerateAdminRecoveryCodes(
@@ -135,8 +143,13 @@ export async function changeAdminPassword(payload: {
 
 /* ------------------------------------------------------------------ admin console APIs */
 
-export async function listFeatureFlags(): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/feature-flags`);
+export async function listFeatureFlags(
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/feature-flags`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function setFeatureFlag(key: string, enabled: boolean): Promise<void> {
@@ -157,30 +170,48 @@ export async function setFeatureFlag(key: string, enabled: boolean): Promise<voi
   }
 }
 
-export async function listAdminDocuments(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
+export async function listAdminDocuments(
+  search?: string,
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
   const sp = new URLSearchParams({ limit: "100" });
   if (search?.trim()) sp.set("search", search.trim());
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/documents?${sp.toString()}`);
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/documents?${sp.toString()}`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function deleteAdminDocument(id: string): Promise<void> {
   await apiFetch(`${API}/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function listAdminCollections(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
+export async function listAdminCollections(
+  search?: string,
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
   const sp = new URLSearchParams({ limit: "100" });
   if (search?.trim()) sp.set("search", search.trim());
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/collections?${sp.toString()}`);
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/collections?${sp.toString()}`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function deleteAdminCollection(id: string): Promise<void> {
   await apiFetch(`${API}/collections/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function listAdminJobs(status = "all"): Promise<{ items: Array<Record<string, unknown>> }> {
+export async function listAdminJobs(
+  status = "all",
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
   const sp = new URLSearchParams({ limit: "100" });
   if (status && status !== "all") sp.set("status", status);
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/jobs?${sp.toString()}`);
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/jobs?${sp.toString()}`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function adminJobAction(jobId: string, action: "retry" | "cancel"): Promise<void> {
@@ -191,16 +222,28 @@ export async function adminRetryFailedJobs(): Promise<{ queued: number }> {
   return apiFetch<{ queued: number }>(`${API}/jobs/retry-failed`, { method: "POST" });
 }
 
-export async function listAdminAuditLogs(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
+export async function listAdminAuditLogs(
+  search?: string,
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
   const sp = new URLSearchParams({ limit: "100" });
   if (search?.trim()) sp.set("search", search.trim());
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/audit-logs?${sp.toString()}`);
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/audit-logs?${sp.toString()}`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
-export async function listAdminSessions(search?: string): Promise<{ items: Array<Record<string, unknown>> }> {
+export async function listAdminSessions(
+  search?: string,
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
   const sp = new URLSearchParams({ limit: "100" });
   if (search?.trim()) sp.set("search", search.trim());
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/sessions?${sp.toString()}`);
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/sessions?${sp.toString()}`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function revokeAdminSession(id: string): Promise<void> {
@@ -243,20 +286,35 @@ export async function impersonateAdminUser(id: string): Promise<Record<string, u
   return apiFetch<Record<string, unknown>>(`${API}/users/${encodeURIComponent(id)}/impersonate`, { method: "POST" });
 }
 
-export async function listAdminSettings(): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/settings`);
+export async function listAdminSettings(
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/settings`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function updateAdminSettings(values: Record<string, unknown>): Promise<void> {
   await apiFetch(`${API}/settings`, { method: "PATCH", body: JSON.stringify({ values }) });
 }
 
-export async function listAdminPlans(): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/plans`);
+export async function listAdminPlans(
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/plans`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
-export async function listAdminAnnouncements(): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/announcements`);
+export async function listAdminAnnouncements(
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/announcements`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function createAdminAnnouncement(payload: { title: string; body: string; severity?: string }): Promise<void> {
@@ -267,8 +325,13 @@ export async function deleteAdminAnnouncement(id: string): Promise<void> {
   await apiFetch(`${API}/announcements/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function listAdminFeedback(): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/feedback`);
+export async function listAdminFeedback(
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/feedback`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function updateAdminFeedback(messageId: string, status: string, adminNote?: string): Promise<void> {
@@ -278,8 +341,13 @@ export async function updateAdminFeedback(messageId: string, status: string, adm
   });
 }
 
-export async function listPromptTemplates(): Promise<{ items: Array<Record<string, unknown>> }> {
-  return apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/prompt-templates`);
+export async function listPromptTemplates(
+  options?: AdminReadOptions,
+): Promise<{ items: Array<Record<string, unknown>> }> {
+  return apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/prompt-templates`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
 }
 
 export async function createPromptTemplate(payload: { slug: string; title: string; category?: string; body: string }): Promise<void> {
@@ -298,8 +366,12 @@ export async function testProvider(kind: "llm" | "embedding" | "ocr"): Promise<R
 }
 
 export async function getAdminOverview(
-  roleOrOptions?: UserRole | null | { includeAnalytics?: boolean },
+  roleOrOptions?: UserRole | null | { includeAnalytics?: boolean; fresh?: boolean },
 ): Promise<AdminOverview> {
+  const fetchInit =
+    roleOrOptions && typeof roleOrOptions === "object" && roleOrOptions.fresh
+      ? { bypassCache: true }
+      : undefined;
   const includeAnalytics =
     typeof roleOrOptions === "string"
       ? canAccessAdminPath(roleOrOptions, "/ai")
@@ -310,18 +382,20 @@ export async function getAdminOverview(
           : false;
   const emptySeries = Promise.resolve({ points: [] as Array<{ date: string; value: number }> });
   const [overview, queriesRes, quizzesRes, jobsRes] = await Promise.all([
-    apiFetch<Record<string, any>>(`${API}/overview`),
+    apiFetch<Record<string, any>>(`${API}/overview`, fetchInit),
     includeAnalytics
       ? apiFetch<{ points: Array<{ date: string; value: number }> }>(
           `${API}/analytics/timeseries?metric=messages&range=7d`,
+          fetchInit,
         ).catch(() => ({ points: [] }))
       : emptySeries,
     includeAnalytics
       ? apiFetch<{ points: Array<{ date: string; value: number }> }>(
           `${API}/analytics/timeseries?metric=quizzes_generated&range=7d`,
+          fetchInit,
         ).catch(() => ({ points: [] }))
       : emptySeries,
-    apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/jobs?limit=5`).catch(() => ({ items: [] })),
+    apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/jobs?limit=5`, fetchInit).catch(() => ({ items: [] })),
   ]);
   const byDate = new Map<string, { day: string; queries: number; quizzes: number }>();
   for (const point of queriesRes.points || []) {
@@ -374,11 +448,18 @@ export async function getAdminOverview(
   };
 }
 
-export async function listAdminUsers(search?: string, filterBy = "all"): Promise<{ users: AdminUserRow[] }> {
+export async function listAdminUsers(
+  search?: string,
+  filterBy = "all",
+  options?: AdminReadOptions,
+): Promise<{ users: AdminUserRow[] }> {
   const sp = new URLSearchParams();
   if (search?.trim()) sp.set("search", search.trim());
   sp.set("limit", "200");
-  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/users?${sp.toString()}`);
+  const data = await apiFetch<{ items: Array<Record<string, unknown>> }>(
+    `${API}/users?${sp.toString()}`,
+    options?.fresh ? { bypassCache: true } : undefined,
+  );
   const rows: AdminUserRow[] = (data.items || []).map((item) => {
     const roleRaw = String(item.role || "user");
     const role: UserRole = ["user", "moderator", "admin", "super_admin"].includes(roleRaw)
@@ -452,15 +533,16 @@ function settingsMap(items: Array<Record<string, unknown>>): Record<string, unkn
   return map;
 }
 
-export async function getAdminSystem(): Promise<AdminSystemData> {
+export async function getAdminSystem(options?: AdminReadOptions): Promise<AdminSystemData> {
+  const fetchInit = options?.fresh ? { bypassCache: true } : undefined;
   const [settingsRes, logsRes, healthRes] = await Promise.all([
-    apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/settings`),
-    apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/audit-logs?limit=6`).catch(() => ({ items: [] })),
+    apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/settings`, fetchInit),
+    apiFetch<{ items: Array<Record<string, unknown>> }>(`${API}/audit-logs?limit=6`, fetchInit).catch(() => ({ items: [] })),
     apiFetch<{
       embeddings?: AdminEmbeddingStatus;
       reranker?: AdminRerankerStatus | null;
       system?: { ocr_enabled?: boolean; llm_enabled?: boolean; ai_mode?: string };
-    }>(`${API}/system/health-detail`).catch(() => null),
+    }>(`${API}/system/health-detail`, fetchInit).catch(() => null),
   ]);
   const map = settingsMap(settingsRes.items || []);
   const llmModel = String(map.llm_model || "").trim();

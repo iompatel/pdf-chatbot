@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "motion/react";
 import { ArrowLeft, CheckCircle2, Loader2 } from "lucide-react";
@@ -15,9 +15,12 @@ export default function ForgotPasswordPage() {
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
 
   const handleRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -35,12 +38,15 @@ export default function ForgotPasswordPage() {
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };
 
   const handleReset = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setLoading(true);
     setError(null);
     try {
@@ -52,6 +58,7 @@ export default function ForgotPasswordPage() {
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      submittingRef.current = false;
       setLoading(false);
     }
   };

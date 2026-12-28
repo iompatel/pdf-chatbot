@@ -10,7 +10,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -469,29 +469,30 @@ def reindex_stale_embeddings(
     """Queue re-indexing for every ready document whose vectors use another embedding spec."""
     enforce_rate_limit(request, "admin:embeddings:reindex", 10, 3600, suffix=actor.id)
     active_model = get_embedder().model_id
-    stale_chunk_docs = select(DocumentChunk.document_id).where(
-        or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
+    has_stale_chunk = exists().where(
+        DocumentChunk.document_id == Document.id,
+        or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model),
     )
     stale_filter = or_(
         Document.embedding_model.is_(None),
         Document.embedding_model != active_model,
-        Document.id.in_(stale_chunk_docs),
+        has_stale_chunk,
     )
     visibility = manageable_owner_clause(actor, Document.user_id)
-    stmt = select(Document).where(
+    stmt = select(Document.id, Document.status, Document.requires_password).where(
         Document.status == "ready",
         stale_filter,
     )
     if visibility is not None:
         stmt = stmt.where(visibility)
-    docs = list(db.scalars(stmt.order_by(Document.created_at.asc())).all())
+    docs = db.execute(stmt.order_by(Document.created_at.asc())).all()
     to_enqueue: list[str] = []
     skipped = 0
-    for doc in docs:
-        if doc.status in PROCESSING_STATUSES or doc.requires_password:
+    for doc_id, doc_status, requires_password in docs:
+        if doc_status in PROCESSING_STATUSES or requires_password:
             skipped += 1
             continue
-        to_enqueue.append(doc.id)
+        to_enqueue.append(doc_id)
     record_audit(
         db,
         actor=actor,
@@ -570,48 +571,81 @@ def list_feedback(
     db: Session = Depends(get_db),
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
-    stmt = (
-        select(Message, User, FeedbackReview)
-        .join(User, User.id == Message.user_id)
-        .outerjoin(FeedbackReview, FeedbackReview.message_id == Message.id)
-    )
+    filters = []
     visibility = manageable_owner_clause(actor, Message.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if kind == "thumbs_down":
-        stmt = stmt.where(Message.feedback == -1)
+        filters.append(Message.feedback == -1)
     elif kind == "thumbs_up":
-        stmt = stmt.where(Message.feedback == 1)
+        filters.append(Message.feedback == 1)
     elif kind == "low_confidence":
-        stmt = stmt.where(Message.low_confidence.is_(True))
+        filters.append(Message.low_confidence.is_(True))
     else:
-        stmt = stmt.where(or_(Message.feedback.is_not(None), Message.low_confidence.is_(True)))
-    if status_filter and status_filter not in {"all", ""}:
+        filters.append(or_(Message.feedback.is_not(None), Message.low_confidence.is_(True)))
+    need_review_join = bool(status_filter and status_filter not in {"all", ""})
+    if need_review_join:
         if status_filter == "open":
-            stmt = stmt.where(or_(FeedbackReview.status.is_(None), FeedbackReview.status == "open"))
+            filters.append(or_(FeedbackReview.status.is_(None), FeedbackReview.status == "open"))
         else:
-            stmt = stmt.where(FeedbackReview.status == status_filter)
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+            filters.append(FeedbackReview.status == status_filter)
+    count_stmt = select(func.count(Message.id)).join(User, User.id == Message.user_id)
+    if need_review_join:
+        count_stmt = count_stmt.outerjoin(FeedbackReview, FeedbackReview.message_id == Message.id)
+    total = int(db.scalar(count_stmt.where(*filters)) or 0)
     rows = db.execute(
-        stmt.order_by(Message.created_at.desc()).limit(limit).offset(offset)
-    ).all()
-    items = []
-    for message, owner, review in rows:
-        items.append(
-            {
-                "message_id": message.id,
-                "conversation_id": message.conversation_id,
-                "user": {"id": owner.id, "email": owner.email, "full_name": owner.full_name},
-                "content": message.content[:600],
-                "feedback": message.feedback,
-                "low_confidence": message.low_confidence,
-                "created_at": iso(message.created_at),
-                "grounding": message.grounding_json,
-                "review_status": (review.status if review else "open"),
-                "admin_note": review.admin_note if review else None,
-                "review_updated_at": iso(review.updated_at) if review else None,
-            }
+        select(
+            Message.id,
+            Message.conversation_id,
+            func.substr(Message.content, 1, 600),
+            Message.feedback,
+            Message.low_confidence,
+            Message.created_at,
+            Message.grounding_json,
+            User.id,
+            User.email,
+            User.full_name,
+            FeedbackReview.status,
+            FeedbackReview.admin_note,
+            FeedbackReview.updated_at,
         )
+        .join(User, User.id == Message.user_id)
+        .outerjoin(FeedbackReview, FeedbackReview.message_id == Message.id)
+        .where(*filters)
+        .order_by(Message.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    items = [
+        {
+            "message_id": msg_id,
+            "conversation_id": conv_id,
+            "user": {"id": owner_id, "email": owner_email, "full_name": owner_name},
+            "content": content_preview,
+            "feedback": feedback,
+            "low_confidence": low_confidence,
+            "created_at": iso(created_at),
+            "grounding": grounding,
+            "review_status": (review_status if review_status else "open"),
+            "admin_note": admin_note,
+            "review_updated_at": iso(review_updated_at),
+        }
+        for (
+            msg_id,
+            conv_id,
+            content_preview,
+            feedback,
+            low_confidence,
+            created_at,
+            grounding,
+            owner_id,
+            owner_email,
+            owner_name,
+            review_status,
+            admin_note,
+            review_updated_at,
+        ) in rows
+    ]
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -845,10 +879,10 @@ def analytics_top_users(
     )
     value_expr = agg.label("value")
     rows = db.execute(
-        select(User, value_expr)
+        select(User.id, User.email, User.full_name, User.role, value_expr)
         .join(UsageDaily, UsageDaily.user_id == User.id)
         .where(UsageDaily.date >= start)
-        .group_by(User.id)
+        .group_by(User.id, User.email, User.full_name, User.role)
         .order_by(value_expr.desc())
         .limit(limit)
     ).all()
@@ -857,10 +891,10 @@ def analytics_top_users(
         "range": range_value,
         "items": [
             {
-                "user": {"id": user.id, "email": user.email, "full_name": user.full_name, "role": user.role},
+                "user": {"id": uid, "email": email, "full_name": full_name, "role": role},
                 "value": round(float(value or 0), 2) if key == "avg_latency_ms" else int(value or 0),
             }
-            for user, value in rows
+            for uid, email, full_name, role, value in rows
         ],
     }
 
@@ -891,25 +925,61 @@ def system_health_detail(
             if path.exists():
                 db_size = path.stat().st_size
     active_model = get_embedder().model_id
-    stale_chunks = int(
-        db.scalar(
-            select(func.count(DocumentChunk.id)).where(
-                or_(DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model)
-            )
-        )
-        or 0
+    now = utcnow()
+    stale_chunk_cond = or_(
+        DocumentChunk.embedding_model.is_(None), DocumentChunk.embedding_model != active_model
     )
-    stale_docs = int(
-        db.scalar(
-            select(func.count(Document.id)).where(
-                Document.status == "ready",
-                or_(Document.embedding_model.is_(None), Document.embedding_model != active_model),
-            )
+    chunk_row = db.execute(
+        select(
+            func.count(DocumentChunk.id),
+            func.coalesce(func.sum(case((stale_chunk_cond, 1), else_=0)), 0),
         )
-        or 0
+    ).one()
+    chunks_count = int(chunk_row[0] or 0)
+    stale_chunks = int(chunk_row[1] or 0)
+
+    stale_doc_cond = (Document.status == "ready") & or_(
+        Document.embedding_model.is_(None), Document.embedding_model != active_model
     )
-    used_bytes = int(db.scalar(select(func.coalesce(func.sum(Document.size_bytes), 0))) or 0)
-    quota_bytes = int(db.scalar(select(func.coalesce(func.sum(User.storage_quota_b), 0))) or 0)
+    doc_row = db.execute(
+        select(
+            func.count(Document.id),
+            func.coalesce(func.sum(case((stale_doc_cond, 1), else_=0)), 0),
+            func.coalesce(func.sum(Document.size_bytes), 0),
+        )
+    ).one()
+    documents_count = int(doc_row[0] or 0)
+    stale_docs = int(doc_row[1] or 0)
+    used_bytes = int(doc_row[2] or 0)
+
+    user_row = db.execute(
+        select(func.count(User.id), func.coalesce(func.sum(User.storage_quota_b), 0))
+    ).one()
+    users_count = int(user_row[0] or 0)
+    quota_bytes = int(user_row[1] or 0)
+
+    msg_row = db.execute(
+        select(
+            func.count(func.distinct(Message.conversation_id)),
+            func.count(Message.id),
+        )
+    ).one()
+    conversations_count = int(msg_row[0] or 0)
+    messages_count = int(msg_row[1] or 0)
+
+    other_row = db.execute(
+        select(
+            select(func.count(QuizAttempt.id)).scalar_subquery(),
+            select(func.count(IngestionJob.id))
+            .where(IngestionJob.status == "failed")
+            .scalar_subquery(),
+            select(func.count(AuditLog.id)).scalar_subquery(),
+            select(func.count(UserSession.id))
+            .where(UserSession.revoked_at.is_(None), UserSession.expires_at > now)
+            .scalar_subquery(),
+        )
+    ).one()
+
     file_count = 0
     if is_super and isinstance(storage, LocalStorage) and storage.base_dir.exists():
         # Cap directory walk so diagnostics stay responsive on very large local volumes.
@@ -919,24 +989,15 @@ def system_health_detail(
             if p.is_file():
                 file_count += 1
     counts = {
-        "users": int(db.scalar(select(func.count(User.id))) or 0),
-        "documents": int(db.scalar(select(func.count(Document.id))) or 0),
-        "chunks": int(db.scalar(select(func.count(DocumentChunk.id))) or 0),
-        "conversations": int(db.scalar(select(func.count(func.distinct(Message.conversation_id)))) or 0),
-        "messages": int(db.scalar(select(func.count(Message.id))) or 0),
-        "quizzes": int(db.scalar(select(func.count(QuizAttempt.id))) or 0),
-        "failed_jobs": int(
-            db.scalar(select(func.count(IngestionJob.id)).where(IngestionJob.status == "failed")) or 0
-        ),
-        "audit_logs": int(db.scalar(select(func.count(AuditLog.id))) or 0),
-        "active_sessions": int(
-            db.scalar(
-                select(func.count(UserSession.id)).where(
-                    UserSession.revoked_at.is_(None), UserSession.expires_at > utcnow()
-                )
-            )
-            or 0
-        ),
+        "users": users_count,
+        "documents": documents_count,
+        "chunks": chunks_count,
+        "conversations": conversations_count,
+        "messages": messages_count,
+        "quizzes": int(other_row[0] or 0),
+        "failed_jobs": int(other_row[1] or 0),
+        "audit_logs": int(other_row[2] or 0),
+        "active_sessions": int(other_row[3] or 0),
     }
     effective = get_effective_settings(db)
     safe_settings: dict[str, Any] = {}

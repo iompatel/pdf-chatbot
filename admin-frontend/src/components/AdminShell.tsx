@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useCallback, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -35,8 +35,23 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, logout } = useAuth();
+  const [signingOut, setSigningOut] = useState(false);
 
-  const visibleNav = ADMIN_NAV.filter((item) => canAccessAdminPath(user?.role, item.href));
+  const visibleNav = useMemo(
+    () => ADMIN_NAV.filter((item) => canAccessAdminPath(user?.role, item.href)),
+    [user?.role],
+  );
+
+  const handleSignOut = useCallback(async () => {
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      await logout();
+      router.replace("/login");
+    } finally {
+      setSigningOut(false);
+    }
+  }, [logout, router, signingOut]);
 
   return (
     <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -91,14 +106,12 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
             <ThemeToggle />
             <button
               type="button"
-              onClick={async () => {
-                await logout();
-                router.replace("/login");
-              }}
-              className="flex items-center gap-1.5 rounded-xl border border-[var(--separator)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-secondary)] hover:text-[var(--danger)]"
+              disabled={signingOut}
+              onClick={() => void handleSignOut()}
+              className="flex items-center gap-1.5 rounded-xl border border-[var(--separator)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-secondary)] hover:text-[var(--danger)] disabled:opacity-50"
             >
               <LogOut className="h-3.5 w-3.5" />
-              Sign out
+              {signingOut ? "Signing out…" : "Sign out"}
             </button>
           </div>
         </div>
@@ -114,11 +127,9 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
             <ThemeToggle />
             <button
               type="button"
-              onClick={async () => {
-                await logout();
-                router.replace("/login");
-              }}
-              className="rounded-lg p-1.5 text-[var(--text-secondary)]"
+              disabled={signingOut}
+              onClick={() => void handleSignOut()}
+              className="rounded-lg p-1.5 text-[var(--text-secondary)] disabled:opacity-50"
               aria-label="Sign out"
             >
               <LogOut className="h-4 w-4" />

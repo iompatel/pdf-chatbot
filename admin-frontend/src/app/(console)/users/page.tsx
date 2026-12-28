@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Check, Copy, Plus, Search, UserCog, X } from "lucide-react";
+import { Check, Copy, Plus, RefreshCw, Search, UserCog, X } from "lucide-react";
 import { useAuth, useToast } from "@/components/AdminProviders";
 import { ModalSheet, PromptDialog } from "@/components/ui/primitives";
 import {
@@ -36,10 +36,12 @@ export default function AdminUsersPage() {
   const { user, refreshUser } = useAuth();
   const actorRole = user?.role || "user";
   const canManage = canManageUsers(actorRole);
-  const roles = grantableRoles(actorRole);
+  const roles = useMemo(() => grantableRoles(actorRole), [actorRole]);
   const canImpersonate = canImpersonateUsers(actorRole);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [q, setQ] = useState("");
   const [filterBy, setFilterBy] = useState("all");
   const [editUser, setEditUser] = useState<AdminUserRow | null>(null);
@@ -55,25 +57,44 @@ export default function AdminUsersPage() {
   const [creatingUser, setCreatingUser] = useState(false);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const loadReqIdRef = useRef(0);
+  const didMountRef = useRef(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (fresh = false) => {
     const reqId = ++loadReqIdRef.current;
+    if (fresh) setRefreshing(true);
     try {
-      const res = await listAdminUsers(q.trim(), "all");
+      const res = await listAdminUsers(q.trim(), "all", fresh ? { fresh: true } : undefined);
       if (reqId !== loadReqIdRef.current) return;
       setUsers(res.users);
+      setLoadError(null);
     } catch (err) {
       if (reqId !== loadReqIdRef.current) return;
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Failed to load users.";
+      setLoadError(msg);
+      toast(msg, "error");
     } finally {
-      if (reqId === loadReqIdRef.current) setLoading(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, [q, toast]);
 
   useEffect(() => {
-    const t = setTimeout(load, 120);
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      void load(false);
+      return;
+    }
+    const t = setTimeout(() => void load(false), 250);
     return () => clearTimeout(t);
   }, [load]);
+
+  useEffect(() => {
+    return () => {
+      loadReqIdRef.current += 1;
+    };
+  }, []);
 
   const filteredUsers = useMemo(() => {
     if (filterBy === "users") return users.filter((u) => u.role === "user");
@@ -249,11 +270,22 @@ export default function AdminUsersPage() {
             Manage accounts, storage quotas per tenant, roles, and active sessions.
           </p>
         </div>
-        {canManage ? (
-          <button onClick={() => setCreateOpen(true)} className="ios-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px]">
-            <Plus className="h-4 w-4" /> New user
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={loading || refreshing}
+            onClick={() => void load(true)}
+            className="ios-btn-secondary inline-flex items-center gap-1.5 rounded-full px-3.5 py-2 text-[13px] font-semibold disabled:opacity-50"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
+            Refresh
           </button>
-        ) : null}
+          {canManage ? (
+            <button onClick={() => setCreateOpen(true)} className="ios-btn-primary inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-[13px]">
+              <Plus className="h-4 w-4" /> New user
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {tempPassword ? (
@@ -353,7 +385,21 @@ export default function AdminUsersPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--separator)] text-[13.5px]">
-            {loading ? (
+            {loadError ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-8 text-center space-y-2.5">
+                  <p className="text-[13px] font-semibold text-[var(--danger)]">{loadError}</p>
+                  <button
+                    type="button"
+                    disabled={loading || refreshing}
+                    onClick={() => void load(true)}
+                    className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold disabled:opacity-50"
+                  >
+                    Retry
+                  </button>
+                </td>
+              </tr>
+            ) : loading ? (
               <tr>
                 <td colSpan={6} className="px-4 py-8 text-center text-[13px] text-[var(--text-tertiary)]">
                   Loading users…

@@ -292,13 +292,16 @@ def _view_share(
         if not verify_password(password, link.password_hash):
             raise HTTPException(status_code=401, detail="invalid_password")
     payload = _sharable_payload(db, link)
-    db.execute(
-        update(ShareLink)
-        .where(ShareLink.id == link.id)
-        .values(view_count=ShareLink.view_count + 1)
+    view_count = int(
+        db.scalar(
+            update(ShareLink)
+            .where(ShareLink.id == link.id)
+            .values(view_count=ShareLink.view_count + 1)
+            .returning(ShareLink.view_count)
+        )
+        or 0
     )
     db.commit()
-    view_count = int(db.scalar(select(ShareLink.view_count).where(ShareLink.id == link.id)) or 0)
     return {
         "resource": payload,
         "view_count": view_count,

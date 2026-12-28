@@ -125,7 +125,13 @@ def collection_out(
     }
 
 
-def document_out(document: Document, *, collection_name: str | None = None) -> dict[str, Any]:
+def document_out(
+    document: Document,
+    *,
+    collection_name: str | None = None,
+    api_prefix: str | None = None,
+) -> dict[str, Any]:
+    prefix = api_prefix.rstrip("/") if api_prefix is not None else get_settings().api_prefix.rstrip("/")
     return {
         "id": document.id,
         "title": document.title,
@@ -151,7 +157,7 @@ def document_out(document: Document, *, collection_name: str | None = None) -> d
         "insights_json": document.insights_json or {},
         "starter_questions": list(document.starter_questions or []),
         "workspace_id": document.workspace_id,
-        "file_url": f"{get_settings().api_prefix.rstrip('/')}/documents/{document.id}/file",
+        "file_url": f"{prefix}/documents/{document.id}/file",
         "created_at": iso(document.created_at),
         "updated_at": iso(document.updated_at),
     }

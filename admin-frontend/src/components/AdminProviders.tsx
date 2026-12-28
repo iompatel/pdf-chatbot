@@ -1,6 +1,6 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import {
   ApiError,
@@ -69,6 +69,7 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const reqIdRef = useRef(0);
   const lastForbiddenRef = useRef(0);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
 
   const applyTheme = useCallback((mode: ThemeMode) => {
     const prefersDark =
@@ -99,12 +100,33 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
     [applyTheme],
   );
 
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   const toast = useCallback((title: string, kind: ToastKind = "info") => {
     const id = `${Date.now()}-${Math.random()}`;
     setToasts((prev) => [...prev.slice(-3), { id, title, kind }]);
-    window.setTimeout(() => {
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3400);
+    toastTimersRef.current.set(id, timer);
+  }, []);
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
   }, []);
 
   const completeLogin = useCallback((signedIn: User, mfa = true) => {
@@ -183,12 +205,20 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
     setMfaEnabled(false);
   }, []);
 
+  const themeValue = useMemo(
+    () => ({ theme, resolvedTheme, setTheme }),
+    [theme, resolvedTheme, setTheme],
+  );
+  const toastValue = useMemo(() => ({ toast }), [toast]);
+  const authValue = useMemo(
+    () => ({ user, mfaEnabled, loading, refreshUser, completeLogin, setUser, logout }),
+    [user, mfaEnabled, loading, refreshUser, completeLogin, logout],
+  );
+
   return (
-    <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme }}>
-      <ToastContext.Provider value={{ toast }}>
-        <AuthContext.Provider
-          value={{ user, mfaEnabled, loading, refreshUser, completeLogin, setUser, logout }}
-        >
+    <ThemeContext.Provider value={themeValue}>
+      <ToastContext.Provider value={toastValue}>
+        <AuthContext.Provider value={authValue}>
           {children}
           {toasts.length > 0 && (
             <div className="pointer-events-none fixed bottom-5 right-5 z-[100] flex flex-col gap-2">
@@ -208,7 +238,7 @@ export function AdminProviders({ children }: { children: React.ReactNode }) {
                   <button
                     type="button"
                     aria-label="Dismiss"
-                    onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+                    onClick={() => dismissToast(t.id)}
                     className="ml-1 text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
                   >
                     <X className="h-3.5 w-3.5" />

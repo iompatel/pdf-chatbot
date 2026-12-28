@@ -575,14 +575,14 @@ def forgot_password(
 
     now = utcnow()
     # Invalidate any older unused reset tokens for this account.
-    previous = db.scalars(
-        select(PasswordResetToken).where(
+    db.execute(
+        update(PasswordResetToken)
+        .where(
             PasswordResetToken.user_id == user.id,
             PasswordResetToken.used_at.is_(None),
         )
-    ).all()
-    for old in previous:
-        old.used_at = now
+        .values(used_at=now)
+    )
 
     token = generate_token(32)
     db.add(
@@ -668,14 +668,14 @@ def request_email_verification(
     if user.email_verified:
         return {"message": "Your email address is already verified.", "email_verified": True}
     now = utcnow()
-    previous = db.scalars(
-        select(EmailVerificationToken).where(
+    db.execute(
+        update(EmailVerificationToken)
+        .where(
             EmailVerificationToken.user_id == user.id,
             EmailVerificationToken.used_at.is_(None),
         )
-    ).all()
-    for row in previous:
-        row.used_at = now
+        .values(used_at=now)
+    )
     token = generate_token(32)
     db.add(
         EmailVerificationToken(

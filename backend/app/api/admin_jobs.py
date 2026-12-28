@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete as sa_delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
@@ -70,40 +70,84 @@ def admin_list_jobs(
     db: Session = Depends(get_db),
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
-    stmt = (
-        select(IngestionJob, Document, User)
-        .outerjoin(Document, Document.id == IngestionJob.document_id)
-        .outerjoin(User, User.id == IngestionJob.user_id)
-    )
+    filters = []
     visibility = manageable_owner_clause(actor, IngestionJob.user_id)
     if visibility is not None:
-        stmt = stmt.where(visibility)
+        filters.append(visibility)
     if status_filter and status_filter not in {"all", ""}:
         if status_filter == "active":
-            stmt = stmt.where(IngestionJob.status.in_(("queued", "running")))
+            filters.append(IngestionJob.status.in_(("queued", "running")))
         else:
-            stmt = stmt.where(IngestionJob.status == status_filter)
+            filters.append(IngestionJob.status == status_filter)
     if stage:
-        stmt = stmt.where(IngestionJob.stage == stage)
+        filters.append(IngestionJob.stage == stage)
     if owner_id:
-        stmt = stmt.where(IngestionJob.user_id == owner_id)
+        filters.append(IngestionJob.user_id == owner_id)
     if document_id:
-        stmt = stmt.where(IngestionJob.document_id == document_id)
-    if search and search.strip():
+        filters.append(IngestionJob.document_id == document_id)
+    has_search = bool(search and search.strip())
+    if has_search:
         needle = like_pattern(search.strip())
-        stmt = stmt.where(
+        filters.append(
             or_(
                 Document.title.ilike(needle, escape="\\"),
                 Document.original_name.ilike(needle, escape="\\"),
                 User.email.ilike(needle, escape="\\"),
             )
         )
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    count_stmt = select(func.count(IngestionJob.id))
+    if has_search:
+        count_stmt = (
+            count_stmt.outerjoin(Document, Document.id == IngestionJob.document_id)
+            .outerjoin(User, User.id == IngestionJob.user_id)
+        )
+    total = int(db.scalar(count_stmt.where(*filters)) or 0)
     rows = db.execute(
-        stmt.order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc()).limit(limit).offset(offset)
+        select(
+            IngestionJob,
+            Document.title,
+            Document.original_name,
+            Document.status,
+            Document.page_count,
+            User.id,
+            User.email,
+            User.full_name,
+        )
+        .outerjoin(Document, Document.id == IngestionJob.document_id)
+        .outerjoin(User, User.id == IngestionJob.user_id)
+        .where(*filters)
+        .order_by(IngestionJob.created_at.desc(), IngestionJob.id.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
+    items = []
+    for job, doc_title, doc_orig, doc_status, doc_pages, uid, uemail, ufull_name in rows:
+        duration_ms = None
+        if job.started_at and job.finished_at:
+            duration_ms = max(0, int((job.finished_at - job.started_at).total_seconds() * 1000))
+        items.append(
+            {
+                "id": job.id,
+                "document_id": job.document_id,
+                "document_title": doc_title,
+                "document_original_name": doc_orig,
+                "document_status": doc_status,
+                "page_count": doc_pages,
+                "owner": {"id": uid, "email": uemail, "full_name": ufull_name} if uid else None,
+                "owner_id": job.user_id,
+                "stage": job.stage,
+                "status": job.status,
+                "attempts": job.attempts,
+                "progress_pct": job.progress_pct,
+                "error_log": job.error_log,
+                "started_at": iso(job.started_at),
+                "finished_at": iso(job.finished_at),
+                "created_at": iso(job.created_at),
+                "duration_ms": duration_ms,
+            }
+        )
     return {
-        "items": [_job_out(job, doc, owner) for job, doc, owner in rows],
+        "items": items,
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -117,23 +161,25 @@ def admin_retry_failed_jobs(
     actor: User = Depends(require_moderator),
 ) -> dict[str, Any]:
     enforce_rate_limit(request, "admin:jobs:retry", 10, 3600, suffix=actor.id)
-    stmt = select(Document).where(Document.status == "failed", Document.requires_password.is_(False))
+    stmt = select(Document.id, Document.storage_key).where(
+        Document.status == "failed", Document.requires_password.is_(False)
+    )
     visibility = manageable_owner_clause(actor, Document.user_id)
     if visibility is not None:
         stmt = stmt.where(visibility)
-    docs = list(db.scalars(stmt).all())
+    docs = db.execute(stmt).all()
     storage = get_storage()
     to_enqueue: list[str] = []
     skipped = 0
-    for doc in docs:
+    for doc_id, storage_key in docs:
         try:
-            if not storage.exists(doc.storage_key):
+            if not storage.exists(storage_key):
                 skipped += 1
                 continue
         except Exception:
             skipped += 1
             continue
-        to_enqueue.append(doc.id)
+        to_enqueue.append(doc_id)
     record_audit(
         db,
         actor=actor,
@@ -161,17 +207,15 @@ def admin_cleanup_jobs(
     actor: User = Depends(require_admin),
 ) -> dict[str, Any]:
     cutoff = utcnow() - timedelta(days=older_than_days)
-    job_stmt = select(IngestionJob).where(
+    del_stmt = sa_delete(IngestionJob).where(
         IngestionJob.status == "succeeded",
         func.coalesce(IngestionJob.finished_at, IngestionJob.created_at) < cutoff,
     )
     visibility = manageable_owner_clause(actor, IngestionJob.user_id)
     if visibility is not None:
-        job_stmt = job_stmt.where(visibility)
-    jobs = list(db.scalars(job_stmt).all())
-    count = len(jobs)
-    for job in jobs:
-        db.delete(job)
+        del_stmt = del_stmt.where(visibility)
+    result = db.execute(del_stmt)
+    count = int(result.rowcount or 0)
     record_audit(
         db,
         actor=actor,

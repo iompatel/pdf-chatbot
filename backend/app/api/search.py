@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import Text, cast, func, or_, select
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session
 
 from app.api.deps import enforce_rate_limit, get_current_user
 from app.core.db import get_db
@@ -56,108 +56,152 @@ def global_search(
         )
     needle = like_pattern(query_text)
     items: list[dict[str, Any]] = []
+    total_count = 0
 
     if scope in {"all", "docs"}:
+        doc_filter = (
+            accessible_documents_clause(user.id),
+            DocumentChunk.content.ilike(needle, escape="\\"),
+        )
         rows = db.execute(
-            select(DocumentChunk, Document)
-            .options(
-                load_only(
-                    DocumentChunk.id,
-                    DocumentChunk.document_id,
-                    DocumentChunk.page_number,
-                    DocumentChunk.section_title,
-                    DocumentChunk.content,
-                ),
-                load_only(Document.id, Document.title, Document.updated_at),
+            select(
+                DocumentChunk.id,
+                DocumentChunk.page_number,
+                DocumentChunk.section_title,
+                DocumentChunk.content,
+                Document.id,
+                Document.title,
+                Document.updated_at,
             )
             .join(Document, Document.id == DocumentChunk.document_id)
-            .where(
-                accessible_documents_clause(user.id),
-                DocumentChunk.content.ilike(needle, escape="\\"),
-            )
+            .where(*doc_filter)
             .order_by(Document.updated_at.desc())
             .limit(limit)
         ).all()
-        for chunk, doc in rows:
+        for chunk_id, page_number, section_title, content, doc_id, doc_title, doc_updated_at in rows:
             items.append(
                 {
                     "kind": "doc",
-                    "id": chunk.id,
-                    "title": doc.title,
-                    "subtitle": f"Page {chunk.page_number}" + (f" · {chunk.section_title}" if chunk.section_title else ""),
-                    "snippet": _snippet(chunk.content, query_text),
-                    "document_id": doc.id,
-                    "page_number": chunk.page_number,
-                    "section": chunk.section_title,
-                    "created_at": iso(doc.updated_at),
-                    "jump_url": f"/library?doc={doc.id}&page={chunk.page_number}",
+                    "id": chunk_id,
+                    "title": doc_title,
+                    "subtitle": f"Page {page_number}" + (f" · {section_title}" if section_title else ""),
+                    "snippet": _snippet(content, query_text),
+                    "document_id": doc_id,
+                    "page_number": page_number,
+                    "section": section_title,
+                    "created_at": iso(doc_updated_at),
+                    "jump_url": f"/library?doc={doc_id}&page={page_number}",
                 }
+            )
+        if len(rows) < limit:
+            total_count += len(rows)
+        else:
+            total_count += int(
+                db.scalar(
+                    select(func.count(DocumentChunk.id))
+                    .join(Document, Document.id == DocumentChunk.document_id)
+                    .where(*doc_filter)
+                )
+                or 0
             )
 
     if scope in {"all", "chats"}:
+        chat_filter = (
+            Message.user_id == user.id,
+            Conversation.user_id == user.id,
+            Message.content.ilike(needle, escape="\\"),
+        )
         rows = db.execute(
-            select(Message, Conversation)
-            .join(Conversation, Conversation.id == Message.conversation_id)
-            .where(
-                Message.user_id == user.id,
-                Conversation.user_id == user.id,
-                Message.content.ilike(needle, escape="\\"),
+            select(
+                Message.id,
+                Message.role,
+                Message.content,
+                Message.created_at,
+                Conversation.id,
+                Conversation.title,
             )
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(*chat_filter)
             .order_by(Message.created_at.desc())
             .limit(limit)
         ).all()
-        for message, conv in rows:
+        for msg_id, msg_role, msg_content, msg_created_at, conv_id, conv_title in rows:
             items.append(
                 {
                     "kind": "chat",
-                    "id": message.id,
-                    "title": conv.title,
-                    "subtitle": f"{'You' if message.role == 'user' else 'Assistant'} · {iso(message.created_at) or ''}",
-                    "snippet": _snippet(message.content, query_text),
-                    "conversation_id": conv.id,
-                    "message_id": message.id,
-                    "created_at": iso(message.created_at),
-                    "jump_url": f"/chat/{conv.id}",
+                    "id": msg_id,
+                    "title": conv_title,
+                    "subtitle": f"{'You' if msg_role == 'user' else 'Assistant'} · {iso(msg_created_at) or ''}",
+                    "snippet": _snippet(msg_content, query_text),
+                    "conversation_id": conv_id,
+                    "message_id": msg_id,
+                    "created_at": iso(msg_created_at),
+                    "jump_url": f"/chat/{conv_id}",
                 }
+            )
+        if len(rows) < limit:
+            total_count += len(rows)
+        else:
+            total_count += int(
+                db.scalar(
+                    select(func.count(Message.id))
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .where(*chat_filter)
+                )
+                or 0
             )
 
     if scope in {"all", "notes"}:
-        rows = db.scalars(
-            select(SavedNote)
-            .where(
-                SavedNote.user_id == user.id,
-                or_(
-                    SavedNote.title.ilike(needle, escape="\\"),
-                    SavedNote.content.ilike(needle, escape="\\"),
-                ),
+        note_filter = (
+            SavedNote.user_id == user.id,
+            or_(
+                SavedNote.title.ilike(needle, escape="\\"),
+                SavedNote.content.ilike(needle, escape="\\"),
+            ),
+        )
+        rows = db.execute(
+            select(
+                SavedNote.id,
+                SavedNote.title,
+                SavedNote.folder,
+                SavedNote.content,
+                SavedNote.updated_at,
             )
+            .where(*note_filter)
             .order_by(SavedNote.updated_at.desc())
             .limit(limit)
         ).all()
-        for note in rows:
+        for note_id, note_title, note_folder, note_content, note_updated_at in rows:
             items.append(
                 {
                     "kind": "note",
-                    "id": note.id,
-                    "title": note.title or "Saved answer",
-                    "subtitle": f"Saved note{' · ' + note.folder if note.folder else ''}",
-                    "snippet": _snippet(note.content, query_text),
-                    "note_id": note.id,
-                    "created_at": iso(note.updated_at),
-                    "jump_url": f"/saved?note={note.id}",
+                    "id": note_id,
+                    "title": note_title or "Saved answer",
+                    "subtitle": f"Saved note{' · ' + note_folder if note_folder else ''}",
+                    "snippet": _snippet(note_content, query_text),
+                    "note_id": note_id,
+                    "created_at": iso(note_updated_at),
+                    "jump_url": f"/saved?note={note_id}",
                 }
+            )
+        if len(rows) < limit:
+            total_count += len(rows)
+        else:
+            total_count += int(
+                db.scalar(select(func.count(SavedNote.id)).where(*note_filter)) or 0
             )
 
     if scope in {"all", "quizzes"}:
+        quiz_filter = (
+            QuizAttempt.user_id == user.id,
+            or_(
+                QuizAttempt.title.ilike(needle, escape="\\"),
+                cast(QuizAttempt.questions, Text).ilike(needle, escape="\\"),
+            ),
+        )
         rows = db.scalars(
             select(QuizAttempt)
-            .where(
-                QuizAttempt.user_id == user.id,
-                or_(
-                    QuizAttempt.title.ilike(needle, escape="\\"),
-                    cast(QuizAttempt.questions, Text).ilike(needle, escape="\\"),
-                ),
-            )
+            .where(*quiz_filter)
             .order_by(QuizAttempt.started_at.desc())
             .limit(limit)
         ).all()
@@ -180,59 +224,12 @@ def global_search(
                     "jump_url": f"/quiz?quizId={attempt.id}",
                 }
             )
-
-    total_count = 0
-    if scope in {"all", "docs"}:
-        total_count += int(
-            db.scalar(
-                select(func.count(DocumentChunk.id))
-                .join(Document, Document.id == DocumentChunk.document_id)
-                .where(
-                    accessible_documents_clause(user.id),
-                    DocumentChunk.content.ilike(needle, escape="\\"),
-                )
+        if len(rows) < limit:
+            total_count += len(rows)
+        else:
+            total_count += int(
+                db.scalar(select(func.count(QuizAttempt.id)).where(*quiz_filter)) or 0
             )
-            or 0
-        )
-    if scope in {"all", "chats"}:
-        total_count += int(
-            db.scalar(
-                select(func.count(Message.id))
-                .join(Conversation, Conversation.id == Message.conversation_id)
-                .where(
-                    Message.user_id == user.id,
-                    Conversation.user_id == user.id,
-                    Message.content.ilike(needle, escape="\\"),
-                )
-            )
-            or 0
-        )
-    if scope in {"all", "notes"}:
-        total_count += int(
-            db.scalar(
-                select(func.count(SavedNote.id)).where(
-                    SavedNote.user_id == user.id,
-                    or_(
-                        SavedNote.title.ilike(needle, escape="\\"),
-                        SavedNote.content.ilike(needle, escape="\\"),
-                    ),
-                )
-            )
-            or 0
-        )
-    if scope in {"all", "quizzes"}:
-        total_count += int(
-            db.scalar(
-                select(func.count(QuizAttempt.id)).where(
-                    QuizAttempt.user_id == user.id,
-                    or_(
-                        QuizAttempt.title.ilike(needle, escape="\\"),
-                        cast(QuizAttempt.questions, Text).ilike(needle, escape="\\"),
-                    ),
-                )
-            )
-            or 0
-        )
     if scope == "all":
         groups: dict[str, list[dict[str, Any]]] = {}
         for item in items:

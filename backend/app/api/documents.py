@@ -873,7 +873,7 @@ def list_documents(
     if tag and tag.strip():
         stmt = stmt.where(json_array_contains(Document.tags, tag.strip(), dialect_name=dialect))
 
-    total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+    total = int(db.scalar(stmt.with_only_columns(func.count(Document.id)).order_by(None)) or 0)
     if sort == "oldest":
         order_by = (Document.created_at.asc(), Document.id.asc())
     elif sort == "name":
@@ -886,9 +886,25 @@ def list_documents(
         order_by = (Document.created_at.desc(), Document.id.desc())
 
     docs = list(db.scalars(stmt.order_by(*order_by).limit(limit).offset(offset)).all())
-    names = _collection_names(db, user.id)
+    needed_col_ids = {d.collection_id for d in docs if d.collection_id}
+    names: dict[str, str] = {}
+    if needed_col_ids:
+        rows = db.execute(
+            select(Collection.id, Collection.name).where(
+                Collection.user_id == user.id, Collection.id.in_(needed_col_ids)
+            )
+        ).all()
+        names = {row[0]: row[1] for row in rows}
+    api_prefix = get_settings().api_prefix.rstrip("/")
     return {
-        "items": [_serialize(db, d, names) for d in docs],
+        "items": [
+            document_out(
+                d,
+                collection_name=names.get(d.collection_id) if d.collection_id else None,
+                api_prefix=api_prefix,
+            )
+            for d in docs
+        ],
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -932,22 +948,52 @@ def _events_snapshot(user_id: str) -> dict[str, tuple[Any, ...]]:
         db.close()
 
 
-def _document_event_payload(user_id: str, doc_id: str) -> dict[str, Any] | None:
+def _document_event_payloads(user_id: str, doc_ids: list[str]) -> list[dict[str, Any]]:
+    if not doc_ids:
+        return []
     db = SessionLocal()
     try:
-        doc = db.scalar(
-            select(Document).where(Document.id == doc_id, accessible_documents_clause(user_id))
+        docs = list(
+            db.scalars(
+                select(Document).where(
+                    Document.id.in_(doc_ids), accessible_documents_clause(user_id)
+                )
+            ).all()
         )
-        if doc is None:
-            return None
-        collection_name: str | None = None
-        if doc.collection_id and doc.user_id == user_id:
-            col = db.get(Collection, doc.collection_id)
-            if col is not None and col.user_id == user_id:
-                collection_name = col.name
-        return document_out(doc, collection_name=collection_name)
+        if not docs:
+            return []
+        needed_col_ids = {
+            doc.collection_id for doc in docs if doc.collection_id and doc.user_id == user_id
+        }
+        names: dict[str, str] = {}
+        if needed_col_ids:
+            col_rows = db.execute(
+                select(Collection.id, Collection.name).where(
+                    Collection.user_id == user_id, Collection.id.in_(needed_col_ids)
+                )
+            ).all()
+            names = {row[0]: row[1] for row in col_rows}
+        api_prefix = get_settings().api_prefix.rstrip("/")
+        by_id = {doc.id: doc for doc in docs}
+        payloads: list[dict[str, Any]] = []
+        for doc_id in doc_ids:
+            doc = by_id.get(doc_id)
+            if doc is None:
+                continue
+            cname = (
+                names.get(doc.collection_id)
+                if doc.collection_id and doc.user_id == user_id
+                else None
+            )
+            payloads.append(document_out(doc, collection_name=cname, api_prefix=api_prefix))
+        return payloads
     finally:
         db.close()
+
+
+def _document_event_payload(user_id: str, doc_id: str) -> dict[str, Any] | None:
+    payloads = _document_event_payloads(user_id, [doc_id])
+    return payloads[0] if payloads else None
 
 
 def _stream_auth_valid(access_token: str | None, api_key_raw: str | None, user_id: str) -> bool:
@@ -1027,13 +1073,11 @@ async def document_events(request: Request, user: User = Depends(get_current_use
                         break
                     last_auth_check = now
                 current = await asyncio.to_thread(_events_snapshot, user.id)
-                changed = False
-                for doc_id, state in current.items():
-                    if last.get(doc_id) == state:
-                        continue
-                    changed = True
-                    payload = await asyncio.to_thread(_document_event_payload, user.id, doc_id)
-                    if payload is not None:
+                changed_ids = [doc_id for doc_id, state in current.items() if last.get(doc_id) != state]
+                changed = bool(changed_ids)
+                if changed_ids:
+                    payloads = await asyncio.to_thread(_document_event_payloads, user.id, changed_ids)
+                    for payload in payloads:
                         yield sse_line("document", payload)
                 for doc_id in [k for k in last if k not in current]:
                     changed = True

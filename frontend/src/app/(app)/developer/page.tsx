@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Copy, KeyRound, Plus, Trash2, Webhook, X } from "lucide-react";
 import { useToast } from "@/components/providers";
 import {
@@ -29,14 +29,30 @@ export default function DeveloperPage() {
   const [creatingHook, setCreatingHook] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+  const creatingKeyRef = useRef(false);
+  const creatingHookRef = useRef(false);
+  const busyRef = useRef(false);
+  const testingRef = useRef(false);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
+    setLoading(true);
+    setLoadError(null);
     try {
       const [k, w] = await Promise.all([listApiKeys(), listWebhooks()]);
+      if (reqId !== reqIdRef.current) return;
       setKeys(k.items || []);
       setHooks(w.items || []);
     } catch (err) {
-      toast((err as Error).message, "error");
+      if (reqId !== reqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load developer settings";
+      setLoadError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === reqIdRef.current) setLoading(false);
     }
   }, [toast]);
 
@@ -55,24 +71,30 @@ export default function DeveloperPage() {
 
   const createKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!keyName.trim() || creatingKey) return;
+    if (!keyName.trim() || creatingKeyRef.current) return;
+    creatingKeyRef.current = true;
     setCreatingKey(true);
     try {
       const res = await createApiKey(keyName.trim(), [keyScope]);
       setNewKey(res.key);
       setKeyName("");
-      await load();
+      if (res.api_key && res.api_key.id) {
+        setKeys((prev) => [res.api_key, ...prev]);
+      } else {
+        await load();
+      }
       toast("API key created", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      creatingKeyRef.current = false;
       setCreatingKey(false);
     }
   };
 
   const createHook = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (creatingHook) return;
+    if (creatingHookRef.current) return;
     const trimmedUrl = hookUrl.trim();
     if (!trimmedUrl) return;
     let parsed: URL;
@@ -90,16 +112,22 @@ export default function DeveloperPage() {
       toast("Select at least one webhook event.", "error");
       return;
     }
+    creatingHookRef.current = true;
     setCreatingHook(true);
     try {
       const res = await createWebhook(parsed.toString(), hookEvents);
       setNewSecret(res.secret);
       setHookUrl("");
-      await load();
+      if (res.webhook && res.webhook.id) {
+        setHooks((prev) => [res.webhook, ...prev]);
+      } else {
+        await load();
+      }
       toast("Webhook created", "success");
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      creatingHookRef.current = false;
       setCreatingHook(false);
     }
   };
@@ -110,6 +138,18 @@ export default function DeveloperPage() {
         <h1 className="apple-title text-[34px] sm:text-[44px]">Developer Tools</h1>
         <p className="mt-0.5 text-[14px] text-[var(--text-secondary)]">API keys with scopes and signed webhooks.</p>
       </div>
+      {loadError && keys.length === 0 && hooks.length === 0 ? (
+        <div className="ios-card p-6 text-center space-y-3">
+          <p className="text-[14px] font-semibold text-[var(--danger)]">{loadError}</p>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="ios-btn-secondary rounded-full px-4 py-1.5 text-[12.5px] font-semibold"
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <section className="space-y-3">
           <h2 className="flex items-center gap-2 text-[17px] font-bold"><KeyRound className="h-4 w-4 text-[var(--accent)]" /> API Keys</h2>
@@ -141,15 +181,17 @@ export default function DeveloperPage() {
                 <button
                   disabled={busyId === kid}
                   onClick={async () => {
-                    if (!window.confirm(`Revoke API key “${String(key.name || kid)}”?`)) return;
+                    if (busyRef.current || !window.confirm(`Revoke API key “${String(key.name || kid)}”?`)) return;
+                    busyRef.current = true;
                     setBusyId(kid);
                     try {
                       await revokeApiKey(kid);
-                      await load();
+                      setKeys((prev) => prev.filter((item) => String(item.id) !== kid));
                       toast("Key revoked", "info");
                     } catch (err) {
                       toast((err as Error).message, "error");
                     } finally {
+                      busyRef.current = false;
                       setBusyId(null);
                     }
                   }}
@@ -161,7 +203,8 @@ export default function DeveloperPage() {
               </div>
               );
             })}
-            {keys.length === 0 ? <p className="px-4 py-5 text-center text-[12.5px] text-[var(--text-tertiary)]">No API keys.</p> : null}
+            {!loading && keys.length === 0 ? <p className="px-4 py-5 text-center text-[12.5px] text-[var(--text-tertiary)]">No API keys.</p> : null}
+            {loading && keys.length === 0 ? <div className="h-14 animate-pulse bg-[var(--bg-secondary)]/50" /> : null}
           </div>
         </section>
         <section className="space-y-3">
@@ -204,6 +247,8 @@ export default function DeveloperPage() {
                   <button
                     disabled={testingId === hid}
                     onClick={async () => {
+                      if (testingRef.current) return;
+                      testingRef.current = true;
                       setTestingId(hid);
                       try {
                         const res = await testWebhook(hid);
@@ -212,6 +257,7 @@ export default function DeveloperPage() {
                       } catch (err) {
                         toast((err as Error).message, "error");
                       } finally {
+                        testingRef.current = false;
                         setTestingId(null);
                       }
                     }}
@@ -222,15 +268,17 @@ export default function DeveloperPage() {
                   <button
                     disabled={busyId === hid}
                     onClick={async () => {
-                      if (!window.confirm(`Delete webhook “${String(hook.url || hid)}”?`)) return;
+                      if (busyRef.current || !window.confirm(`Delete webhook “${String(hook.url || hid)}”?`)) return;
+                      busyRef.current = true;
                       setBusyId(hid);
                       try {
                         await deleteWebhook(hid);
-                        await load();
+                        setHooks((prev) => prev.filter((item) => String(item.id) !== hid));
                         toast("Webhook deleted", "info");
                       } catch (err) {
                         toast((err as Error).message, "error");
                       } finally {
+                        busyRef.current = false;
                         setBusyId(null);
                       }
                     }}
@@ -243,7 +291,8 @@ export default function DeveloperPage() {
               </div>
               );
             })}
-            {hooks.length === 0 ? <p className="px-4 py-5 text-center text-[12.5px] text-[var(--text-tertiary)]">No webhooks.</p> : null}
+            {!loading && hooks.length === 0 ? <p className="px-4 py-5 text-center text-[12.5px] text-[var(--text-tertiary)]">No webhooks.</p> : null}
+            {loading && hooks.length === 0 ? <div className="h-14 animate-pulse bg-[var(--bg-secondary)]/50" /> : null}
           </div>
         </section>
       </div>

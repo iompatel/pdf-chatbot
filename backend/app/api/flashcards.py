@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session, load_only
 
 from app.api.deps import enforce_rate_limit, get_current_user
@@ -97,17 +97,14 @@ def _deck_payload(deck: FlashcardDeck, *, total: int, due: int) -> dict[str, Any
 
 def _deck_out(db: Session, deck: FlashcardDeck) -> dict[str, Any]:
     now = utcnow()
-    total = int(db.scalar(select(func.count(Flashcard.id)).where(Flashcard.deck_id == deck.id)) or 0)
-    due = int(
-        db.scalar(
-            select(func.count(Flashcard.id)).where(
-                Flashcard.deck_id == deck.id,
-                or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now),
-            )
-        )
-        or 0
-    )
-    return _deck_payload(deck, total=total, due=due)
+    due_expr = or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now)
+    row = db.execute(
+        select(
+            func.count(Flashcard.id),
+            func.coalesce(func.sum(case((due_expr, 1), else_=0)), 0),
+        ).where(Flashcard.deck_id == deck.id)
+    ).one()
+    return _deck_payload(deck, total=int(row[0] or 0), due=int(row[1] or 0))
 
 
 def _card_out(card: Flashcard) -> dict[str, Any]:
@@ -168,26 +165,20 @@ def list_decks(
     if not ids:
         return {"decks": []}
     now = utcnow()
-    totals = dict(
-        db.execute(
-            select(Flashcard.deck_id, func.count(Flashcard.id))
-            .where(Flashcard.deck_id.in_(ids))
-            .group_by(Flashcard.deck_id)
-        ).all()
-    )
-    dues = dict(
-        db.execute(
-            select(Flashcard.deck_id, func.count(Flashcard.id))
-            .where(
-                Flashcard.deck_id.in_(ids),
-                or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now),
-            )
-            .group_by(Flashcard.deck_id)
-        ).all()
-    )
+    due_expr = or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now)
+    stat_rows = db.execute(
+        select(
+            Flashcard.deck_id,
+            func.count(Flashcard.id),
+            func.coalesce(func.sum(case((due_expr, 1), else_=0)), 0),
+        )
+        .where(Flashcard.deck_id.in_(ids))
+        .group_by(Flashcard.deck_id)
+    ).all()
+    stats = {deck_id: (int(total or 0), int(due or 0)) for deck_id, total, due in stat_rows}
     return {
         "decks": [
-            _deck_payload(deck, total=int(totals.get(deck.id, 0)), due=int(dues.get(deck.id, 0)))
+            _deck_payload(deck, total=stats.get(deck.id, (0, 0))[0], due=stats.get(deck.id, (0, 0))[1])
             for deck in decks
         ]
     }
@@ -208,7 +199,7 @@ def create_deck(
     db.add(deck)
     db.commit()
     db.refresh(deck)
-    return {"deck": _deck_out(db, deck)}
+    return {"deck": _deck_payload(deck, total=0, due=0)}
 
 
 @router.patch("/decks/{deck_id}")
@@ -544,52 +535,49 @@ def flashcard_stats(
 ) -> dict[str, Any]:
     now = utcnow()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    total = int(db.scalar(select(func.count(Flashcard.id)).where(Flashcard.user_id == user.id)) or 0)
-    due = int(
-        db.scalar(
-            select(func.count(Flashcard.id)).where(
-                Flashcard.user_id == user.id,
-                or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now),
-            )
-        )
-        or 0
-    )
-    reviewed_today = int(
-        db.scalar(
-            select(func.count(Flashcard.id)).where(
-                Flashcard.user_id == user.id,
-                Flashcard.last_reviewed_at.is_not(None),
-                Flashcard.last_reviewed_at >= today_start,
-            )
-        )
-        or 0
-    )
-    reviews_week = int(
-        db.scalar(
-            select(func.count(Flashcard.id)).where(
-                Flashcard.user_id == user.id,
-                Flashcard.last_reviewed_at.is_not(None),
-                Flashcard.last_reviewed_at >= now - timedelta(days=7),
-            )
-        )
-        or 0
-    )
-    mature = int(
-        db.scalar(
-            select(func.count(Flashcard.id)).where(
-                Flashcard.user_id == user.id, Flashcard.interval_days >= 21
-            )
-        )
-        or 0
-    )
-    avg_ease = db.scalar(select(func.avg(Flashcard.ease_factor)).where(Flashcard.user_id == user.id))
+    week_ago = now - timedelta(days=7)
+    due_expr = or_(Flashcard.next_review_at.is_(None), Flashcard.next_review_at <= now)
+    row = db.execute(
+        select(
+            func.count(Flashcard.id),
+            func.coalesce(func.sum(case((due_expr, 1), else_=0)), 0),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Flashcard.last_reviewed_at.is_not(None))
+                            & (Flashcard.last_reviewed_at >= today_start),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (Flashcard.last_reviewed_at.is_not(None))
+                            & (Flashcard.last_reviewed_at >= week_ago),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(func.sum(case((Flashcard.interval_days >= 21, 1), else_=0)), 0),
+            func.avg(Flashcard.ease_factor),
+        ).where(Flashcard.user_id == user.id)
+    ).one()
     return {
-        "total_cards": total,
-        "due_cards": due,
-        "reviewed_today": reviewed_today,
-        "reviews_this_week": reviews_week,
-        "mature_cards": mature,
-        "average_ease": round(float(avg_ease or 0.0), 3),
+        "total_cards": int(row[0] or 0),
+        "due_cards": int(row[1] or 0),
+        "reviewed_today": int(row[2] or 0),
+        "reviews_this_week": int(row[3] or 0),
+        "mature_cards": int(row[4] or 0),
+        "average_ease": round(float(row[5] or 0.0), 3),
     }
 
 

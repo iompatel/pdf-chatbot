@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { Loader2, RefreshCw } from "lucide-react";
 import { useToast } from "@/components/AdminProviders";
 import {
   listAdminDocuments,
@@ -33,37 +33,60 @@ const TUNING_FIELDS: Array<{
 export default function AdminRagPlaygroundPage() {
   const { toast } = useToast();
   const [docs, setDocs] = useState<Array<Record<string, unknown>>>([]);
+  const [docsLoading, setDocsLoading] = useState(true);
+  const [docsError, setDocsError] = useState<string | null>(null);
   const [docSearch, setDocSearch] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [topN, setTopN] = useState(8);
   const [running, setRunning] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
   const [result, setResult] = useState<RagPlaygroundResult | null>(null);
   const [tuning, setTuning] = useState<Record<string, string | boolean>>({});
+  const [tuningLoaded, setTuningLoaded] = useState(false);
+  const [tuningError, setTuningError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const docsReqIdRef = useRef(0);
   const tuningReqIdRef = useRef(0);
+  const didDocsMountRef = useRef(false);
+
+  const loadDocs = useCallback(async (search: string, fresh = false) => {
+    const reqId = ++docsReqIdRef.current;
+    setDocsLoading(true);
+    try {
+      const res = await listAdminDocuments(search, fresh ? { fresh: true } : undefined);
+      if (reqId !== docsReqIdRef.current) return;
+      setDocs(res.items || []);
+      setDocsError(null);
+    } catch (err) {
+      if (reqId !== docsReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load documents.";
+      setDocsError(msg);
+      toast(msg, "error");
+    } finally {
+      if (reqId === docsReqIdRef.current) setDocsLoading(false);
+    }
+  }, [toast]);
 
   useEffect(() => {
+    if (!didDocsMountRef.current) {
+      didDocsMountRef.current = true;
+      void loadDocs(docSearch, false);
+      return;
+    }
     const t = setTimeout(() => {
-      const reqId = ++docsReqIdRef.current;
-      listAdminDocuments(docSearch)
-        .then((res) => {
-          if (reqId === docsReqIdRef.current) setDocs(res.items || []);
-        })
-        .catch((err) => {
-          if (reqId === docsReqIdRef.current) toast((err as Error).message, "error");
-        });
-    }, 150);
+      void loadDocs(docSearch, false);
+    }, 250);
     return () => {
       clearTimeout(t);
     };
-  }, [docSearch, toast]);
+  }, [docSearch, loadDocs]);
 
-  const loadTuning = useCallback(async () => {
+  const loadTuning = useCallback(async (fresh = false) => {
     const reqId = ++tuningReqIdRef.current;
+    setTuningError(null);
     try {
-      const res = await listAdminSettings();
+      const res = await listAdminSettings(fresh ? { fresh: true } : undefined);
       if (reqId !== tuningReqIdRef.current) return;
       const map: Record<string, string | boolean> = {};
       for (const item of res.items || []) {
@@ -73,27 +96,39 @@ export default function AdminRagPlaygroundPage() {
         map[key] = typeof value === "boolean" ? value : String(value ?? "");
       }
       setTuning(map);
+      setTuningLoaded(true);
+      setTuningError(null);
     } catch (err) {
-      if (reqId === tuningReqIdRef.current) toast((err as Error).message, "error");
+      if (reqId !== tuningReqIdRef.current) return;
+      const msg = (err as Error).message || "Failed to load retrieval settings.";
+      setTuningError(msg);
+      toast(msg, "error");
     }
   }, [toast]);
 
   useEffect(() => {
-    void loadTuning();
+    void loadTuning(false);
+    return () => {
+      docsReqIdRef.current += 1;
+      tuningReqIdRef.current += 1;
+    };
   }, [loadTuning]);
 
   const readyDocs = useMemo(() => docs.filter((doc) => String(doc.status) === "ready"), [docs]);
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
 
   const toggleDoc = (id: string) => {
     setSelected((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
   };
 
   const run = async () => {
+    if (running) return;
     if (!query.trim()) {
       toast("Enter a query first", "info");
       return;
     }
     setRunning(true);
+    setRunError(null);
     try {
       const res = await runRagPlayground({
         query: query.trim(),
@@ -102,14 +137,16 @@ export default function AdminRagPlaygroundPage() {
       });
       setResult(res);
     } catch (err) {
-      toast((err as Error).message, "error");
+      const msg = (err as Error).message || "Retrieval failed.";
+      setRunError(msg);
+      toast(msg, "error");
     } finally {
       setRunning(false);
     }
   };
 
   const saveTuning = async () => {
-    if (saving) return;
+    if (saving || !tuningLoaded || tuningError) return;
     const values: Record<string, unknown> = {};
     for (const field of TUNING_FIELDS) {
       const raw = tuning[field.key];
@@ -138,11 +175,15 @@ export default function AdminRagPlaygroundPage() {
         values[field.key] = num;
       }
     }
+    if (Object.keys(values).length === 0) {
+      toast("No retrieval settings loaded to save.", "error");
+      return;
+    }
     setSaving(true);
     try {
       await updateAdminSettings(values);
       toast("Retrieval settings saved", "success");
-      await loadTuning();
+      await loadTuning(true);
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
@@ -194,6 +235,19 @@ export default function AdminRagPlaygroundPage() {
                 Retrieve
               </button>
             </div>
+            {runError ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-[var(--danger-soft)] px-3.5 py-2.5 text-[12.5px] font-medium text-[var(--danger)]">
+                <span>{runError}</span>
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => void run()}
+                  className="ios-btn-secondary rounded-full px-3 py-1 text-[11.5px] font-semibold disabled:opacity-50"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : null}
             <div className="rounded-[11px] border border-[var(--separator)] p-3">
               <p className="mb-2 text-[12px] text-[var(--text-tertiary)]">
                 Documents ({readyDocs.length} ready). Leave all unchecked to search your own ready documents. Selecting
@@ -206,20 +260,35 @@ export default function AdminRagPlaygroundPage() {
                 className="ios-input mb-2 w-full px-3 py-1.5 text-[12.5px]"
               />
               <div className="max-h-44 space-y-1 overflow-y-auto">
-                {readyDocs.map((doc) => {
-                  const id = String(doc.id);
-                  const owner = (doc.owner as Record<string, unknown> | undefined)?.email || doc.owner_id || "";
-                  return (
-                    <label key={id} className="flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-[12.5px] hover:bg-[var(--bg-secondary)]">
-                      <input type="checkbox" checked={selected.includes(id)} onChange={() => toggleDoc(id)} />
-                      <span className="truncate font-medium">{String(doc.title || doc.original_name || id)}</span>
-                      <span className="truncate text-[11px] text-[var(--text-tertiary)]">{String(owner)}</span>
-                    </label>
-                  );
-                })}
-                {readyDocs.length === 0 ? (
+                {docsError ? (
+                  <div className="flex items-center justify-between gap-2 px-1 py-2 text-[12px] text-[var(--danger)]">
+                    <span>{docsError}</span>
+                    <button
+                      type="button"
+                      disabled={docsLoading}
+                      onClick={() => void loadDocs(docSearch, true)}
+                      className="ios-btn-secondary rounded-full px-3 py-1 text-[11.5px] font-semibold disabled:opacity-50"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : docsLoading && readyDocs.length === 0 ? (
+                  <p className="px-1 py-2 text-[12px] text-[var(--text-tertiary)]">Loading documents…</p>
+                ) : readyDocs.length === 0 ? (
                   <p className="px-1 py-2 text-[12px] text-[var(--text-tertiary)]">No ready documents found.</p>
-                ) : null}
+                ) : (
+                  readyDocs.map((doc) => {
+                    const id = String(doc.id);
+                    const owner = (doc.owner as Record<string, unknown> | undefined)?.email || doc.owner_id || "";
+                    return (
+                      <label key={id} className="flex cursor-pointer items-center gap-2 rounded-lg px-1.5 py-1 text-[12.5px] hover:bg-[var(--bg-secondary)]">
+                        <input type="checkbox" checked={selectedSet.has(id)} onChange={() => toggleDoc(id)} />
+                        <span className="truncate font-medium">{String(doc.title || doc.original_name || id)}</span>
+                        <span className="truncate text-[11px] text-[var(--text-tertiary)]">{String(owner)}</span>
+                      </label>
+                    );
+                  })
+                )}
               </div>
             </div>
           </section>
@@ -281,7 +350,21 @@ export default function AdminRagPlaygroundPage() {
 
         <div className="lg:col-span-4 space-y-3">
           <section className="ios-card space-y-3 p-4">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Retrieval tuning</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-tertiary)]">Retrieval tuning</p>
+              {tuningError ? (
+                <button
+                  type="button"
+                  onClick={() => void loadTuning(true)}
+                  className="inline-flex items-center gap-1 text-[11.5px] font-semibold text-[var(--accent)] hover:underline"
+                >
+                  <RefreshCw className="h-3 w-3" /> Retry
+                </button>
+              ) : null}
+            </div>
+            {tuningError ? (
+              <p className="rounded-xl bg-[var(--danger-soft)] px-3 py-2 text-[12px] text-[var(--danger)]">{tuningError}</p>
+            ) : null}
             {TUNING_FIELDS.map((field) => (
               <label key={field.key} className="flex items-center justify-between gap-3 text-[12.5px]">
                 <span className="text-[var(--text-secondary)]">{field.label}</span>
@@ -307,7 +390,7 @@ export default function AdminRagPlaygroundPage() {
             <button
               type="button"
               onClick={() => void saveTuning()}
-              disabled={saving}
+              disabled={saving || !tuningLoaded || Boolean(tuningError)}
               className="ios-btn-primary w-full rounded-full px-4 py-2 text-[13px] font-semibold disabled:opacity-50"
             >
               {saving ? "Saving…" : "Save retrieval settings"}

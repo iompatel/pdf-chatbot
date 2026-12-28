@@ -39,7 +39,7 @@ from app.api import (
 )
 from app.core.config import get_settings
 from app.core.db import engine, init_db
-from app.core.middleware import RuntimeConfigMiddleware, SecurityMiddleware
+from app.core.middleware import RuntimeConfigMiddleware, SafeGZipMiddleware, SecurityMiddleware
 from app.core.observability import JsonFormatter, ObservabilityMiddleware, render_prometheus
 from app.core.storage import get_storage
 from app.services.ingestion import ingestion_manager
@@ -159,6 +159,7 @@ def create_app() -> FastAPI:
         ],
     )
     app.add_middleware(SecurityMiddleware)
+    app.add_middleware(SafeGZipMiddleware, minimum_size=1024, compresslevel=5)
     app.add_middleware(ObservabilityMiddleware)
 
     @app.exception_handler(RequestValidationError)

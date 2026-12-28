@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { Loader2, Lock, ShieldCheck } from "lucide-react";
@@ -22,16 +22,23 @@ function ShareInner() {
   const [needsPassword, setNeedsPassword] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+  const submittingRef = useRef(false);
 
   const load = useCallback(
     async (pw?: string) => {
+      if (pw !== undefined && submittingRef.current) return;
+      if (pw !== undefined) submittingRef.current = true;
+      const reqId = ++reqIdRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await getPublicShare(token, pw);
+        if (reqId !== reqIdRef.current) return;
         setData(res);
         setNeedsPassword(false);
       } catch (err) {
+        if (reqId !== reqIdRef.current) return;
         const message = (err as Error).message || "Could not open this share link.";
         if (message === "password_required") {
           setNeedsPassword(true);
@@ -42,7 +49,8 @@ function ShareInner() {
           setError(message);
         }
       } finally {
-        setLoading(false);
+        if (pw !== undefined) submittingRef.current = false;
+        if (reqId === reqIdRef.current) setLoading(false);
       }
     },
     [token],
@@ -95,7 +103,18 @@ function ShareInner() {
         ) : error ? (
           <div className="ios-card mx-auto max-w-md p-6 text-center space-y-3">
             <p className="text-[15px] font-semibold text-[var(--danger)]">{error}</p>
-            <Link href="/login" className="ios-btn-secondary inline-block rounded-full px-4 py-2 text-[13px]">Sign in</Link>
+            <div className="flex flex-wrap justify-center gap-2">
+              {token ? (
+                <button
+                  type="button"
+                  onClick={() => void load()}
+                  className="ios-btn-primary rounded-full px-4 py-2 text-[13px]"
+                >
+                  Retry
+                </button>
+              ) : null}
+              <Link href="/login" className="ios-btn-secondary inline-block rounded-full px-4 py-2 text-[13px]">Sign in</Link>
+            </div>
           </div>
         ) : data ? (
           <div className="ios-card space-y-4 p-6">

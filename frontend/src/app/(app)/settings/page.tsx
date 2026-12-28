@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth, useTheme, useToast } from "@/components/providers";
 import { ModalSheet, PromptDialog, SegmentedControl, ToggleSwitch } from "@/components/ui/primitives";
@@ -51,7 +51,9 @@ export default function SettingsPage() {
   const [inlineCitations, setInlineCitations] = useState(userInlineCitations);
   const [topK, setTopK] = useState(userTopK);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
   const [shares, setShares] = useState<ShareLinkInfo[]>([]);
+  const [sharesError, setSharesError] = useState<string | null>(null);
   const [currentPw, setCurrentPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [confirmPw, setConfirmPw] = useState("");
@@ -67,6 +69,8 @@ export default function SettingsPage() {
   const [verifyingEmail, setVerifyingEmail] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
+  const [mfaLoaded, setMfaLoaded] = useState(false);
+  const [mfaLoadError, setMfaLoadError] = useState<string | null>(null);
   const [mfaEnabled, setMfaEnabled] = useState(false);
   const [mfaRequired, setMfaRequired] = useState(false);
   const [mfaRemainingCodes, setMfaRemainingCodes] = useState<number | null>(null);
@@ -88,6 +92,17 @@ export default function SettingsPage() {
   const [mfaRegenMethod, setMfaRegenMethod] = useState<"code" | "recovery">("code");
   const [mfaRegenInput, setMfaRegenInput] = useState("");
   const [mfaRegenError, setMfaRegenError] = useState<string | null>(null);
+  const pwBusyRef = useRef(false);
+  const nameBusyRef = useRef(false);
+  const avatarBusyRef = useRef(false);
+  const verifyBusyRef = useRef(false);
+  const exportBusyRef = useRef(false);
+  const revokeShareRef = useRef(false);
+  const revokeSessionRef = useRef(false);
+  const mfaBusyRef = useRef(false);
+  const deleteBusyRef = useRef(false);
+  const logoutBusyRef = useRef(false);
+  const prefSeqRef = useRef<Record<string, number>>({});
 
   useEffect(() => {
     setStrictGrounding(userStrictGrounding);
@@ -103,35 +118,85 @@ export default function SettingsPage() {
     setAvatarLoadFailed(false);
   }, [userAvatarUrl]);
 
+  const loadSessions = useCallback(async () => {
+    setSessionsError(null);
+    try {
+      const items = await listSessions();
+      setSessions(items);
+    } catch (err) {
+      const msg = (err as Error).message || "Failed to load active devices";
+      setSessionsError(msg);
+      toast(msg, "error");
+    }
+  }, [toast]);
+
+  const loadShares = useCallback(async () => {
+    setSharesError(null);
+    try {
+      const items = await listShares();
+      setShares(items);
+    } catch (err) {
+      const msg = (err as Error).message || "Failed to load shared links";
+      setSharesError(msg);
+      toast(msg, "error");
+    }
+  }, [toast]);
+
+  const loadMfaStatus = useCallback(async () => {
+    setMfaLoadError(null);
+    try {
+      const data = await mfaStatus();
+      setMfaEnabled(Boolean(data.enabled));
+      setMfaRequired(Boolean(data.required));
+      setMfaRemainingCodes(
+        typeof data.remaining_recovery_codes === "number" ? data.remaining_recovery_codes : null,
+      );
+      setMfaLoaded(true);
+    } catch (err) {
+      const msg = (err as Error).message || "Failed to load 2FA status";
+      setMfaLoadError(msg);
+      toast(msg, "error");
+    }
+  }, [toast]);
+
   useEffect(() => {
     if (!userId) return;
     let cancelled = false;
-    listSessions()
-      .then((items) => {
-        if (!cancelled) setSessions(items);
-      })
-      .catch((err) => {
-        if (!cancelled) toast((err as Error).message || "Failed to load active devices", "error");
-      });
-    listShares()
-      .then((items) => {
-        if (!cancelled) setShares(items);
-      })
-      .catch((err) => {
-        if (!cancelled) toast((err as Error).message || "Failed to load shared links", "error");
-      });
-    mfaStatus()
-      .then((data) => {
+    void Promise.allSettled([listSessions(), listShares(), mfaStatus()]).then(
+      ([sessionsRes, sharesRes, mfaRes]) => {
         if (cancelled) return;
-        setMfaEnabled(Boolean(data.enabled));
-        setMfaRequired(Boolean(data.required));
-        setMfaRemainingCodes(
-          typeof data.remaining_recovery_codes === "number" ? data.remaining_recovery_codes : null,
-        );
-      })
-      .catch((err) => {
-        if (!cancelled) toast((err as Error).message || "Failed to load 2FA status", "error");
-      });
+        if (sessionsRes.status === "fulfilled") {
+          setSessions(sessionsRes.value);
+          setSessionsError(null);
+        } else {
+          const msg = (sessionsRes.reason as Error)?.message || "Failed to load active devices";
+          setSessionsError(msg);
+          toast(msg, "error");
+        }
+        if (sharesRes.status === "fulfilled") {
+          setShares(sharesRes.value);
+          setSharesError(null);
+        } else {
+          const msg = (sharesRes.reason as Error)?.message || "Failed to load shared links";
+          setSharesError(msg);
+          toast(msg, "error");
+        }
+        if (mfaRes.status === "fulfilled") {
+          const data = mfaRes.value;
+          setMfaEnabled(Boolean(data.enabled));
+          setMfaRequired(Boolean(data.required));
+          setMfaRemainingCodes(
+            typeof data.remaining_recovery_codes === "number" ? data.remaining_recovery_codes : null,
+          );
+          setMfaLoaded(true);
+          setMfaLoadError(null);
+        } else {
+          const msg = (mfaRes.reason as Error)?.message || "Failed to load 2FA status";
+          setMfaLoadError(msg);
+          toast(msg, "error");
+        }
+      },
+    );
     return () => {
       cancelled = true;
     };
@@ -150,29 +215,37 @@ export default function SettingsPage() {
     patch: Record<string, unknown>,
     rollback?: () => void,
   ) => {
+    const key = Object.keys(patch).sort().join(",");
+    const seq = (prefSeqRef.current[key] || 0) + 1;
+    prefSeqRef.current[key] = seq;
     try {
       const updated = await updatePreferences(patch);
-      setUser(updated);
+      if (prefSeqRef.current[key] === seq) setUser(updated);
       toast("Preferences saved", "success");
     } catch (err) {
-      rollback?.();
+      if (prefSeqRef.current[key] === seq) rollback?.();
       toast((err as Error).message, "error");
     }
   };
 
   const revokeSession = async (id: string) => {
+    if (revokeSessionRef.current) return;
+    revokeSessionRef.current = true;
     try {
       await revokeSessionApi(id);
       setSessions((p) => p.filter((s) => s.id !== id));
       toast("Session revoked", "info");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      revokeSessionRef.current = false;
     }
   };
 
   const handleRevokeShare = async (id: string) => {
-    if (revokingShareId) return;
+    if (revokeShareRef.current) return;
     if (!window.confirm("Revoke this share link?")) return;
+    revokeShareRef.current = true;
     setRevokingShareId(id);
     try {
       await revokeShare(id);
@@ -185,11 +258,13 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      revokeShareRef.current = false;
       setRevokingShareId(null);
     }
   };
 
   const performDeleteAccount = async (confirmation: string) => {
+    if (deleteBusyRef.current) return;
     const value = user?.has_password ? confirmation : confirmation.trim();
     if (!value) {
       toast(
@@ -200,6 +275,7 @@ export default function SettingsPage() {
       );
       return;
     }
+    deleteBusyRef.current = true;
     try {
       await deleteAccount(value);
       setDeleteOpen(false);
@@ -208,6 +284,8 @@ export default function SettingsPage() {
       router.replace("/login");
     } catch (err) {
       toast((err as Error).message, "error");
+    } finally {
+      deleteBusyRef.current = false;
     }
   };
 
@@ -218,7 +296,7 @@ export default function SettingsPage() {
 
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (pwBusy) return;
+    if (pwBusyRef.current) return;
     if (user?.has_password && !currentPw) {
       setPwError("Enter your current password.");
       return;
@@ -231,6 +309,7 @@ export default function SettingsPage() {
       setPwError("The new passwords do not match.");
       return;
     }
+    pwBusyRef.current = true;
     setPwBusy(true);
     setPwError(null);
     try {
@@ -243,18 +322,20 @@ export default function SettingsPage() {
     } catch (err) {
       setPwError((err as Error).message || "Could not update password.");
     } finally {
+      pwBusyRef.current = false;
       setPwBusy(false);
     }
   };
 
   const handleSaveName = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (nameBusy) return;
+    if (nameBusyRef.current) return;
     const trimmed = displayName.trim();
     if (trimmed.length < 2) {
       toast("Display name must be at least 2 characters.", "error");
       return;
     }
+    nameBusyRef.current = true;
     setNameBusy(true);
     try {
       const updated = await updateProfile(trimmed);
@@ -263,18 +344,20 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      nameBusyRef.current = false;
       setNameBusy(false);
     }
   };
 
   const handleSaveAvatarUrl = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (avatarBusy) return;
+    if (avatarBusyRef.current) return;
     const trimmed = avatarUrlInput.trim();
     if (trimmed && !safeHttpUrl(trimmed)) {
       toast("Avatar URL must be a valid http:// or https:// URL.", "error");
       return;
     }
+    avatarBusyRef.current = true;
     setAvatarBusy(true);
     try {
       const updated = await updateProfile((user?.full_name || displayName || "User").trim(), trimmed || null);
@@ -285,12 +368,14 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      avatarBusyRef.current = false;
       setAvatarBusy(false);
     }
   };
 
   const handleRemoveAvatar = async () => {
-    if (avatarBusy) return;
+    if (avatarBusyRef.current) return;
+    avatarBusyRef.current = true;
     setAvatarBusy(true);
     try {
       const updated = await updateProfile((user?.full_name || displayName || "User").trim(), null);
@@ -302,12 +387,14 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      avatarBusyRef.current = false;
       setAvatarBusy(false);
     }
   };
 
   const handleExportData = async () => {
-    if (exporting) return;
+    if (exportBusyRef.current) return;
+    exportBusyRef.current = true;
     setExporting(true);
     try {
       await downloadAccountExport();
@@ -315,12 +402,14 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message || "Export failed", "error");
     } finally {
+      exportBusyRef.current = false;
       setExporting(false);
     }
   };
 
   const handleVerifyRequest = async () => {
-    if (verifyingEmail) return;
+    if (verifyBusyRef.current) return;
+    verifyBusyRef.current = true;
     setVerifyingEmail(true);
     try {
       const res = await requestEmailVerification();
@@ -333,6 +422,7 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      verifyBusyRef.current = false;
       setVerifyingEmail(false);
     }
   };
@@ -348,11 +438,12 @@ export default function SettingsPage() {
   };
 
   const runMfaSetup = async (password?: string) => {
-    if (mfaBusy) return;
+    if (mfaBusyRef.current) return;
     if (user?.has_password && !password) {
       setMfaSetupError("Enter your current password to begin 2FA setup.");
       return;
     }
+    mfaBusyRef.current = true;
     setMfaBusy(true);
     setMfaSetupError(null);
     try {
@@ -371,12 +462,14 @@ export default function SettingsPage() {
       setMfaSetupError(msg);
       toast(msg, "error");
     } finally {
+      mfaBusyRef.current = false;
       setMfaBusy(false);
     }
   };
 
   const handleMfaEnable = async () => {
-    if (!mfaCode.trim() || mfaBusy) return;
+    if (!mfaCode.trim() || mfaBusyRef.current) return;
+    mfaBusyRef.current = true;
     setMfaBusy(true);
     try {
       await mfaEnable(mfaCode.trim());
@@ -391,6 +484,7 @@ export default function SettingsPage() {
     } catch (err) {
       toast((err as Error).message, "error");
     } finally {
+      mfaBusyRef.current = false;
       setMfaBusy(false);
     }
   };
@@ -405,7 +499,7 @@ export default function SettingsPage() {
 
   const disableMfaWithFactors = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (mfaBusy) return;
+    if (mfaBusyRef.current) return;
     const secondFactor = mfaDisableInput.trim();
     if (user?.has_password && !mfaDisablePassword) {
       setMfaDisableError("Enter your current password.");
@@ -417,6 +511,7 @@ export default function SettingsPage() {
       );
       return;
     }
+    mfaBusyRef.current = true;
     setMfaBusy(true);
     setMfaDisableError(null);
     try {
@@ -436,6 +531,7 @@ export default function SettingsPage() {
       setMfaDisableError(message);
       toast(message, "error");
     } finally {
+      mfaBusyRef.current = false;
       setMfaBusy(false);
     }
   };
@@ -450,7 +546,7 @@ export default function SettingsPage() {
 
   const regenerateRecoveryCodes = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (mfaBusy) return;
+    if (mfaBusyRef.current) return;
     const secondFactor = mfaRegenInput.trim();
     if (user?.has_password && !mfaRegenPassword) {
       setMfaRegenError("Enter your current password.");
@@ -462,6 +558,7 @@ export default function SettingsPage() {
       );
       return;
     }
+    mfaBusyRef.current = true;
     setMfaBusy(true);
     setMfaRegenError(null);
     try {
@@ -484,6 +581,7 @@ export default function SettingsPage() {
       setMfaRegenError(msg);
       toast(msg, "error");
     } finally {
+      mfaBusyRef.current = false;
       setMfaBusy(false);
     }
   };
@@ -741,7 +839,15 @@ export default function SettingsPage() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-[13.5px] font-semibold">
-                    {mfaEnabled ? "Enabled" : mfaPending ? "Finish setup" : "Disabled"}
+                    {mfaLoadError && !mfaLoaded
+                      ? "Unavailable"
+                      : !mfaLoaded
+                        ? "Checking…"
+                        : mfaEnabled
+                          ? "Enabled"
+                          : mfaPending
+                            ? "Finish setup"
+                            : "Disabled"}
                     {mfaRequired ? (
                       <span className="ml-2 rounded-full bg-[var(--warning-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--warning)]">
                         Required for your role
@@ -752,9 +858,19 @@ export default function SettingsPage() {
                     <p className="text-[11.5px] text-[var(--text-tertiary)]">
                       {mfaRemainingCodes} recovery code{mfaRemainingCodes === 1 ? "" : "s"} remaining
                     </p>
+                  ) : mfaLoadError && !mfaLoaded ? (
+                    <p className="text-[11.5px] text-[var(--danger)]">{mfaLoadError}</p>
                   ) : null}
                 </div>
-                {mfaEnabled ? (
+                {mfaLoadError && !mfaLoaded ? (
+                  <button
+                    type="button"
+                    onClick={() => void loadMfaStatus()}
+                    className="ios-btn-secondary rounded-full px-3 py-1.5 text-[11.5px] font-semibold"
+                  >
+                    Retry
+                  </button>
+                ) : mfaEnabled ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <button onClick={handleMfaRegenOpen} disabled={mfaBusy} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[11.5px] font-semibold disabled:opacity-50">
                       Regenerate codes
@@ -765,7 +881,7 @@ export default function SettingsPage() {
                       </button>
                     ) : null}
                   </div>
-                ) : !mfaPending ? (
+                ) : mfaLoaded && !mfaPending ? (
                   <button onClick={startMfaSetupFlow} disabled={mfaBusy} className="ios-btn-secondary rounded-full px-3 py-1.5 text-[11.5px] font-semibold disabled:opacity-50">
                     Set up 2FA
                   </button>
@@ -824,7 +940,18 @@ export default function SettingsPage() {
               Active Devices
             </p>
             <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
-              {sessions.length === 0 ? (
+              {sessionsError && sessions.length === 0 ? (
+                <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+                  <p className="text-[12.5px] text-[var(--danger)]">{sessionsError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadSessions()}
+                    className="ios-btn-secondary shrink-0 rounded-full px-3 py-1 text-[11.5px] font-semibold"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : sessions.length === 0 ? (
                 <p className="px-4 py-3.5 text-[12.5px] text-[var(--text-tertiary)]">No active sessions found.</p>
               ) : sessions.map((s) => (
                 <div key={s.id} className="flex items-center justify-between gap-3 px-4 py-3.5">
@@ -861,7 +988,18 @@ export default function SettingsPage() {
               Shared links
             </p>
             <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
-              {shares.length === 0 ? (
+              {sharesError && shares.length === 0 ? (
+                <div className="flex items-center justify-between gap-3 px-4 py-3.5">
+                  <p className="text-[12.5px] text-[var(--danger)]">{sharesError}</p>
+                  <button
+                    type="button"
+                    onClick={() => void loadShares()}
+                    className="ios-btn-secondary shrink-0 rounded-full px-3 py-1 text-[11.5px] font-semibold"
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : shares.length === 0 ? (
                 <p className="px-4 py-3.5 text-[12.5px] text-[var(--text-tertiary)]">
                   No share links yet. Links you create from chats, notes, quizzes, or documents appear here.
                 </p>
@@ -898,7 +1036,16 @@ export default function SettingsPage() {
 
           <div className="ios-card overflow-hidden divide-y divide-[var(--separator)]">
             <button
-              onClick={async () => { await logout(); router.replace("/login"); }}
+              onClick={async () => {
+                if (logoutBusyRef.current) return;
+                logoutBusyRef.current = true;
+                try {
+                  await logout();
+                  router.replace("/login");
+                } finally {
+                  logoutBusyRef.current = false;
+                }
+              }}
               className="w-full py-3.5 text-center text-[14.5px] font-semibold text-[var(--accent)] hover:bg-[var(--bg-secondary)]"
             >
               Sign Out
