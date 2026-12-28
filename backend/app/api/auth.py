@@ -1160,10 +1160,11 @@ def firebase_login(
         if invite is not None:
             _consume_invite_atomically(db, invite, user.id)
     else:
-        if (getattr(user, "status", "active") or "active") != "active":
+        user_status = getattr(user, "status", "active") or "active"
+        if user_status in {"suspended", "deleted"}:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=account_status_detail(user.status),
+                detail=account_status_detail(user_status),
             )
         if (user.role or "user") in STAFF_ROLES:
             record_audit(
@@ -1180,17 +1181,71 @@ def firebase_login(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Unable to sign in with this account here.",
             )
-        if not user.email_verified:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with this email already exists. Verify your email or sign in with your password.",
-            )
         prefs = dict(user.preferences or {})
         existing_uid = prefs.get("firebase_uid")
         if existing_uid and firebase_uid and existing_uid != firebase_uid:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This email is already linked to a different sign-in identity.",
+            )
+        if user_status == "pending_verification" and not user.email_verified and not existing_uid:
+            # Cryptographically verified Firebase ownership reclaims a never-verified signup safely:
+            # wipe the unverified password hash and revoke any prior sessions/tokens/keys to block
+            # pre-account takeover attacks.
+            claim_now = utcnow()
+            user.password_hash = None
+            user.email_verified = True
+            user.status = "active"
+            user.force_password_reset = False
+            user.updated_at = claim_now
+            db.execute(
+                update(UserSession)
+                .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+                .values(revoked_at=claim_now)
+            )
+            db.execute(
+                update(ApiKey)
+                .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+                .values(revoked_at=claim_now)
+            )
+            db.execute(
+                update(EmailVerificationToken)
+                .where(
+                    EmailVerificationToken.user_id == user.id,
+                    EmailVerificationToken.used_at.is_(None),
+                )
+                .values(used_at=claim_now)
+            )
+            db.execute(
+                update(PasswordResetToken)
+                .where(
+                    PasswordResetToken.user_id == user.id,
+                    PasswordResetToken.used_at.is_(None),
+                )
+                .values(used_at=claim_now)
+            )
+            if firebase_uid:
+                prefs["firebase_uid"] = firebase_uid
+            prefs["oauth_provider"] = "firebase"
+            user.preferences = prefs
+            record_audit(
+                db,
+                actor=user,
+                action="auth.pending_account_claimed_by_firebase",
+                target_type="user",
+                target_id=user.id,
+                after={"channel": "firebase"},
+                request=request,
+            )
+        elif user_status != "active":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=account_status_detail(user_status),
+            )
+        elif not user.email_verified:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists. Verify your email or sign in with your password.",
             )
         mfa = db.get(UserMfa, user.id, with_for_update=True)
         if mfa is not None and mfa.enabled:
