@@ -613,7 +613,7 @@ def _build_term_pools(
             phrase_starts = [span[0] for span in phrase_spans]
 
             def inside_phrase(start: int, end: int) -> bool:
-                idx = bisect.bisect_right(phrase_starts, end)
+                idx = bisect.bisect_left(phrase_starts, end)
                 if idx > 0 and phrase_spans[idx - 1][1] > start:
                     return True
                 return False
